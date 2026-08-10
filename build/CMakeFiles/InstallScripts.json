@@ -1,0 +1,10 @@
+{
+	"InstallScripts" : 
+	[
+		"C:/Users/amine/CLionProjects/Electro/build/cmake_install.cmake",
+		"C:/Users/amine/CLionProjects/Electro/build/glfw/cmake_install.cmake",
+		"C:/Users/amine/CLionProjects/Electro/build/glfw/src/cmake_install.cmake",
+		"C:/Users/amine/CLionProjects/Electro/build/glad/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
