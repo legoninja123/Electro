@@ -1,0 +1,10 @@
+build/
+cmake-build-*/
+out/
+.idea/
+.vs/
+.vscode/
+*.user
+Electro.json
+imgui.ini
+*.ini.bak
