@@ -194,7 +194,7 @@ void propertiesPanel(App& app) {
     ImGui::PushItemWidth(-ImGui::GetFontSize() * 9.5f);
 
     if (ImGui::CollapsingHeader("Viewport", ImGuiTreeNodeFlags_DefaultOpen)) {
-        const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only", "Shadow Cascades"};
+        const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only", "Shadow Cascades", "LOD Levels"};
         int mode = (int)rs.debugMode;
         if (ImGui::Combo("View", &mode, modes, IM_ARRAYSIZE(modes))) {
             rs.debugMode = (uint32_t)mode;
@@ -221,6 +221,17 @@ void propertiesPanel(App& app) {
         if (ImGui::Button("Right")) app.camera.axisView(3, false);
         ImGui::SameLine();
         if (ImGui::Button("Top")) app.camera.axisView(7, false);
+    }
+
+    if (ImGui::CollapsingHeader("Geometry", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Cluster LOD (Nanite-style)", &rs.lod);
+        helpMarker("Each mesh is a hierarchy of clusters. Far geometry automatically uses coarser clusters, with the error kept under the pixel threshold, so the switch is invisible.");
+        ImGui::BeginDisabled(!rs.lod);
+        ImGui::SliderFloat("Max error", &rs.lodPixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Occlusion culling (Hi-Z)", &rs.occlusionCulling);
+        helpMarker("Two-pass: draw what was visible last frame, build a depth pyramid, then draw only what became visible. Hidden clusters cost almost nothing.");
+        ImGui::Text("%.1f M clusters in scene", app.scene.totalClusters() / 1e6);
     }
 
     if (ImGui::CollapsingHeader("Sun & Sky", ImGuiTreeNodeFlags_DefaultOpen)) {

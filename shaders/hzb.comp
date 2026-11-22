@@ -1,0 +1,22 @@
+#version 460
+// Hi-Z pyramid (reverse-Z: keeps the farthest = minimum depth). Mip 0 is built from the depth
+// buffer with a conservative footprint (screen size is not a power of two), then 2x2 reductions.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D uDst;
+layout(push_constant) uniform Push {
+    ivec2 srcSize;
+    ivec2 dstSize;
+} pcs;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pcs.dstSize))) return;
+    // Source texels covered by this destination texel (1..3 per axis).
+    ivec2 lo = (p * pcs.srcSize) / pcs.dstSize;
+    ivec2 hi = min(((p + 1) * pcs.srcSize + pcs.dstSize - 1) / pcs.dstSize, pcs.srcSize) - 1;
+    float d = 1.0;
+    for (int y = lo.y; y <= hi.y; y++)
+        for (int x = lo.x; x <= hi.x; x++) d = min(d, texelFetch(uSrc, ivec2(x, y), 0).r);
+    imageStore(uDst, p, vec4(d));
+}

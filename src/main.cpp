@@ -347,6 +347,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--view") o.view = next();
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
+        else if (a == "--spin") o.spin = (float)atof(next());
     }
     return o;
 }
@@ -373,6 +374,10 @@ int main(int argc, char** argv) {
         else if (k == "sun") app.sunStrength = v;
         else if (k == "elevation") app.sunElevation = v;
         else if (k == "azimuth") app.sunAzimuth = v;
+        else if (k == "lod") r.lod = v != 0.0f;
+        else if (k == "lodpx") r.lodPixels = v;
+        else if (k == "occlusion") r.occlusionCulling = v != 0.0f;
+        else if (k == "shadowcache") r.shadowCache = v != 0.0f;
     }
     app.showUi = app.opt.ui;
     app.testGrid = app.opt.grid;
@@ -437,6 +442,10 @@ int main(int argc, char** argv) {
             app.swapchainDirty = false;
         }
 
+        if (app.opt.spin != 0.0f && framedTestScene) {  // deterministic camera motion for tests
+            app.camera.yaw += app.opt.spin * kDeg;
+            app.camera.pivot += app.camera.right() * 0.05f;
+        }
         app.scene.update(frameIndex);
         // Frame the procedural test scene nicely once it has been built.
         if (!framedTestScene && !app.bridge.connected() && app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0) {

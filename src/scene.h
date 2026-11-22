@@ -24,7 +24,12 @@ struct GpuMeshlet {
     float coneAxis[3];
     uint32_t vertexOffset;
     uint32_t triangleOffset;  // in bytes
-    uint32_t counts;          // vertexCount | triangleCount << 8
+    uint32_t counts;          // vertexCount | triangleCount << 8 | lodLevel << 16
+    // Cluster LOD (mesh space). Draw the cluster when parent error is visible and self error is not.
+    float selfSphere[4];      // bounds of the group this cluster was simplified from (error 0 for original geometry)
+    float selfError;
+    float parentSphere[4];    // bounds of the simplified version of this cluster's group (FLT_MAX error at the root)
+    float parentError;
 };
 struct GpuMesh {
     uint64_t vertices;
@@ -47,7 +52,7 @@ struct GpuInstance {
     uint32_t flags;
 };
 static_assert(sizeof(GpuVertex) == 24);
-static_assert(sizeof(GpuMeshlet) == 56);
+static_assert(sizeof(GpuMeshlet) == 96);
 static_assert(sizeof(GpuMesh) == 40);
 static_assert(sizeof(GpuInstance) == 212);
 
@@ -107,6 +112,7 @@ public:
     SceneGpuView prepare(uint32_t slot);
 
     uint64_t totalTriangles() const { return totalTris; }
+    uint64_t totalClusters() const { return totalClusterCount; }
     // World-space bounding sphere of all instances (false if the scene is empty).
     bool bounds(glm::vec3& center, float& radius) const {
         center = boundsCenter;
@@ -128,6 +134,7 @@ private:
         std::vector<uint32_t> meshletTriangles;
         std::vector<GpuMeshlet> meshlets;
         uint32_t triangleCount = 0;
+        uint32_t lodLevels = 0;
         glm::vec4 sphere{0.0f};
     };
     struct MeshGpu {
@@ -170,6 +177,7 @@ private:
     std::vector<GpuInstance> cpuInstances;
     std::vector<glm::uvec2> cpuTasks;
     uint64_t totalTris = 0;
+    uint64_t totalClusterCount = 0;
     glm::vec3 boundsCenter{0.0f};
     float boundsRadius = 0.0f;
     SlotBuffers slots[kSlots];

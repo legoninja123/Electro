@@ -1,6 +1,7 @@
 #include "scene.h"
 
 #include <meshoptimizer.h>
+#include "clusterlod.h"
 
 #include <algorithm>
 #include <cstring>
@@ -45,7 +46,6 @@ void ThreadPool::push(std::function<void()> job) {
 // ------------------------------------------------------------------ scene
 static constexpr size_t kMaxVertices = 64;
 static constexpr size_t kMaxTriangles = 124;
-static constexpr float kConeWeight = 0.25f;
 
 void Scene::init(VkContext* c) {
     ctx = c;
@@ -89,34 +89,86 @@ void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::
     meshopt_optimizeVertexCache(indices.data(), indices.data(), corners, unique);
     meshopt_optimizeVertexFetch(verts.data(), indices.data(), corners, verts.data(), unique, sizeof(GpuVertex));
 
-    size_t maxMeshlets = meshopt_buildMeshletsBound(corners, kMaxVertices, kMaxTriangles);
-    std::vector<meshopt_Meshlet> mls(maxMeshlets);
-    std::vector<unsigned> mlVerts(maxMeshlets * kMaxVertices);
-    std::vector<unsigned char> mlTris(maxMeshlets * kMaxTriangles * 3);
-    size_t count = meshopt_buildMeshlets(mls.data(), mlVerts.data(), mlTris.data(), indices.data(), corners,
-                                         &verts[0].pos[0], unique, sizeof(GpuVertex), kMaxVertices, kMaxTriangles,
-                                         kConeWeight);
-    mls.resize(count);
-    const meshopt_Meshlet& last = mls.back();
-    mlVerts.resize(last.vertex_offset + last.vertex_count);
-    mlTris.resize(last.triangle_offset + ((last.triangle_count * 3 + 3) & ~3u));
+    // ---- Nanite-style cluster LOD DAG (meshoptimizer clusterlod)
+    clodConfig config = clodDefaultConfig(kMaxTriangles);
+    config.max_vertices = kMaxVertices;
+    config.min_triangles = kMaxTriangles / 3;
+    // Count normal deviation fully in the LOD error: shading (highlights on shiny metals) must not change
+    // when a coarser cluster is chosen, not just the silhouette.
+    config.simplify_error_clamped = false;
+    static const float attributeWeights[3] = {1.0f, 1.0f, 1.0f};
+    clodMesh mesh{};
+    mesh.indices = indices.data();
+    mesh.index_count = indices.size();
+    mesh.vertex_count = unique;
+    mesh.vertex_positions = &verts[0].pos[0];
+    mesh.vertex_positions_stride = sizeof(GpuVertex);
+    mesh.vertex_attributes = &verts[0].nrm[0];
+    mesh.vertex_attributes_stride = sizeof(GpuVertex);
+    mesh.attribute_weights = attributeWeights;
+    mesh.attribute_count = 3;
+    mesh.attribute_protect_mask = 7;  // keep hard-edge normal seams intact
 
-    out.meshlets.resize(count);
-    for (size_t i = 0; i < count; i++) {
-        meshopt_Meshlet& m = mls[i];
-        meshopt_optimizeMeshlet(&mlVerts[m.vertex_offset], &mlTris[m.triangle_offset], m.triangle_count, m.vertex_count);
-        meshopt_Bounds b = meshopt_computeMeshletBounds(&mlVerts[m.vertex_offset], &mlTris[m.triangle_offset],
-                                                        m.triangle_count, &verts[0].pos[0], unique, sizeof(GpuVertex));
+    struct PendingCluster {
+        int refined;
+        uint32_t level;
+        clodBounds parent;
+    };
+    std::vector<clodGroup> groups;
+    std::vector<PendingCluster> pending;
+    std::vector<unsigned> mlVerts;
+    std::vector<unsigned char> mlTris;
+    unsigned localVerts[256];
+    unsigned char localTris[kMaxTriangles * 3];
+    uint32_t maxLevel = 0;
+
+    clodBuild(config, mesh, [&](clodGroup group, const clodCluster* clusters, size_t count) -> int {
+        int groupId = (int)groups.size();
+        groups.push_back(group);
+        maxLevel = std::max(maxLevel, (uint32_t)group.depth);
+        for (size_t i = 0; i < count; i++) {
+            const clodCluster& c = clusters[i];
+            size_t triCount = c.index_count / 3;
+            size_t vc = clodLocalIndices(localVerts, localTris, c.indices, c.index_count);
+            meshopt_Bounds b = meshopt_computeMeshletBounds(localVerts, localTris, triCount, &verts[0].pos[0], unique,
+                                                            sizeof(GpuVertex));
+            GpuMeshlet g{};
+            memcpy(g.center, b.center, 12);
+            g.radius = b.radius;
+            memcpy(g.coneApex, b.cone_apex, 12);
+            g.coneCutoff = b.cone_cutoff;
+            memcpy(g.coneAxis, b.cone_axis, 12);
+            g.vertexOffset = (uint32_t)mlVerts.size();
+            g.triangleOffset = (uint32_t)mlTris.size();
+            g.counts = (uint32_t)vc | ((uint32_t)triCount << 8) | ((uint32_t)group.depth << 16);
+            mlVerts.insert(mlVerts.end(), localVerts, localVerts + vc);
+            mlTris.insert(mlTris.end(), localTris, localTris + triCount * 3);
+            while (mlTris.size() % 4) mlTris.push_back(0);  // keep every meshlet 4-byte aligned
+            out.meshlets.push_back(g);
+            pending.push_back({c.refined, (uint32_t)group.depth, group.simplified});
+        }
+        return groupId;
+    });
+
+    // Resolve LOD bounds now that every group is known.
+    for (size_t i = 0; i < out.meshlets.size(); i++) {
         GpuMeshlet& g = out.meshlets[i];
-        memcpy(g.center, b.center, 12);
-        g.radius = b.radius;
-        memcpy(g.coneApex, b.cone_apex, 12);
-        g.coneCutoff = b.cone_cutoff;
-        memcpy(g.coneAxis, b.cone_axis, 12);
-        g.vertexOffset = m.vertex_offset;
-        g.triangleOffset = m.triangle_offset;
-        g.counts = m.vertex_count | (m.triangle_count << 8);
+        const PendingCluster& p = pending[i];
+        memcpy(g.parentSphere, p.parent.center, 12);
+        g.parentSphere[3] = p.parent.radius;
+        g.parentError = p.parent.error;
+        if (p.refined < 0) {
+            memcpy(g.selfSphere, g.center, 12);
+            g.selfSphere[3] = g.radius;
+            g.selfError = 0.0f;
+        } else {
+            const clodBounds& sb = groups[p.refined].simplified;
+            memcpy(g.selfSphere, sb.center, 12);
+            g.selfSphere[3] = sb.radius;
+            g.selfError = sb.error;
+        }
     }
+
     glm::vec3 bmin(1e30f), bmax(-1e30f);
     for (auto& v : verts) {
         glm::vec3 p(v.pos[0], v.pos[1], v.pos[2]);
@@ -125,10 +177,11 @@ void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::
     }
     out.sphere = glm::vec4((bmin + bmax) * 0.5f, glm::length(bmax - bmin) * 0.5f);
     out.vertices = std::move(verts);
-    out.meshletVertices.assign(mlVerts.begin(), mlVerts.end());
+    out.meshletVertices = std::move(mlVerts);
     out.meshletTriangles.resize((mlTris.size() + 3) / 4);
     memcpy(out.meshletTriangles.data(), mlTris.data(), mlTris.size());
     out.triangleCount = (uint32_t)(corners / 3);
+    out.lodLevels = maxLevel + 1;
 }
 
 void Scene::submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals) {
@@ -235,6 +288,7 @@ void Scene::rebuildCpuArrays() {
     cpuInstances.clear();
     cpuTasks.clear();
     totalTris = 0;
+    totalClusterCount = 0;
     std::unordered_map<uint32_t, uint32_t> tableIndex;
     glm::vec3 wmin(1e30f), wmax(-1e30f);
     for (auto& [id, m] : meshes) {
@@ -270,6 +324,7 @@ void Scene::rebuildCpuArrays() {
         cpuInstances.push_back(g);
         for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuTasks.push_back({gi, s});
         totalTris += m.triangleCount;
+        totalClusterCount += m.meshletCount;
         glm::vec3 c = glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f));
         float r = m.sphere.w * smax;
         wmin = glm::min(wmin, c - r);

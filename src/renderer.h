@@ -16,6 +16,7 @@ enum DebugMode : uint32_t {
     DEBUG_SHADOWS = 5,
     DEBUG_LIGHTING = 6,
     DEBUG_CASCADES = 7,
+    DEBUG_LOD = 8,
 };
 
 struct RenderSettings {
@@ -41,6 +42,9 @@ struct RenderSettings {
     float skyIntensity = 1.0f;
     float iblIntensity = 1.0f;
     bool freezeCulling = false;
+    bool lod = true;               // Nanite-style cluster LOD
+    float lodPixels = 1.0f;        // max screen-space error in pixels
+    bool occlusionCulling = true;  // two-pass Hi-Z occlusion culling
 };
 
 struct CameraInput {
@@ -85,28 +89,38 @@ struct GpuFrameData {
     float projScale;
     float envMips;
     float shadowMapSize;
+    glm::vec3 lodCamPos;
+    float lodScale;
+    float lodThreshold;
+    float znear;
+    float pad0, pad1;
 };
 
 // Matches ViewData in shaders/common.glsl.
 struct GpuViewData {
     glm::mat4 viewProj;
+    glm::mat4 view;
     glm::vec4 frustum[5];
     glm::vec3 camPos;
     uint32_t flags;
     glm::vec3 viewDir;
-    float pad0;
+    float p00;
     glm::vec2 resolution;
-    glm::vec2 pad1;
+    float p11;
+    float znear;
+    glm::vec2 hzbSize;
+    float pad0, pad1;
 };
-static_assert(sizeof(GpuViewData) == 192);
+static_assert(sizeof(GpuViewData) == 272);
 
 class Renderer {
 public:
     static constexpr uint32_t kFrames = Scene::kSlots;
     static constexpr uint32_t kCascades = 4;
-    static constexpr uint32_t kTimers = 8;
-    static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows", "G-buffer", "AO", "Lighting",
-                                                              "TAA",     "Bloom",    "Tonemap + UI"};
+    static constexpr uint32_t kViews = 2 + kCascades;  // main early, main late, cascades
+    static constexpr uint32_t kTimers = 10;
+    static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "AO",
+                                                              "Lighting", "TAA",            "Bloom", "Tonemap + UI"};
 
     void init(VkContext* ctx);
     void destroy();
@@ -190,6 +204,12 @@ private:
     glm::vec4 envKey[3] = {};
 
     Buffer stats;
+    Buffer visibility;  // one bit per (task, lane): cluster visible last frame
+    uint64_t visibilityVersion = ~0ull;
+    Image hzb;
+    std::vector<VkImageView> hzbMipViews;
+    VkExtent2D hzbSize{};
+    VkDescriptorSetLayout drawSetLayout = VK_NULL_HANDLE;
     Buffer captureBuffer;
     std::string capturePath;
     bool captured = false;
@@ -200,7 +220,7 @@ private:
     VkDescriptorSetLayout tonemapSetLayout = VK_NULL_HANDLE;
     VkPipeline gbufferPipeline = VK_NULL_HANDLE, shadowPipeline = VK_NULL_HANDLE, tonemapPipeline = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
-    ComputePass lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+    ComputePass hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
         bloomUpPass;
 
     // Last rendered state of each cascade (far cascades are refreshed less often).

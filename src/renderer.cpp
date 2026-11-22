@@ -19,11 +19,14 @@ static constexpr uint32_t kSkySize = 256, kSkyMips = 9;
 static constexpr uint32_t kSpecSize = 128, kSpecMips = 6;
 static constexpr uint32_t kIrrSize = 16;
 
-static constexpr uint32_t FRAME_ORTHO = 1u, FRAME_SHADOWS = 2u, FRAME_AO = 4u;
-static constexpr uint32_t VIEW_ORTHO = 1u, VIEW_SHADOW = 2u, VIEW_SINGLE_SIDED = 4u;
+static constexpr uint32_t FRAME_ORTHO = 1u, FRAME_SHADOWS = 2u, FRAME_AO = 4u, FRAME_LOD = 8u;
+static constexpr uint32_t VIEW_ORTHO = 1u, VIEW_SHADOW = 2u, VIEW_SINGLE_SIDED = 4u, VIEW_EARLY = 8u, VIEW_LATE = 16u;
 
 struct DrawPush {
-    VkDeviceAddress frame, view, meshes, instances, tasks, stats;
+    VkDeviceAddress frame, view, meshes, instances, tasks, stats, visibility;
+};
+struct HzbPush {
+    int32_t srcW, srcH, dstW, dstH;
 };
 struct FramePush {
     VkDeviceAddress frame;
@@ -244,7 +247,7 @@ void Renderer::init(VkContext* c) {
         VkSemaphoreCreateInfo semi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(dev, &semi, nullptr, &s.acquired));
         s.frameData = ctx->createBuffer(sizeof(GpuFrameData), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
-        s.viewData = ctx->createBuffer(sizeof(GpuViewData) * (1 + kCascades), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        s.viewData = ctx->createBuffer(sizeof(GpuViewData) * kViews, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                        MemType::Upload);
         s.statsReadback = ctx->createBuffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemType::Readback);
         VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -267,8 +270,16 @@ void Renderer::createPipelines() {
     const VkShaderStageFlags drawStages =
         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT;
     {
+        VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr};
+        VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        sci.bindingCount = 1;
+        sci.pBindings = &b;
+        VK_CHECK(vkCreateDescriptorSetLayout(dev, &sci, nullptr, &drawSetLayout));
         VkPushConstantRange pcr{drawStages, 0, sizeof(DrawPush)};
         VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        lci.setLayoutCount = 1;
+        lci.pSetLayouts = &drawSetLayout;
         lci.pushConstantRangeCount = 1;
         lci.pPushConstantRanges = &pcr;
         VK_CHECK(vkCreatePipelineLayout(dev, &lci, nullptr, &drawLayout));
@@ -380,6 +391,7 @@ void Renderer::createPipelines() {
     irradiancePass = makeCompute("irradiance.comp.spv", {S, I}, sizeof(IrradiancePush));
     bloomDownPass = makeCompute("bloom_down.comp.spv", {S, I}, sizeof(BloomDownPush));
     bloomUpPass = makeCompute("bloom_up.comp.spv", {S, I}, sizeof(BloomUpPush));
+    hzbPass = makeCompute("hzb.comp.spv", {S, I}, sizeof(HzbPush));
 
     // ---- tonemap layout (pipeline depends on the swapchain format)
     {
@@ -454,6 +466,15 @@ void Renderer::createTargets() {
     depth = ctx->createImage(kDepthFormat, e, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                              VK_IMAGE_ASPECT_DEPTH_BIT);
     hdr = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    auto prevPow2 = [](uint32_t v) { uint32_t r = 1; while (r * 2 <= v) r *= 2; return r; };
+    hzbSize = {prevPow2(e.width), prevPow2(e.height)};
+    uint32_t hzbMips = 1;
+    while ((std::max(hzbSize.width, hzbSize.height) >> hzbMips) > 0) hzbMips++;
+    hzb = ctx->createImageEx(VK_FORMAT_R32_SFLOAT, hzbSize.width, hzbSize.height, hzbMips, 1, st,
+                             VK_IMAGE_ASPECT_COLOR_BIT, false);
+    for (uint32_t m = 0; m < hzbMips; m++)
+        hzbMipViews.push_back(
+            ctx->createView(hzb.image, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
     aoRaw = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
     ao = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& h : history) h = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -468,7 +489,7 @@ void Renderer::createTargets() {
 
     // Compute-written images live in GENERAL for their whole life.
     ctx->immediateSubmit([&](VkCommandBuffer cmd) {
-        for (VkImage img : {hdr.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image})
+        for (VkImage img : {hdr.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image})
             imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
@@ -479,8 +500,10 @@ void Renderer::createTargets() {
 }
 
 void Renderer::destroyTargets() {
-    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &aoRaw, &ao, &history[0], &history[1], &bloom})
+    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb})
         ctx->destroyImage(*img);
+    for (auto v : hzbMipViews) vkDestroyImageView(ctx->device, v, nullptr);
+    hzbMipViews.clear();
     for (auto v : bloomMipViews) vkDestroyImageView(ctx->device, v, nullptr);
     bloomMipViews.clear();
     ctx->destroyBuffer(captureBuffer);
@@ -570,7 +593,9 @@ void Renderer::destroy() {
     }
     for (auto s : renderDone) vkDestroySemaphore(dev, s, nullptr);
     ctx->destroyBuffer(stats);
-    for (ComputePass* p : {&lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    ctx->destroyBuffer(visibility);
+    vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
+    for (ComputePass* p : {&hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
@@ -651,7 +676,7 @@ void Renderer::computeCascades(const CameraInput& cam, const glm::vec3& sunDir, 
         if (!cascadeRender[c]) {
             fd.shadowMatrices[c] = cascadeMatrix[c];
             fd.cascadeTexel[c] = cascadeTexelSize[c];
-            views[1 + c] = cascadeView[c];
+            views[2 + c] = cascadeView[c];
             continue;
         }
         float margin = (c >= 2 && rs.shadowCache) ? 1.15f : 1.0f;  // cached cascades must still cover the view
@@ -688,7 +713,7 @@ void Renderer::computeCascades(const CameraInput& cam, const glm::vec3& sunDir, 
         glm::mat4 M = P * lightView;
         fd.shadowMatrices[c] = M;
         fd.cascadeTexel[c] = texel;
-        GpuViewData& v = views[1 + c];
+        GpuViewData& v = views[2 + c];
         v.viewProj = M;
         extractFrustum(M, v.frustum, true);
         v.camPos = cw - L * radius;
@@ -772,7 +797,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     bool doShadows = rs.shadows && light.sunIntensity > 0.0f;
 
     GpuFrameData fd{};
-    GpuViewData views[1 + kCascades]{};
+    GpuViewData views[kViews]{};
     fd.viewProj = viewProjJ;
     fd.viewProjNoJitter = viewProj;
     fd.prevViewProjNoJitter = prevViewProj;
@@ -801,23 +826,48 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     fd.projScale = cam.ortho ? 0.5f * h / cam.orthoHalfHeight : 0.5f * h / std::tan(cam.fovY * 0.5f);
     fd.envMips = (float)kSpecMips;
     fd.shadowMapSize = (float)shadowSize;
+    fd.lodCamPos = camPos;
+    fd.lodScale = cam.ortho ? 0.5f / cam.orthoHalfHeight : 0.5f / std::tan(cam.fovY * 0.5f);
+    fd.lodThreshold = rs.lodPixels / h;
+    fd.znear = cam.nearZ;
+    if (rs.lod) fd.flags |= FRAME_LOD;
     computeCascades(cam, fd.sunDir, rs, fd, views);
 
+    bool occlusion = rs.occlusionCulling && !rs.freezeCulling;
     GpuViewData& mv = views[0];
-    mv.viewProj = viewProjJ;
     if (rs.freezeCulling) {
-        GpuViewData frozen = frozenView;
-        frozen.viewProj = viewProjJ;
-        frozen.resolution = {w, h};
-        mv = frozen;
+        mv = frozenView;
     } else {
         extractFrustum(viewProj, mv.frustum, false);
         mv.camPos = camPos;
         mv.flags = cam.ortho ? VIEW_ORTHO : 0u;
         mv.viewDir = camFwd;
-        mv.resolution = {w, h};
         frozenView = mv;
     }
+    mv.viewProj = viewProjJ;
+    mv.view = cam.view;
+    mv.p00 = proj[0][0];
+    mv.p11 = std::fabs(proj[1][1]);
+    mv.znear = cam.nearZ;
+    mv.resolution = {w, h};
+    mv.hzbSize = {(float)hzbSize.width, (float)hzbSize.height};
+    views[1] = mv;
+    if (occlusion) {
+        views[0].flags |= VIEW_EARLY;
+        views[1].flags |= VIEW_LATE;
+    }
+
+    // Per-cluster visibility bits (one uint per task). Reset when the task list changes.
+    size_t visBytes = std::max<size_t>((size_t)sv.taskCount * 4, 256);
+    bool resetVisibility = scene.version() != visibilityVersion;
+    if (!visibility.buffer || visibility.size < visBytes) {
+        vkDeviceWaitIdle(dev);
+        ctx->destroyBuffer(visibility);
+        visibility = ctx->createBuffer(visBytes * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       MemType::GpuOnly);
+        resetVisibility = true;
+    }
+    visibilityVersion = scene.version();
     memcpy(fs.frameData.mapped, &fd, sizeof(fd));
     memcpy(fs.viewData.mapped, views, sizeof(views));
     ctx->flush(fs.frameData);
@@ -845,6 +895,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
 
     vkCmdFillBuffer(cmd, stats.buffer, 0, 16, 0);
+    if (resetVisibility) vkCmdFillBuffer(cmd, visibility.buffer, 0, VK_WHOLE_SIZE, 0);
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -856,11 +907,22 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     const VkAccessFlags2 kDepthRW = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
+    auto pushHzb = [&]() {
+        VkDescriptorImageInfo ii{pointSampler, hzb.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr.dstBinding = 0;
+        wr.descriptorCount = 1;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = &ii;
+        ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 0, 1, &wr);
+    };
+
     // ---- 1. cascaded shadow maps
     if (doShadows && sv.taskCount > 0) {
         imageBarrier(cmd, shadowMap.image, VK_IMAGE_ASPECT_DEPTH_BIT, kFragCompute, 0, kDepthStages, kDepthRW,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
+        pushHzb();
         VkViewport vp{0, 0, (float)shadowSize, (float)shadowSize, 0, 1};
         VkRect2D sc{{0, 0}, {shadowSize, shadowSize}};
         for (uint32_t c = 0; c < kCascades; c++) {
@@ -879,8 +941,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &sc);
             vkCmdSetDepthBias(cmd, 0.0f, 0.0f, rs.shadowSlopeBias);
-            DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (1 + c), sv.meshes,
-                          sv.instances, sv.tasks, stats.address};
+            DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (2 + c), sv.meshes,
+                          sv.instances, sv.tasks, stats.address, visibility.address};
             vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(push), &push);
             ctx->cmdDrawMeshTasks(cmd, groupsX, groupsY, 1);
             vkCmdEndRendering(cmd);
@@ -892,28 +954,28 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     stamp(1);
 
-    // ---- 2. G-buffer
+    // ---- 2. G-buffer: early pass (visible last frame) -> Hi-Z -> late pass (newly visible)
     for (VkImage img : {gBase.image, gNormal.image, velocity.image, gEmission.image})
         imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, kFragCompute, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     imageBarrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, kFragCompute, 0, kDepthStages, kDepthRW,
                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
-    {
+    auto gbufferPass = [&](uint32_t viewIndex, bool clear) {
         VkRenderingAttachmentInfo color[4]{};
         Image* targets[4] = {&gBase, &gNormal, &velocity, &gEmission};
         for (int i = 0; i < 4; i++) {
             color[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
             color[i].imageView = targets[i]->view;
             color[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            color[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            color[i].loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             color[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             color[i].clearValue.color = {{0, 0, 0, 0}};
         }
         VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         da.imageView = depth.view;
         da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         da.clearValue.depthStencil = {0.0f, 0};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -929,12 +991,44 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         vkCmdSetScissor(cmd, 0, 1, &sc);
         if (sv.taskCount > 0) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbufferPipeline);
-            DrawPush push{fs.frameData.address, fs.viewData.address, sv.meshes, sv.instances, sv.tasks, stats.address};
+            pushHzb();
+            DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * viewIndex, sv.meshes,
+                          sv.instances, sv.tasks, stats.address, visibility.address};
             vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(push), &push);
             ctx->cmdDrawMeshTasks(cmd, groupsX, groupsY, 1);
         }
         vkCmdEndRendering(cmd);
+    };
+    gbufferPass(0, true);
+    stamp(2);
+
+    if (occlusion) {
+        // Hi-Z pyramid from the early-pass depth.
+        imageBarrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        int32_t sw = (int32_t)ext.width, sh = (int32_t)ext.height;
+        for (uint32_t m = 0; m < (uint32_t)hzbMipViews.size(); m++) {
+            int32_t dw = std::max(1, (int32_t)hzbSize.width >> m), dh = std::max(1, (int32_t)hzbSize.height >> m);
+            HzbPush hp{sw, sh, dw, dh};
+            VkImageView src = m == 0 ? depth.view : hzbMipViews[m - 1];
+            VkImageLayout srcLayout = m == 0 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+            dispatch(cmd, hzbPass, {{pointSampler, src, srcLayout}, {VK_NULL_HANDLE, hzbMipViews[m], VK_IMAGE_LAYOUT_GENERAL}},
+                     &hp, sizeof(hp), (dw + 7) / 8, (dh + 7) / 8);
+            computeToCompute(cmd);
+            sw = dw;
+            sh = dh;
+        }
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        imageBarrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, kDepthStages,
+                     kDepthRW, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+        stamp(3);
+        gbufferPass(1, false);
+    } else {
+        stamp(3);
     }
+    stamp(4);
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferCopy bc{0, 0, 16};
@@ -948,7 +1042,6 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    stamp(2);
 
     const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, GEN = VK_IMAGE_LAYOUT_GENERAL;
     uint32_t gx = (ext.width + 7) / 8, gy = (ext.height + 7) / 8;
@@ -967,7 +1060,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                  &fp, sizeof(fp), gx, gy);
         computeToCompute(cmd);
     }
-    stamp(3);
+    stamp(5);
 
     // ---- 4. deferred lighting
     dispatch(cmd, lightingPass,
@@ -983,7 +1076,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {VK_NULL_HANDLE, hdr.view, GEN}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
-    stamp(4);
+    stamp(6);
 
     // ---- 5. TAA
     Image* finalImage = &hdr;
@@ -1005,7 +1098,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     } else {
         historyValid = false;
     }
-    stamp(5);
+    stamp(7);
 
     // ---- 6. bloom
     bool lit = rs.debugMode == DEBUG_LIT || rs.debugMode == DEBUG_LIGHTING || rs.debugMode == DEBUG_CASCADES;
@@ -1035,7 +1128,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    stamp(6);
+    stamp(8);
 
     // ---- 7. tonemap + UI into the swapchain
     VkImage swapImage = ctx->swapImages[imageIndex];
@@ -1095,7 +1188,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
-    stamp(7);
+    stamp(9);
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     // ---- submit + present

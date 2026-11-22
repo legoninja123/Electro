@@ -20,7 +20,7 @@ FetchContent_Declare(glfw
   URL https://github.com/glfw/glfw/releases/download/3.4/glfw-3.4.zip
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_Declare(meshoptimizer
-  URL https://github.com/zeux/meshoptimizer/archive/refs/tags/v0.22.tar.gz
+  URL https://github.com/zeux/meshoptimizer/archive/refs/tags/v1.3.tar.gz
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 # Header-only libraries: SOURCE_SUBDIR points at a folder without CMakeLists so
 # nothing is added as a subproject, we only use the include directories.
@@ -66,7 +66,8 @@ set(SHADERS
   "bloom_down.comp|bloom_down.comp.spv|"
   "bloom_up.comp|bloom_up.comp.spv|"
   "fullscreen.vert|fullscreen.vert.spv|"
-  "tonemap.frag|tonemap.frag.spv|")
+  "tonemap.frag|tonemap.frag.spv|"
+  "hzb.comp|hzb.comp.spv|")
 set(SPV_FILES "")
 foreach(entry ${SHADERS})
   string(REPLACE "|" ";" parts "${entry}")
@@ -97,9 +98,10 @@ add_executable(blender_rt
   src/test_scene.cpp
   src/bridge.cpp
   src/camera.cpp
+  src/clusterlod_impl.cpp
   src/gui.cpp
   src/vma_impl.cpp)
-target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR})
+target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo)
 target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32)
 target_compile_definitions(blender_rt PRIVATE
   GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL

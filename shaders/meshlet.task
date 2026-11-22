@@ -4,22 +4,74 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// One workgroup = 32 meshlets of one instance. Each thread culls one meshlet against
-// the current view (camera or shadow cascade); survivors are compacted into the payload.
+// One workgroup = 32 clusters of one instance (all LOD levels are in the task list).
+// Per cluster: LOD cut selection -> frustum -> backface cone -> (late pass) Hi-Z occlusion.
 layout(local_size_x = MESHLETS_PER_TASK) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uHzb;
 
 taskPayloadSharedEXT TaskPayload payload;
 
+// 2D Polyhedral Bounds of a Clipped, Perspective-Projected 3D Sphere (Mara & McGuire 2013).
+// c is in view space with +Z forward. Returns the UV-space AABB.
+bool projectSphere(vec3 c, float r, float znear, float P00, float P11, out vec4 aabb) {
+    if (c.z < r + znear) return false;
+    vec3 cr = c * r;
+    float czr2 = c.z * c.z - r * r;
+    float vx = sqrt(c.x * c.x + czr2);
+    float minx = (vx * c.x - cr.z) / (vx * c.z + cr.x);
+    float maxx = (vx * c.x + cr.z) / (vx * c.z - cr.x);
+    float vy = sqrt(c.y * c.y + czr2);
+    float miny = (vy * c.y - cr.z) / (vy * c.z + cr.y);
+    float maxy = (vy * c.y + cr.z) / (vy * c.z - cr.y);
+    aabb = vec4(minx * P00, miny * P11, maxx * P00, maxy * P11);
+    aabb = aabb.xwzy * vec4(0.5, -0.5, 0.5, -0.5) + vec4(0.5);
+    return true;
+}
+
+bool occlusionVisible(vec3 centerW, float radius) {
+    ViewData v = pc.view.v;
+    vec3 vs = (v.view * vec4(centerW, 1.0)).xyz;
+    vec3 c = vec3(vs.x, vs.y, -vs.z);  // +Z forward
+    vec4 aabb;
+    float sphereDepth;
+    if ((v.flags & VIEW_ORTHO) != 0u) {
+        // Orthographic: the projected box is just the sphere's extent (clip y up -> uv y down).
+        aabb = vec4((c.x - radius) * v.p00, -(c.y + radius) * v.p11, (c.x + radius) * v.p00, -(c.y - radius) * v.p11) * 0.5 + 0.5;
+        vec4 nearest = v.viewProj * vec4(centerW - v.viewDir * radius, 1.0);
+        sphereDepth = nearest.z / nearest.w;
+    } else {
+        if (!projectSphere(c, radius, v.znear, v.p00, v.p11, aabb)) return true;  // touches the near plane
+        sphereDepth = v.znear / (c.z - radius);
+    }
+    aabb = clamp(aabb, 0.0, 1.0);
+    vec2 sizePx = (aabb.zw - aabb.xy) * v.hzbSize;
+    float level = ceil(log2(max(max(sizePx.x, sizePx.y), 1.0)));
+    ivec2 mipSize = max(ivec2(v.hzbSize) >> int(level), ivec2(1));
+    ivec2 p0 = clamp(ivec2(aabb.xy * vec2(mipSize)), ivec2(0), mipSize - 1);
+    ivec2 p1 = clamp(ivec2(aabb.zw * vec2(mipSize)), ivec2(0), mipSize - 1);
+    int l = int(level);
+    // Reverse-Z: the pyramid stores the farthest depth (minimum) of each region.
+    float farthest = min(min(texelFetch(uHzb, p0, l).r, texelFetch(uHzb, ivec2(p1.x, p0.y), l).r),
+                         min(texelFetch(uHzb, ivec2(p0.x, p1.y), l).r, texelFetch(uHzb, p1, l).r));
+    return sphereDepth >= farthest;
+}
+
 void main() {
     uint taskIndex = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.frame.f.taskDispatchX;
-    bool visible = false;
+    uint lane = gl_LocalInvocationID.x;
+    uint viewFlags = pc.view.v.flags;
+    bool selected = false;   // in the LOD cut and inside the view
     uint meshletIndex = 0;
     uint instIndex = 0;
+    vec3 centerW = vec3(0.0);
+    float radiusW = 0.0;
+    bool validTask = taskIndex < pc.frame.f.taskCount;
 
-    if (taskIndex < pc.frame.f.taskCount) {
+    if (validTask) {
         uvec2 task = pc.tasks.t[taskIndex];
         instIndex = task.x;
-        meshletIndex = task.y + gl_LocalInvocationID.x;
+        meshletIndex = task.y + lane;
         uint meshIndex = pc.instances.i[instIndex].meshIndex;
         MeshInfo mi = pc.meshes.m[meshIndex];
         if (meshletIndex < mi.meshletCount) {
@@ -27,33 +79,61 @@ void main() {
             float maxScale = pc.instances.i[instIndex].maxScale;
             uint flags = pc.instances.i[instIndex].flags;
             Meshlet m = MeshletRef(mi.meshlets).m[meshletIndex];
-            uint viewFlags = pc.view.v.flags;
 
-            vec3 center = (model * vec4(m.center, 1.0)).xyz;
-            float radius = m.radius * maxScale;
-            visible = true;
-            for (int i = 0; i < 5; i++)
-                visible = visible && (dot(pc.view.v.frustum[i].xyz, center) + pc.view.v.frustum[i].w > -radius);
+            // ---- LOD cut: parent too coarse for this view AND this cluster fine enough
+            bool lodOn = (pc.frame.f.flags & FRAME_LOD) != 0u;
+            if (lodOn) {
+                bool ortho = (pc.frame.f.flags & FRAME_ORTHO) != 0u;
+                float thr = pc.frame.f.lodThreshold, scale = pc.frame.f.lodScale, zn = pc.frame.f.znear;
+                vec3 cam = pc.frame.f.lodCamPos;
+                vec3 pc_ = (model * vec4(m.parentSphere.xyz, 1.0)).xyz;
+                vec3 sc_ = (model * vec4(m.selfSphere.xyz, 1.0)).xyz;
+                float parentErr = m.parentError >= 3.0e38 ? 3.0e38
+                                : lodError(pc_, m.parentSphere.w * maxScale, m.parentError * maxScale, scale, cam, zn, ortho);
+                float selfErr = lodError(sc_, m.selfSphere.w * maxScale, m.selfError * maxScale, scale, cam, zn, ortho);
+                selected = parentErr > thr && selfErr <= thr;
+            } else {
+                selected = ((m.counts >> 16) & 0xFFu) == 0u;  // full detail only
+            }
+
+            centerW = (model * vec4(m.center, 1.0)).xyz;
+            radiusW = m.radius * maxScale;
+            for (int i = 0; selected && i < 5; i++)
+                selected = dot(pc.view.v.frustum[i].xyz, centerW) + pc.view.v.frustum[i].w > -radiusW;
 
             // Backface cone culling (single-sided, uniformly scaled instances). For shadow views the
             // "camera" is the light, so only faces turned towards the sun are rendered.
             bool singleSided = (flags & INST_DOUBLE_SIDED) == 0u || (viewFlags & VIEW_SINGLE_SIDED) != 0u;
-            if (visible && singleSided && (flags & INST_NONUNIFORM) == 0u && m.coneCutoff < 1.0) {
+            if (selected && singleSided && (flags & INST_NONUNIFORM) == 0u && m.coneCutoff < 1.0) {
                 vec3 apex = (model * vec4(m.coneApex, 1.0)).xyz;
                 vec3 axis = normalize(mat3(model) * m.coneAxis);
                 vec3 dir = (viewFlags & VIEW_ORTHO) != 0u ? pc.view.v.viewDir : normalize(apex - pc.view.v.camPos);
-                if (dot(dir, axis) >= m.coneCutoff) visible = false;
+                if (dot(dir, axis) >= m.coneCutoff) selected = false;
             }
         }
     }
 
-    uvec4 ballot = subgroupBallot(visible);
+    bool draw = selected;
+    if ((viewFlags & (VIEW_EARLY | VIEW_LATE)) != 0u && validTask) {
+        uint bits = pc.visibility.bits[taskIndex];
+        bool wasVisible = ((bits >> lane) & 1u) != 0u;
+        if ((viewFlags & VIEW_EARLY) != 0u) {
+            draw = selected && wasVisible;
+        } else {
+            bool visible = selected && occlusionVisible(centerW, radiusW);
+            draw = visible && !wasVisible;  // everything else was drawn in the early pass
+            uvec4 vb = subgroupBallot(visible);
+            if (lane == 0) pc.visibility.bits[taskIndex] = vb.x;
+        }
+    }
+
+    uvec4 ballot = subgroupBallot(draw);
     uint count = subgroupBallotBitCount(ballot);
     uint slot = subgroupBallotExclusiveBitCount(ballot);
-    if (visible) payload.meshlets[slot] = meshletIndex;
-    if (gl_LocalInvocationID.x == 0) {
+    if (draw) payload.meshlets[slot] = meshletIndex;
+    if (lane == 0) {
         payload.instance = instIndex;
-        if (count > 0 && (pc.view.v.flags & VIEW_SHADOW) == 0u) atomicAdd(pc.stats.meshlets, count);
+        if (count > 0 && (viewFlags & VIEW_SHADOW) == 0u) atomicAdd(pc.stats.meshlets, count);
     }
     EmitMeshTasksEXT(count, 1, 1);
 }

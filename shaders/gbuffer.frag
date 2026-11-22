@@ -8,6 +8,7 @@ layout(location = 2) in vec4 vCurClip;
 layout(location = 3) in vec4 vPrevClip;
 layout(location = 4) flat in uint vInstance;
 layout(location = 5) flat in uint vMeshlet;
+layout(location = 6) flat in uint vLevel;
 
 layout(location = 0) out vec4 outBase;      // RGBA8 sRGB: base colour, roughness
 layout(location = 1) out vec4 outNormal;    // RGBA16F: world normal, metallic
@@ -43,6 +44,12 @@ void main() {
     float metallic = inst.metallic;
     if (pc.frame.f.debugMode == DEBUG_MESHLETS) {
         emission = hashColor(vMeshlet * 1664525u + vInstance * 22695477u) * (0.25 + 0.5 * (N.z * 0.5 + 0.5));
+        base = vec3(0.0);
+        metallic = 0.0;
+    } else if (pc.frame.f.debugMode == DEBUG_LOD) {
+        const vec3 levels[8] = vec3[](vec3(0.2, 0.9, 0.3), vec3(0.2, 0.6, 1.0), vec3(0.6, 0.3, 1.0), vec3(1.0, 0.3, 0.8),
+                                      vec3(1.0, 0.35, 0.2), vec3(1.0, 0.7, 0.1), vec3(1.0, 1.0, 0.3), vec3(1.0, 1.0, 1.0));
+        emission = levels[min(vLevel, 7u)] * (0.25 + 0.5 * (N.z * 0.5 + 0.5));
         base = vec3(0.0);
         metallic = 0.0;
     }

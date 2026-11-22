@@ -28,6 +28,7 @@ struct Options {
     std::string view;  // "yaw,pitch,distance" in degrees/meters (test captures)
     int debugMode = 0;
     std::vector<std::string> sets;
+    float spin = 0.0f;  // degrees per frame (tests)
     VkPresentModeKHR present = VK_PRESENT_MODE_MAILBOX_KHR;
 };
 
