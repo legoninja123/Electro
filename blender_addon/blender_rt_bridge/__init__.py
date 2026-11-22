@@ -155,8 +155,13 @@ def _view_camera(context_wm):
     space = best[1].spaces.active
     r3d = space.region_3d
     wm = r3d.window_matrix
-    fov_y = 2.0 * math.atan(1.0 / wm[1][1]) if wm[1][1] != 0 else 0.8
-    return r3d.view_matrix.copy(), fov_y, space.clip_start, not r3d.is_perspective
+    ortho = not r3d.is_perspective
+    if ortho:
+        fov_or_half = 1.0 / wm[1][1] if wm[1][1] != 0 else 10.0  # orthographic half height
+    else:
+        fov_or_half = 2.0 * math.atan(1.0 / wm[1][1]) if wm[1][1] != 0 else 0.8
+    return (r3d.view_matrix.copy(), fov_or_half, space.clip_start, ortho,
+            tuple(r3d.view_location), r3d.view_distance)
 
 
 def _object_camera(scene, cam_ob):
@@ -167,14 +172,20 @@ def _object_camera(scene, cam_ob):
     fit = cam.sensor_fit
     if fit == "AUTO":
         fit = "HORIZONTAL" if aspect >= 1.0 else "VERTICAL"
-    if fit == "HORIZONTAL":
-        sensor = cam.sensor_width
-        fov_x = 2.0 * math.atan(sensor / (2.0 * cam.lens))
-        fov_y = 2.0 * math.atan(math.tan(fov_x / 2.0) / aspect)
+    ortho = cam.type == "ORTHO"
+    if ortho:
+        half = cam.ortho_scale * 0.5
+        fov_or_half = half / aspect if fit == "HORIZONTAL" else half
+    elif fit == "HORIZONTAL":
+        fov_x = 2.0 * math.atan(cam.sensor_width / (2.0 * cam.lens))
+        fov_or_half = 2.0 * math.atan(math.tan(fov_x / 2.0) / aspect)
     else:
         sensor = cam.sensor_width if cam.sensor_fit == "AUTO" else cam.sensor_height
-        fov_y = 2.0 * math.atan(sensor / (2.0 * cam.lens))
-    return cam_ob.matrix_world.inverted(), fov_y, cam.clip_start, cam.type == "ORTHO"
+        fov_or_half = 2.0 * math.atan(sensor / (2.0 * cam.lens))
+    mw = cam_ob.matrix_world
+    forward = -(mw.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+    pivot = tuple(mw.translation + forward * 10.0)
+    return mw.inverted(), fov_or_half, cam.clip_start, ortho, pivot, 10.0
 
 
 def _matrix_bytes(m):
@@ -285,8 +296,10 @@ class Bridge:
         self.meshes_sent += 1
 
     # ---- camera + lighting
-    def send_camera(self, view, fov_y, clip_start, ortho):
-        payload = _matrix_bytes(view) + struct.pack("<ffI", fov_y, clip_start, 1 if ortho else 0)
+    def send_camera(self, view, fov_or_half, clip_start, ortho, pivot=(0.0, 0.0, 0.0), distance=10.0):
+        # fov_or_half: vertical FOV in radians, or the orthographic half height when ortho.
+        payload = _matrix_bytes(view) + struct.pack(
+            "<ffI3ff", fov_or_half, clip_start, 1 if ortho else 0, *pivot, distance)
         if payload != self.last_camera:
             self.last_camera = payload
             self.sender.send(MSG_CAMERA, payload)

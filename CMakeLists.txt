@@ -30,23 +30,61 @@ FetchContent_Declare(vma
 FetchContent_Declare(glm
   URL https://github.com/g-truc/glm/archive/refs/tags/1.0.1.tar.gz
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR _header_only)
-FetchContent_MakeAvailable(glfw meshoptimizer vma glm)
+FetchContent_Declare(imgui
+  URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.8-docking.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR _header_only)
+FetchContent_MakeAvailable(glfw meshoptimizer vma glm imgui)
+
+add_library(imgui STATIC
+  ${imgui_SOURCE_DIR}/imgui.cpp
+  ${imgui_SOURCE_DIR}/imgui_draw.cpp
+  ${imgui_SOURCE_DIR}/imgui_tables.cpp
+  ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+  ${imgui_SOURCE_DIR}/imgui_demo.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(imgui PUBLIC glfw Vulkan::Vulkan)
 
 # ---------------------------------------------------------------- shaders
 set(SHADER_SRC ${CMAKE_SOURCE_DIR}/shaders)
 set(SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
-set(SHADERS meshlet.task meshlet.mesh shade.frag taa.comp fullscreen.vert tonemap.frag)
+# "source|output|extra defines"
+set(SHADERS
+  "meshlet.task|meshlet.task.spv|"
+  "meshlet.mesh|meshlet.mesh.spv|"
+  "meshlet.mesh|meshlet_shadow.mesh.spv|-DSHADOW_PASS"
+  "gbuffer.frag|gbuffer.frag.spv|"
+  "lighting.comp|lighting.comp.spv|"
+  "ao.comp|ao.comp.spv|"
+  "ao_blur.comp|ao_blur.comp.spv|"
+  "sky.comp|sky.comp.spv|"
+  "prefilter.comp|prefilter.comp.spv|"
+  "irradiance.comp|irradiance.comp.spv|"
+  "taa.comp|taa.comp.spv|"
+  "bloom_down.comp|bloom_down.comp.spv|"
+  "bloom_up.comp|bloom_up.comp.spv|"
+  "fullscreen.vert|fullscreen.vert.spv|"
+  "tonemap.frag|tonemap.frag.spv|")
 set(SPV_FILES "")
-foreach(s ${SHADERS})
+foreach(entry ${SHADERS})
+  string(REPLACE "|" ";" parts "${entry}")
+  list(GET parts 0 src)
+  list(GET parts 1 out)
+  list(LENGTH parts n)
+  set(defs "")
+  if(n GREATER 2)
+    list(GET parts 2 defs)
+  endif()
   add_custom_command(
-    OUTPUT ${SHADER_OUT}/${s}.spv
-    COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -I${SHADER_SRC}
-            ${SHADER_SRC}/${s} -o ${SHADER_OUT}/${s}.spv
-    DEPENDS ${SHADER_SRC}/${s} ${SHADER_SRC}/common.glsl
-    COMMENT "Compiling shader ${s}"
+    OUTPUT ${SHADER_OUT}/${out}
+    COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -I${SHADER_SRC} ${defs}
+            ${SHADER_SRC}/${src} -o ${SHADER_OUT}/${out}
+    DEPENDS ${SHADER_SRC}/${src} ${SHADER_SRC}/common.glsl ${SHADER_SRC}/sky.glsl
+    COMMENT "Compiling shader ${out}"
     VERBATIM)
-  list(APPEND SPV_FILES ${SHADER_OUT}/${s}.spv)
+  list(APPEND SPV_FILES ${SHADER_OUT}/${out})
 endforeach()
 add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
 
@@ -58,9 +96,11 @@ add_executable(blender_rt
   src/scene.cpp
   src/test_scene.cpp
   src/bridge.cpp
+  src/camera.cpp
+  src/gui.cpp
   src/vma_impl.cpp)
 target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR})
-target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer ws2_32)
+target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32)
 target_compile_definitions(blender_rt PRIVATE
   GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL
   NOMINMAX WIN32_LEAN_AND_MEAN)

@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Depth/normal-aware 4x4 blur matching the AO interleave pattern.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uAO;
+layout(set = 0, binding = 1) uniform sampler2D uDepth;
+layout(set = 0, binding = 2) uniform sampler2D uNormal;
+layout(set = 0, binding = 3, r16f) uniform writeonly image2D uOut;
+layout(push_constant, scalar) uniform Push { FrameRef frame; } pcs;
+
+float viewDepth(ivec2 q, vec2 res) {
+    float d = texelFetch(uDepth, q, 0).r;
+    vec4 h = pcs.frame.f.invViewProj * vec4((vec2(q) + 0.5) / res * 2.0 - 1.0, d, 1.0);
+    return dot(h.xyz / h.w - pcs.frame.f.camPos, pcs.frame.f.camForward);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec2 res = pcs.frame.f.resolution;
+    if (any(greaterThanEqual(p, ivec2(res)))) return;
+    if (texelFetch(uDepth, p, 0).r <= 0.0) { imageStore(uOut, p, vec4(1.0)); return; }
+    float d0 = viewDepth(p, res);
+    vec3 n0 = texelFetch(uNormal, p, 0).xyz;
+    float sum = 0.0, wsum = 0.0;
+    for (int y = -1; y <= 2; y++)
+        for (int x = -1; x <= 2; x++) {
+            ivec2 q = clamp(p + ivec2(x, y), ivec2(0), ivec2(res) - 1);
+            // Sky pixels sit at infinity (w = 0 with an infinite far plane): skip, they would produce NaN.
+            if (texelFetch(uDepth, q, 0).r <= 0.0) continue;
+            float dq = viewDepth(q, res);
+            float w = exp(-abs(dq - d0) / (0.03 * d0 + 1e-3)) * max(dot(n0, texelFetch(uNormal, q, 0).xyz), 0.0);
+            sum += texelFetch(uAO, q, 0).r * w;
+            wsum += w;
+        }
+    imageStore(uOut, p, vec4(sum / max(wsum, 1e-4)));
+}

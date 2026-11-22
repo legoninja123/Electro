@@ -1,55 +1,60 @@
-#include "bridge.h"
-#include "renderer.h"
-#include "scene.h"
-#include "vk_context.h"
+#include "app.h"
+#include "gui.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <vector>
 
 void loadTestScene(Scene& scene, int grid, int subdiv);
 
-struct Options {
-    bool validation = false;
-    bool testScene = true;
-    int grid = 24;
-    int subdiv = 6;
-    int width = 1600, height = 900;
-    uint16_t port = 52790;
-    std::string capture;
-    int captureFrames = 90;
-    bool waitBridge = false;
-    bool taa = true;
-    VkPresentModeKHR present = VK_PRESENT_MODE_MAILBOX_KHR;
-};
+static constexpr float kDeg = 3.14159265f / 180.0f;
 
-struct App {
-    Options opt;
-    GLFWwindow* window = nullptr;
-    VkContext ctx;
-    Scene scene;
-    Renderer renderer;
-    Bridge bridge;
-    FrameInput frame;
+// ------------------------------------------------------------------ App helpers
+LightingInput App::currentLighting() const {
+    if (bridge.connected() && blenderHasLighting && useBlenderLighting) return blenderLighting;
+    LightingInput l;
+    float az = sunAzimuth * kDeg, el = sunElevation * kDeg;
+    glm::vec3 toSun(std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el));
+    l.sunDir = -toSun;
+    l.sunColor = sunColor;
+    l.sunIntensity = sunElevation > -5.0f ? sunStrength : 0.0f;
+    l.worldColor = worldColor;
+    return l;
+}
 
-    // free camera (Blender convention: Z up)
-    glm::vec3 camPos{-14.0f, -16.0f, 7.0f};
-    float yaw = 0.85f, pitch = -0.28f;
-    float fovY = 0.75f;
-    bool followBridge = true;
-    bool hasBridgeCamera = false;
-    glm::mat4 bridgeView{1.0f};
-    float bridgeFov = 0.75f, bridgeNear = 0.05f;
-    bool bridgeHasScene = false;
-    double lastMouseX = 0, lastMouseY = 0;
-    bool rightDown = false;
-    bool swapchainDirty = false;
-};
+CameraInput App::currentCamera() const {
+    CameraInput c;
+    if (followBlender && hasBlenderCamera) {
+        c.view = blenderView;
+        c.ortho = blenderOrtho;
+        c.fovY = blenderOrtho ? camera.fovY : blenderFov;
+        c.orthoHalfHeight = blenderFov;  // for ortho views Blender sends the half height here
+        c.nearZ = std::max(blenderNear, 0.001f);
+    } else {
+        c.view = camera.view();
+        c.fovY = camera.fovY;
+        c.ortho = camera.ortho;
+        c.orthoHalfHeight = camera.orthoHalfHeight();
+        c.nearZ = std::max(0.01f, camera.distance * 0.001f);
+    }
+    return c;
+}
+
+void App::frameAll() {
+    glm::vec3 c;
+    float r;
+    if (scene.bounds(c, r)) {
+        followBlender = false;
+        camera.frame(c, r);
+    }
+}
 
 // ------------------------------------------------------------------ bridge messages
 struct Reader {
@@ -59,13 +64,7 @@ struct Reader {
     template <typename T>
     T get() {
         T v{};
-        if (left < sizeof(T)) {
-            ok = false;
-            return v;
-        }
-        memcpy(&v, p, sizeof(T));
-        p += sizeof(T);
-        left -= sizeof(T);
+        read(&v, sizeof(T));
         return v;
     }
     void read(void* dst, size_t n) {
@@ -82,10 +81,9 @@ struct Reader {
 static void handleMessage(App& app, BridgeMessage& m) {
     Reader r{m.data.data(), m.data.size()};
     switch (m.type) {
-        case MSG_CONNECTED:
-            break;
         case MSG_DISCONNECTED:
-            app.hasBridgeCamera = false;
+            app.hasBlenderCamera = false;
+            app.blenderHasLighting = false;
             break;
         case MSG_CLEAR:
             app.scene.clear();
@@ -118,16 +116,38 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 r.read(&i.model[0][0], 64);
             }
             if (r.ok) {
+                bool first = !app.bridgeHasScene;
                 app.scene.setInstances(std::move(list));
                 app.bridgeHasScene = true;
+                (void)first;
             }
             break;
         }
         case MSG_CAMERA: {
-            r.read(&app.bridgeView[0][0], 64);
-            app.bridgeFov = r.get<float>();
-            app.bridgeNear = std::max(r.get<float>(), 0.001f);
-            app.hasBridgeCamera = r.ok;
+            glm::mat4 view;
+            r.read(&view[0][0], 64);
+            float fov = r.get<float>();
+            float clip = r.get<float>();
+            uint32_t flags = r.get<uint32_t>();
+            if (!r.ok) break;
+            app.blenderView = view;
+            app.blenderFov = fov;
+            app.blenderNear = clip;
+            app.blenderOrtho = (flags & 1u) != 0;
+            glm::mat4 inv = glm::inverse(view);
+            glm::vec3 eye(inv[3]), fwd = -glm::normalize(glm::vec3(inv[2]));
+            app.blenderDistance = 10.0f;
+            app.blenderPivot = eye + fwd * app.blenderDistance;
+            if (r.left >= 16) {  // newer add-on: pivot + view distance
+                r.read(&app.blenderPivot, 12);
+                app.blenderDistance = r.get<float>();
+            }
+            app.hasBlenderCamera = true;
+            if (app.followBlender) {
+                app.camera.setFromView(view, app.blenderPivot, app.blenderDistance, app.blenderOrtho);
+                if (!app.blenderOrtho) app.camera.fovY = fov;
+                else app.camera.distance = fov / std::tan(app.camera.fovY * 0.5f);  // keep the ortho scale
+            }
             break;
         }
         case MSG_LIGHTING: {
@@ -139,15 +159,12 @@ static void handleMessage(App& app, BridgeMessage& m) {
             float exposure = r.get<float>();
             uint32_t hasSun = r.get<uint32_t>();
             if (!r.ok) break;
-            if (hasSun) {
-                app.frame.sunDir = dir;
-                app.frame.sunColor = col;
-                app.frame.sunIntensity = strength;
-            } else {
-                app.frame.sunIntensity = 0.0f;
-            }
-            app.frame.ambient = amb;
-            app.frame.exposure = exposure;
+            app.blenderLighting.sunDir = dir;
+            app.blenderLighting.sunColor = col;
+            app.blenderLighting.sunIntensity = hasSun ? strength : 0.0f;
+            app.blenderLighting.worldColor = amb;
+            app.settings.exposure = exposure;
+            app.blenderHasLighting = true;
             break;
         }
         default:
@@ -156,60 +173,145 @@ static void handleMessage(App& app, BridgeMessage& m) {
 }
 
 // ------------------------------------------------------------------ input
-static glm::vec3 forwardDir(const App& a) {
-    return {std::cos(a.pitch) * std::cos(a.yaw), std::cos(a.pitch) * std::sin(a.yaw), std::sin(a.pitch)};
+static void scrollCallback(GLFWwindow* w, double, double yoff) {
+    App& a = *(App*)glfwGetWindowUserPointer(w);
+    a.scrollAccum += (float)yoff;
 }
 
-static void keyCallback(GLFWwindow* w, int key, int, int action, int) {
+static void toggleFullscreen(App& a) {
+    static int wx, wy, ww, wh;
+    GLFWmonitor* mon = glfwGetWindowMonitor(a.window);
+    if (mon) {
+        glfwSetWindowMonitor(a.window, nullptr, wx, wy, ww, wh, 0);
+    } else {
+        glfwGetWindowPos(a.window, &wx, &wy);
+        glfwGetWindowSize(a.window, &ww, &wh);
+        GLFWmonitor* m = glfwGetPrimaryMonitor();
+        const GLFWvidmode* mode = glfwGetVideoMode(m);
+        glfwSetWindowMonitor(a.window, m, 0, 0, mode->width, mode->height, mode->refreshRate);
+    }
+}
+
+static void numpad(App& a, int n, bool ctrl) {
+    OrbitCamera& c = a.camera;
+    if (n != 0) a.followBlender = false;
+    switch (n) {
+        case 0: a.followBlender = true; a.renderer.resetHistory(); break;
+        case 1: c.axisView(1, ctrl); break;
+        case 3: c.axisView(3, ctrl); break;
+        case 7: c.axisView(7, ctrl); break;
+        case 5: c.toggleOrtho(); break;
+        case 2: c.orbitStep(0.0f, ctrl ? 0.0f : -15.0f); break;
+        case 8: c.orbitStep(0.0f, 15.0f); break;
+        case 4: c.orbitStep(15.0f, 0.0f); break;
+        case 6: c.orbitStep(-15.0f, 0.0f); break;
+        case 9: c.orbitStep(180.0f, 0.0f); break;
+        default: break;
+    }
+}
+
+static void keyCallback(GLFWwindow* w, int key, int, int action, int mods) {
     App& a = *(App*)glfwGetWindowUserPointer(w);
-    if (action != GLFW_PRESS) return;
+    if (action != GLFW_PRESS && action != GLFW_REPEAT) return;
+    bool ctrl = (mods & GLFW_MOD_CONTROL) != 0, shift = (mods & GLFW_MOD_SHIFT) != 0;
+
+    if (a.camera.walking()) {
+        if (key == GLFW_KEY_ESCAPE) {
+            a.camera.endWalk(false);
+            glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        } else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_SPACE || key == GLFW_KEY_KP_ENTER) {
+            a.camera.endWalk(true);
+            glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
+        return;
+    }
+    if (key == GLFW_KEY_SPACE && ctrl) { a.showUi = !a.showUi; return; }
+    if (key == GLFW_KEY_F11) { toggleFullscreen(a); return; }
+    if (gui::wantKeyboard()) return;
+
+    if (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_9) { numpad(a, key - GLFW_KEY_KP_0, ctrl); return; }
+    if (a.emulateNumpad && key >= GLFW_KEY_0 && key <= GLFW_KEY_9) { numpad(a, key - GLFW_KEY_0, ctrl); return; }
     switch (key) {
-        case GLFW_KEY_ESCAPE: glfwSetWindowShouldClose(w, 1); break;
-        case GLFW_KEY_1: a.frame.debugMode = DEBUG_LIT; a.renderer.resetHistory(); break;
-        case GLFW_KEY_2: a.frame.debugMode = DEBUG_MESHLETS; a.renderer.resetHistory(); break;
-        case GLFW_KEY_3: a.frame.debugMode = DEBUG_NORMALS; a.renderer.resetHistory(); break;
-        case GLFW_KEY_T: a.frame.taa = !a.frame.taa; break;
-        case GLFW_KEY_C: a.frame.freezeCulling = !a.frame.freezeCulling; break;
-        case GLFW_KEY_F: a.followBridge = !a.followBridge; break;
-        case GLFW_KEY_V:
-            a.opt.present = a.opt.present == VK_PRESENT_MODE_IMMEDIATE_KHR ? VK_PRESENT_MODE_MAILBOX_KHR
-                            : a.opt.present == VK_PRESENT_MODE_MAILBOX_KHR ? VK_PRESENT_MODE_FIFO_KHR
-                                                                           : VK_PRESENT_MODE_IMMEDIATE_KHR;
-            a.swapchainDirty = true;
+        case GLFW_KEY_HOME:
+        case GLFW_KEY_KP_DECIMAL: a.frameAll(); break;
+        case GLFW_KEY_KP_ADD: a.followBlender = false; a.camera.zoom(1.0f); break;
+        case GLFW_KEY_KP_SUBTRACT: a.followBlender = false; a.camera.zoom(-1.0f); break;
+        case GLFW_KEY_N: a.showProperties = !a.showProperties; break;
+        case GLFW_KEY_GRAVE_ACCENT:
+            if (shift) {
+                a.followBlender = false;
+                a.camera.beginWalk();
+                glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+                glfwGetCursorPos(w, &a.lastX, &a.lastY);
+            }
+            break;
+        case GLFW_KEY_Q:
+            if (ctrl) glfwSetWindowShouldClose(w, 1);
             break;
         default: break;
     }
 }
 
-static void updateFreeCamera(App& a, float dt) {
+static void updateInput(App& a, float dt) {
     GLFWwindow* w = a.window;
     double mx, my;
     glfwGetCursorPos(w, &mx, &my);
-    bool rd = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
-    if (rd && a.rightDown) {
-        a.yaw -= (float)(mx - a.lastMouseX) * 0.0025f;
-        a.pitch -= (float)(my - a.lastMouseY) * 0.0025f;
-        a.pitch = glm::clamp(a.pitch, -1.55f, 1.55f);
-    }
-    if (rd) a.followBridge = false;
-    a.rightDown = rd;
-    a.lastMouseX = mx;
-    a.lastMouseY = my;
+    float dx = (float)(mx - a.lastX), dy = (float)(my - a.lastY);
+    a.lastX = mx;
+    a.lastY = my;
+    bool shift = glfwGetKey(w, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS || glfwGetKey(w, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+    bool ctrl = glfwGetKey(w, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS || glfwGetKey(w, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
+    bool alt = glfwGetKey(w, GLFW_KEY_LEFT_ALT) == GLFW_PRESS || glfwGetKey(w, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS;
+    float scroll = a.scrollAccum;
+    a.scrollAccum = 0.0f;
 
-    glm::vec3 f = forwardDir(a);
-    glm::vec3 right = glm::normalize(glm::cross(f, glm::vec3(0, 0, 1)));
-    glm::vec3 move(0.0f);
-    if (glfwGetKey(w, GLFW_KEY_W) == GLFW_PRESS) move += f;
-    if (glfwGetKey(w, GLFW_KEY_S) == GLFW_PRESS) move -= f;
-    if (glfwGetKey(w, GLFW_KEY_D) == GLFW_PRESS) move += right;
-    if (glfwGetKey(w, GLFW_KEY_A) == GLFW_PRESS) move -= right;
-    if (glfwGetKey(w, GLFW_KEY_E) == GLFW_PRESS) move.z += 1;
-    if (glfwGetKey(w, GLFW_KEY_Q) == GLFW_PRESS) move.z -= 1;
-    if (glm::length(move) > 0) {
-        a.followBridge = false;
-        float speed = glfwGetKey(w, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ? 40.0f : 8.0f;
-        a.camPos += glm::normalize(move) * speed * dt;
+    // ---- walk mode
+    if (a.camera.walking()) {
+        a.camera.walkLook(dx, dy);
+        glm::vec3 m(0.0f);
+        if (glfwGetKey(w, GLFW_KEY_W) == GLFW_PRESS) m.y += 1;
+        if (glfwGetKey(w, GLFW_KEY_S) == GLFW_PRESS) m.y -= 1;
+        if (glfwGetKey(w, GLFW_KEY_D) == GLFW_PRESS) m.x += 1;
+        if (glfwGetKey(w, GLFW_KEY_A) == GLFW_PRESS) m.x -= 1;
+        if (glfwGetKey(w, GLFW_KEY_E) == GLFW_PRESS) m.z += 1;
+        if (glfwGetKey(w, GLFW_KEY_Q) == GLFW_PRESS) m.z -= 1;
+        a.camera.walkMove(m, dt, shift);
+        if (scroll != 0.0f) a.camera.walkSpeed = std::clamp(a.camera.walkSpeed * std::pow(1.25f, scroll), 0.1f, 500.0f);
+        bool lmb = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        bool rmb = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        if (lmb || rmb) {
+            a.camera.endWalk(lmb);
+            glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
+        return;
     }
+
+    // ---- start / stop mouse navigation (Blender: MMB, or Alt+LMB when emulating 3 buttons)
+    bool mmb = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
+    bool emu = a.emulate3Button && alt && glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    bool navButton = mmb || emu;
+    if (!navButton) {
+        a.nav = NavMode::None;
+    } else if (a.nav == NavMode::None && !gui::wantMouse()) {
+        a.nav = shift ? NavMode::Pan : ctrl ? NavMode::Zoom : NavMode::Orbit;
+        a.followBlender = false;
+    }
+    float vh = (float)a.ctx.swapExtent.height;
+    switch (a.nav) {
+        case NavMode::Orbit: a.camera.orbit(dx, dy); break;
+        case NavMode::Pan: a.camera.pan(dx, dy, vh); break;
+        case NavMode::Zoom: a.camera.dolly(dy); break;
+        default: break;
+    }
+
+    if (scroll != 0.0f && !gui::wantMouse()) {
+        a.followBlender = false;
+        float step = 40.0f * scroll;
+        if (ctrl) a.camera.pan(step, 0.0f, vh);
+        else if (shift) a.camera.pan(0.0f, step, vh);
+        else a.camera.zoom(scroll);
+    }
+    a.camera.update(dt);
 }
 
 static bool recreateSwapchain(App& a) {
@@ -220,14 +322,6 @@ static bool recreateSwapchain(App& a) {
     if (!a.ctx.createSwapchain((uint32_t)w, (uint32_t)h, a.opt.present)) return false;
     a.renderer.onSwapchainRecreated();
     return true;
-}
-
-static const char* presentName(VkPresentModeKHR m) {
-    switch (m) {
-        case VK_PRESENT_MODE_IMMEDIATE_KHR: return "immediate";
-        case VK_PRESENT_MODE_MAILBOX_KHR: return "mailbox";
-        default: return "vsync";
-    }
 }
 
 static Options parseArgs(int argc, char** argv) {
@@ -248,6 +342,11 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--vsync") o.present = VK_PRESENT_MODE_FIFO_KHR;
         else if (a == "--uncapped") o.present = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (a == "--no-taa") o.taa = false;
+        else if (a == "--no-ui") o.ui = false;
+        else if (a == "--maximized") o.maximized = true;
+        else if (a == "--view") o.view = next();
+        else if (a == "--debug") o.debugMode = atoi(next());
+        else if (a == "--set") o.sets.push_back(next());
     }
     return o;
 }
@@ -255,13 +354,37 @@ static Options parseArgs(int argc, char** argv) {
 int main(int argc, char** argv) {
     App app;
     app.opt = parseArgs(argc, argv);
-    app.frame.taa = app.opt.taa;
+    app.settings.taa = app.opt.taa;
+    app.settings.debugMode = (uint32_t)app.opt.debugMode;
+    for (const std::string& kv : app.opt.sets) {  // --set name=value (testing / scripting)
+        size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = kv.substr(0, eq);
+        float v = (float)atof(kv.c_str() + eq + 1);
+        RenderSettings& r = app.settings;
+        if (k == "sharpen") r.sharpen = v;
+        else if (k == "bloom") r.bloom = v != 0.0f;
+        else if (k == "ao") r.ao = v != 0.0f;
+        else if (k == "shadows") r.shadows = v != 0.0f;
+        else if (k == "taa") r.taa = v != 0.0f;
+        else if (k == "exposure") r.exposure = v;
+        else if (k == "sky") r.skyIntensity = v;
+        else if (k == "ibl") r.iblIntensity = v;
+        else if (k == "sun") app.sunStrength = v;
+        else if (k == "elevation") app.sunElevation = v;
+        else if (k == "azimuth") app.sunAzimuth = v;
+    }
+    app.showUi = app.opt.ui;
+    app.testGrid = app.opt.grid;
 
     if (!glfwInit()) return 1;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    if (app.opt.maximized) glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
     app.window = glfwCreateWindow(app.opt.width, app.opt.height, "Blender RT", nullptr, nullptr);
     glfwSetWindowUserPointer(app.window, &app);
+    // Install our callbacks first; ImGui's GLFW backend chains to them.
     glfwSetKeyCallback(app.window, keyCallback);
+    glfwSetScrollCallback(app.window, scrollCallback);
 
     if (!app.ctx.init(app.window, app.opt.validation)) return 1;
     int fbw, fbh;
@@ -269,35 +392,42 @@ int main(int argc, char** argv) {
     app.ctx.createSwapchain((uint32_t)fbw, (uint32_t)fbh, app.opt.present);
     app.scene.init(&app.ctx);
     app.renderer.init(&app.ctx);
+    gui::init(app);
     app.bridge.start(app.opt.port);
 
+    bool framedTestScene = false;
     if (app.opt.testScene && !app.opt.waitBridge) loadTestScene(app.scene, app.opt.grid, app.opt.subdiv);
+    glfwGetCursorPos(app.window, &app.lastX, &app.lastY);
 
     auto last = std::chrono::high_resolution_clock::now();
-    double titleTimer = 0;
-    int frames = 0, readyFrames = 0;
+    double fpsTimer = 0;
+    int fpsFrames = 0, readyFrames = 0;
     uint64_t frameIndex = 0;
-    float cpuMsAccum = 0;
+    float cpuAccum = 0;
 
     while (!glfwWindowShouldClose(app.window)) {
         glfwPollEvents();
         auto now = std::chrono::high_resolution_clock::now();
-        float dt = std::chrono::duration<float>(now - last).count();
+        float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.1f);
         last = now;
+        auto cpuStart = now;
 
         BridgeMessage msg;
         while (app.bridge.poll(msg)) handleMessage(app, msg);
-
-        updateFreeCamera(app, dt);
-        if (app.followBridge && app.hasBridgeCamera) {
-            app.frame.view = app.bridgeView;
-            app.frame.fovY = app.bridgeFov;
-            app.frame.nearZ = app.bridgeNear;
-        } else {
-            app.frame.view = glm::lookAt(app.camPos, app.camPos + forwardDir(app), glm::vec3(0, 0, 1));
-            app.frame.fovY = app.fovY;
-            app.frame.nearZ = 0.05f;
+        if (app.requestClearScene) {
+            app.scene.clear();
+            app.requestClearScene = false;
         }
+        if (app.requestTestScene) {
+            app.scene.clear();
+            loadTestScene(app.scene, app.testGrid, app.opt.subdiv);
+            app.requestTestScene = false;
+            framedTestScene = false;
+        }
+
+        gui::newFrame();
+        updateInput(app, dt);
+        gui::build(app);
 
         if (app.swapchainDirty) {
             if (!recreateSwapchain(app)) {
@@ -307,53 +437,66 @@ int main(int argc, char** argv) {
             app.swapchainDirty = false;
         }
 
-        auto cpuStart = std::chrono::high_resolution_clock::now();
         app.scene.update(frameIndex);
-        bool ok = app.renderer.drawFrame(app.scene, app.frame);
-        cpuMsAccum += std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - cpuStart).count();
+        // Frame the procedural test scene nicely once it has been built.
+        if (!framedTestScene && !app.bridge.connected() && app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0) {
+            app.camera.pivot = glm::vec3(0.0f, 0.0f, 1.0f);
+            app.camera.distance = 26.0f;
+            float yaw, pitch, dist;
+            if (!app.opt.view.empty() && sscanf(app.opt.view.c_str(), "%f,%f,%f", &yaw, &pitch, &dist) == 3) {
+                app.camera.yaw = yaw * kDeg;
+                app.camera.pitch = pitch * kDeg;
+                app.camera.distance = dist;
+            }
+            framedTestScene = true;
+        }
+
+        CameraInput cam = app.currentCamera();
+        LightingInput light = app.currentLighting();
+        bool ok = app.renderer.drawFrame(app.scene, cam, light, app.settings,
+                                         [&](VkCommandBuffer cmd) { gui::render(cmd); });
+        cpuAccum += std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - cpuStart).count();
         frameIndex++;
         if (!ok) app.swapchainDirty = true;
-
         int w, h;
         glfwGetFramebufferSize(app.window, &w, &h);
         if ((uint32_t)w != app.ctx.swapExtent.width || (uint32_t)h != app.ctx.swapExtent.height) app.swapchainDirty = true;
 
-        // capture mode (used for automated testing)
+        app.frameTimes[app.frameTimeIndex] = dt * 1000.0f;
+        app.frameTimeIndex = (app.frameTimeIndex + 1) % 240;
+        fpsFrames++;
+        fpsTimer += dt;
+        if (fpsTimer > 0.5) {
+            app.fps = (float)(fpsFrames / fpsTimer);
+            app.cpuMs = cpuAccum / fpsFrames;
+            fpsTimer = 0;
+            fpsFrames = 0;
+            cpuAccum = 0;
+        }
+
+        // capture mode (automated testing)
         if (!app.opt.capture.empty()) {
-            bool sceneReady = app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0 &&
-                              (!app.opt.waitBridge || app.bridgeHasScene);
-            if (sceneReady) readyFrames++;
+            bool ready = app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0 &&
+                         (!app.opt.waitBridge || app.bridgeHasScene);
+            if (ready) readyFrames++;
             if (readyFrames == app.opt.captureFrames) app.renderer.requestCapture(app.opt.capture);
             if (app.renderer.captureDone()) {
                 printf("STATS gpu_ms=%.3f visible_meshlets=%u visible_tris=%u scene_tris=%llu instances=%zu meshes=%zu\n",
                        app.renderer.gpuMs, app.renderer.visibleMeshlets, app.renderer.visibleTriangles,
                        (unsigned long long)app.scene.totalTriangles(), app.scene.instanceCount(), app.scene.meshCount());
+                printf("PASSES");
+                for (uint32_t i = 0; i < Renderer::kTimers - 1; i++)
+                    printf(" %s=%.3f", Renderer::kTimerNames[i], app.renderer.passMs[i]);
+                printf("\n");
                 fflush(stdout);
                 break;
             }
-        }
-
-        frames++;
-        titleTimer += dt;
-        if (titleTimer > 0.5) {
-            char title[512];
-            snprintf(title, sizeof(title),
-                     "Blender RT | %.0f fps | GPU %.2f ms | CPU %.2f ms | visible %.2fM tris / %u meshlets | scene %.1fM tris, "
-                     "%zu inst | %s%s%s | %s",
-                     frames / titleTimer, app.renderer.gpuMs, cpuMsAccum / frames, app.renderer.visibleTriangles / 1e6,
-                     app.renderer.visibleMeshlets, app.scene.totalTriangles() / 1e6, app.scene.instanceCount(),
-                     app.bridge.connected() ? "Blender connected" : "Blender not connected",
-                     app.frame.taa ? " | TAA" : " | TAA off", app.frame.freezeCulling ? " | CULL FROZEN" : "",
-                     presentName(app.ctx.presentMode));
-            glfwSetWindowTitle(app.window, title);
-            titleTimer = 0;
-            frames = 0;
-            cpuMsAccum = 0;
         }
     }
 
     vkDeviceWaitIdle(app.ctx.device);
     app.bridge.stop();
+    gui::shutdown();
     app.scene.destroy();
     app.renderer.destroy();
     app.ctx.destroy();

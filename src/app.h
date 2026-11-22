@@ -1,0 +1,91 @@
+#pragma once
+#include "bridge.h"
+#include "camera.h"
+#include "renderer.h"
+#include "scene.h"
+#include "vk_context.h"
+
+#include <glm/glm.hpp>
+
+#include <string>
+#include <vector>
+
+struct GLFWwindow;
+
+struct Options {
+    bool validation = false;
+    bool testScene = true;
+    int grid = 24;
+    int subdiv = 6;
+    int width = 1600, height = 900;
+    uint16_t port = 52790;
+    std::string capture;
+    int captureFrames = 90;
+    bool waitBridge = false;
+    bool taa = true;
+    bool ui = true;
+    bool maximized = false;
+    std::string view;  // "yaw,pitch,distance" in degrees/meters (test captures)
+    int debugMode = 0;
+    std::vector<std::string> sets;
+    VkPresentModeKHR present = VK_PRESENT_MODE_MAILBOX_KHR;
+};
+
+enum class NavMode { None, Orbit, Pan, Zoom };
+
+struct App {
+    Options opt;
+    GLFWwindow* window = nullptr;
+    VkContext ctx;
+    Scene scene;
+    Renderer renderer;
+    Bridge bridge;
+
+    OrbitCamera camera;
+    RenderSettings settings;
+
+    // Standalone sun / world (used when Blender isn't driving the lighting)
+    float sunAzimuth = 35.0f;    // degrees
+    float sunElevation = 38.0f;  // degrees
+    glm::vec3 sunColor{1.0f, 0.96f, 0.9f};
+    float sunStrength = 3.2f;
+    glm::vec3 worldColor{0.05f, 0.05f, 0.05f};
+
+    // Blender state
+    bool useBlenderLighting = true;
+    bool blenderHasLighting = false;
+    LightingInput blenderLighting;
+    bool followBlender = true;
+    bool hasBlenderCamera = false;
+    glm::mat4 blenderView{1.0f};
+    float blenderFov = 0.75f, blenderNear = 0.01f;
+    bool blenderOrtho = false;
+    glm::vec3 blenderPivot{0.0f};
+    float blenderDistance = 10.0f;
+    bool bridgeHasScene = false;
+
+    // Input
+    NavMode nav = NavMode::None;
+    double lastX = 0.0, lastY = 0.0;
+    float scrollAccum = 0.0f;
+    bool emulate3Button = false;
+    bool emulateNumpad = false;
+
+    // UI
+    bool showUi = true;
+    bool showProperties = true;
+    bool showStats = true;
+    bool showGizmo = true;
+    bool showHelp = false;
+    float frameTimes[240] = {};
+    int frameTimeIndex = 0;
+    float fps = 0.0f, cpuMs = 0.0f;
+    int testGrid = 24;
+    bool requestTestScene = false;
+    bool requestClearScene = false;
+    bool swapchainDirty = false;
+
+    LightingInput currentLighting() const;
+    CameraInput currentCamera() const;
+    void frameAll();
+};

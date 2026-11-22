@@ -107,9 +107,16 @@ public:
     SceneGpuView prepare(uint32_t slot);
 
     uint64_t totalTriangles() const { return totalTris; }
+    // World-space bounding sphere of all instances (false if the scene is empty).
+    bool bounds(glm::vec3& center, float& radius) const {
+        center = boundsCenter;
+        radius = boundsRadius;
+        return boundsRadius > 0.0f;
+    }
     size_t meshCount() const { return meshes.size(); }
     size_t instanceCount() const { return instances.size(); }
     int pendingBuilds() const { return pending; }
+    uint64_t version() const { return version_; }
 
 private:
     struct BuiltMesh {
@@ -121,12 +128,14 @@ private:
         std::vector<uint32_t> meshletTriangles;
         std::vector<GpuMeshlet> meshlets;
         uint32_t triangleCount = 0;
+        glm::vec4 sphere{0.0f};
     };
     struct MeshGpu {
         Buffer vertices, meshletVertices, meshletTriangles, meshlets;
         uint32_t meshletCount = 0;
         uint32_t triangleCount = 0;
         Material mat;
+        glm::vec4 sphere{0.0f};
     };
     struct SlotBuffers {
         Buffer meshes, instances, tasks;
@@ -155,11 +164,13 @@ private:
     std::vector<std::pair<uint64_t, Buffer>> garbage;
     uint64_t currentFrame = 0;
 
-    uint64_t version = 1;
+    uint64_t version_ = 1;
     uint64_t cpuVersion = 0;
     std::vector<GpuMesh> cpuMeshes;
     std::vector<GpuInstance> cpuInstances;
     std::vector<glm::uvec2> cpuTasks;
     uint64_t totalTris = 0;
+    glm::vec3 boundsCenter{0.0f};
+    float boundsRadius = 0.0f;
     SlotBuffers slots[kSlots];
 };

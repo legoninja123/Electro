@@ -117,6 +117,13 @@ void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::
         g.triangleOffset = m.triangle_offset;
         g.counts = m.vertex_count | (m.triangle_count << 8);
     }
+    glm::vec3 bmin(1e30f), bmax(-1e30f);
+    for (auto& v : verts) {
+        glm::vec3 p(v.pos[0], v.pos[1], v.pos[2]);
+        bmin = glm::min(bmin, p);
+        bmax = glm::max(bmax, p);
+    }
+    out.sphere = glm::vec4((bmin + bmax) * 0.5f, glm::length(bmax - bmin) * 0.5f);
     out.vertices = std::move(verts);
     out.meshletVertices.assign(mlVerts.begin(), mlVerts.end());
     out.meshletTriangles.resize((mlTris.size() + 3) / 4);
@@ -152,7 +159,7 @@ void Scene::removeMesh(uint32_t meshId) {
     if (it != meshes.end()) {
         retire(it->second);
         meshes.erase(it);
-        version++;
+        version_++;
     }
 }
 
@@ -161,7 +168,7 @@ void Scene::setInstances(std::vector<InstanceDesc> list) {
     for (auto& i : instances) prevModels[i.id] = i.model;
     instances = std::move(list);
     motionSettleFrames = 2;  // update() of this frame -> 1 (render with prev), next frame -> 0 (settle)
-    version++;
+    version_++;
 }
 
 void Scene::clear() {
@@ -170,7 +177,7 @@ void Scene::clear() {
     for (auto& [id, g] : generations) g++;
     instances.clear();
     prevModels.clear();
-    version++;
+    version_++;
 }
 
 void Scene::update(uint64_t frameIndex) {
@@ -179,7 +186,7 @@ void Scene::update(uint64_t frameIndex) {
     // After one frame with motion vectors for moved objects, settle prev = current.
     if (motionSettleFrames > 0 && --motionSettleFrames == 0) {
         prevModels.clear();
-        version++;
+        version_++;
     }
 
     std::vector<BuiltMesh> ready;
@@ -195,7 +202,7 @@ void Scene::update(uint64_t frameIndex) {
         MeshGpu& m = meshes[bm.meshId];
         m.mat = bm.mat;
         if (bm.meshlets.empty()) {
-            version++;
+            version_++;
             continue;
         }
         const VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -207,8 +214,9 @@ void Scene::update(uint64_t frameIndex) {
         };
         ctx->uploadBuffers(reqs);
         m.meshletCount = (uint32_t)bm.meshlets.size();
+        m.sphere = bm.sphere;
         m.triangleCount = bm.triangleCount;
-        version++;
+        version_++;
     }
 
     // Free buffers no frame in flight can still reference.
@@ -228,6 +236,7 @@ void Scene::rebuildCpuArrays() {
     cpuTasks.clear();
     totalTris = 0;
     std::unordered_map<uint32_t, uint32_t> tableIndex;
+    glm::vec3 wmin(1e30f), wmax(-1e30f);
     for (auto& [id, m] : meshes) {
         if (m.meshletCount == 0) continue;
         tableIndex[id] = (uint32_t)cpuMeshes.size();
@@ -261,8 +270,18 @@ void Scene::rebuildCpuArrays() {
         cpuInstances.push_back(g);
         for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuTasks.push_back({gi, s});
         totalTris += m.triangleCount;
+        glm::vec3 c = glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f));
+        float r = m.sphere.w * smax;
+        wmin = glm::min(wmin, c - r);
+        wmax = glm::max(wmax, c + r);
     }
-    cpuVersion = version;
+    if (wmax.x >= wmin.x) {
+        boundsCenter = (wmin + wmax) * 0.5f;
+        boundsRadius = std::max(glm::length(wmax - wmin) * 0.5f, 0.01f);
+    } else {
+        boundsRadius = 0.0f;
+    }
+    cpuVersion = version_;
 }
 
 void Scene::ensure(Buffer& b, size_t bytes) {
@@ -274,8 +293,8 @@ void Scene::ensure(Buffer& b, size_t bytes) {
 
 SceneGpuView Scene::prepare(uint32_t slot) {
     SlotBuffers& s = slots[slot];
-    if (s.version != version) {
-        if (cpuVersion != version) rebuildCpuArrays();
+    if (s.version != version_) {
+        if (cpuVersion != version_) rebuildCpuArrays();
         size_t mb = cpuMeshes.size() * sizeof(GpuMesh);
         size_t ib = cpuInstances.size() * sizeof(GpuInstance);
         size_t tb = cpuTasks.size() * sizeof(glm::uvec2);
@@ -289,7 +308,7 @@ SceneGpuView Scene::prepare(uint32_t slot) {
         ctx->flush(s.instances);
         ctx->flush(s.tasks);
         s.taskCount = (uint32_t)cpuTasks.size();
-        s.version = version;
+        s.version = version_;
     }
     return {s.meshes.address, s.instances.address, s.tasks.address, s.taskCount};
 }

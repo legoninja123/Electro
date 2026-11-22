@@ -4,23 +4,58 @@
 
 #include <glm/glm.hpp>
 
+#include <functional>
 #include <string>
 
-enum DebugMode : uint32_t { DEBUG_LIT = 0, DEBUG_MESHLETS = 1, DEBUG_NORMALS = 2 };
+enum DebugMode : uint32_t {
+    DEBUG_LIT = 0,
+    DEBUG_MESHLETS = 1,
+    DEBUG_NORMALS = 2,
+    DEBUG_BASECOLOR = 3,
+    DEBUG_AO = 4,
+    DEBUG_SHADOWS = 5,
+    DEBUG_LIGHTING = 6,
+    DEBUG_CASCADES = 7,
+};
 
-struct FrameInput {
-    glm::mat4 view{1.0f};
-    float fovY = 0.8f;
-    float nearZ = 0.05f;
-    glm::vec3 sunDir{-0.4f, -0.3f, -0.85f};  // direction the light travels
-    glm::vec3 sunColor{1.0f};
-    float sunIntensity = 4.0f;
-    glm::vec3 ambient{0.2f, 0.25f, 0.32f};
-    float exposure = 0.0f;  // stops, like Blender
+struct RenderSettings {
     uint32_t debugMode = DEBUG_LIT;
+    float exposure = 0.0f;  // stops, like Blender
     bool taa = true;
+    float sharpen = 0.2f;
+    bool shadows = true;
+    uint32_t shadowResolution = 2048;
+    float shadowDistance = 120.0f;
+    float cascadeLambda = 0.82f;
+    float shadowSoftness = 1.2f;
+    float shadowBias = 1.0f;
+    float shadowSlopeBias = 2.0f;
+    bool shadowSingleSided = true;  // cull caster backfaces (fast; correct for closed meshes)
+    bool shadowCache = true;        // far cascades update every 2nd/4th frame
+    bool ao = true;
+    float aoRadius = 0.8f;
+    float aoStrength = 1.0f;
+    bool bloom = true;
+    float bloomIntensity = 0.05f;
+    bool proceduralSky = true;
+    float skyIntensity = 1.0f;
+    float iblIntensity = 1.0f;
     bool freezeCulling = false;
-    float sharpen = 0.25f;
+};
+
+struct CameraInput {
+    glm::mat4 view{1.0f};
+    float fovY = 0.75f;
+    float nearZ = 0.05f;
+    bool ortho = false;
+    float orthoHalfHeight = 10.0f;
+};
+
+struct LightingInput {
+    glm::vec3 sunDir{-0.45f, -0.35f, -0.82f};  // direction the light travels
+    glm::vec3 sunColor{1.0f, 0.96f, 0.9f};
+    float sunIntensity = 4.0f;
+    glm::vec3 worldColor{0.05f, 0.05f, 0.05f};
 };
 
 // Matches FrameData in shaders/common.glsl (scalar layout).
@@ -28,23 +63,50 @@ struct GpuFrameData {
     glm::mat4 viewProj;
     glm::mat4 viewProjNoJitter;
     glm::mat4 prevViewProjNoJitter;
-    glm::vec4 frustum[5];
+    glm::mat4 invViewProj;
+    glm::mat4 shadowMatrices[4];
+    glm::vec4 cascadeSplits;
+    glm::vec4 cascadeTexel;
     glm::vec3 camPos;
     float exposure;
+    glm::vec3 camForward;
+    uint32_t flags;
     glm::vec3 sunDir;
     float sunIntensity;
     glm::vec3 sunColor;
     uint32_t debugMode;
-    glm::vec3 ambientColor;
-    uint32_t taskCount;
+    glm::vec3 worldColor;
+    float iblIntensity;
     glm::vec2 resolution;
     uint32_t taskDispatchX;
-    uint32_t cullFlags;
+    uint32_t taskCount;
+    float shadowSoftness, shadowBias, aoRadius, aoStrength;
+    uint32_t frameIndex;
+    float projScale;
+    float envMips;
+    float shadowMapSize;
 };
+
+// Matches ViewData in shaders/common.glsl.
+struct GpuViewData {
+    glm::mat4 viewProj;
+    glm::vec4 frustum[5];
+    glm::vec3 camPos;
+    uint32_t flags;
+    glm::vec3 viewDir;
+    float pad0;
+    glm::vec2 resolution;
+    glm::vec2 pad1;
+};
+static_assert(sizeof(GpuViewData) == 192);
 
 class Renderer {
 public:
     static constexpr uint32_t kFrames = Scene::kSlots;
+    static constexpr uint32_t kCascades = 4;
+    static constexpr uint32_t kTimers = 8;
+    static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows", "G-buffer", "AO", "Lighting",
+                                                              "TAA",     "Bloom",    "Tonemap + UI"};
 
     void init(VkContext* ctx);
     void destroy();
@@ -54,9 +116,12 @@ public:
     bool captureDone() const { return captured; }
 
     // Returns false if the swapchain is out of date and must be recreated.
-    bool drawFrame(Scene& scene, const FrameInput& in);
+    // `drawUi` is called inside the final swapchain render pass.
+    bool drawFrame(Scene& scene, const CameraInput& cam, const LightingInput& light, const RenderSettings& rs,
+                   const std::function<void(VkCommandBuffer)>& drawUi);
 
     float gpuMs = 0.0f;
+    float passMs[kTimers - 1] = {};
     uint32_t visibleMeshlets = 0;
     uint32_t visibleTriangles = 0;
 
@@ -67,37 +132,87 @@ private:
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore acquired = VK_NULL_HANDLE;
         Buffer frameData;
+        Buffer viewData;  // main view + cascades
         Buffer statsReadback;
         VkQueryPool queries = VK_NULL_HANDLE;
         bool submitted = false;
     };
+    struct ComputePass {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+        std::vector<VkDescriptorType> types;
+    };
+    struct Binding {
+        VkSampler sampler;
+        VkImageView view;
+        VkImageLayout layout;
+    };
+
+    ComputePass makeCompute(const char* spv, std::vector<VkDescriptorType> types, uint32_t pushSize);
+    void destroyCompute(ComputePass& p);
+    void dispatch(VkCommandBuffer cmd, ComputePass& p, std::initializer_list<Binding> bindings, const void* push,
+                  uint32_t pushSize, uint32_t x, uint32_t y, uint32_t z = 1);
 
     void createPipelines();
+    void createShadowMap(uint32_t size);
+    void destroyShadowMap();
+    void createEnvironment();
     void createTargets();
     void destroyTargets();
+    void bakeEnvironment(VkCommandBuffer cmd, const LightingInput& light, const RenderSettings& rs);
+    void computeCascades(const CameraInput& cam, const glm::vec3& sunDir, const RenderSettings& rs, GpuFrameData& fd,
+                         GpuViewData* views);
     void writeCapture(uint32_t width, uint32_t height);
 
     VkContext* ctx = nullptr;
     FrameSlot slots[kFrames];
-    std::vector<VkSemaphore> renderDone;  // one per swapchain image
+    std::vector<VkSemaphore> renderDone;
     uint64_t frameIndex = 0;
 
-    Image hdr, velocity, depth, history[2];
+    // render targets
+    Image gBase, gNormal, gEmission, velocity, depth, hdr, aoRaw, ao, history[2];
+    Image bloom;
+    std::vector<VkImageView> bloomMipViews;
     uint32_t historyIndex = 0;
     bool historyValid = false;
+
+    // shadows
+    Image shadowMap;
+    std::vector<VkImageView> shadowLayerViews;
+    uint32_t shadowSize = 0;
+
+    // environment
+    Image skyCube, envSpec, envIrr;
+    VkImageView skyStorageView = VK_NULL_HANDLE, irrStorageView = VK_NULL_HANDLE;
+    std::vector<VkImageView> envSpecMipViews;
+    bool envValid = false;
+    glm::vec4 envKey[3] = {};
+
     Buffer stats;
     Buffer captureBuffer;
     std::string capturePath;
     bool captured = false;
 
-    VkSampler linearSampler = VK_NULL_HANDLE, pointSampler = VK_NULL_HANDLE;
-    VkPipelineLayout meshLayout = VK_NULL_HANDLE, taaLayout = VK_NULL_HANDLE, tonemapLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout taaSetLayout = VK_NULL_HANDLE, tonemapSetLayout = VK_NULL_HANDLE;
-    VkPipeline meshPipeline = VK_NULL_HANDLE, taaPipeline = VK_NULL_HANDLE, tonemapPipeline = VK_NULL_HANDLE;
+    VkSampler linearSampler = VK_NULL_HANDLE, pointSampler = VK_NULL_HANDLE, shadowSampler = VK_NULL_HANDLE,
+              cubeSampler = VK_NULL_HANDLE;
+    VkPipelineLayout drawLayout = VK_NULL_HANDLE, tonemapLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout tonemapSetLayout = VK_NULL_HANDLE;
+    VkPipeline gbufferPipeline = VK_NULL_HANDLE, shadowPipeline = VK_NULL_HANDLE, tonemapPipeline = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
+    ComputePass lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+        bloomUpPass;
 
+    // Last rendered state of each cascade (far cascades are refreshed less often).
+    glm::mat4 cascadeMatrix[kCascades]{};
+    float cascadeTexelSize[kCascades]{};
+    GpuViewData cascadeView[kCascades]{};
+    bool cascadeValid[kCascades]{};
+    bool cascadeRender[kCascades]{};
+    glm::vec3 lastSunDir{0.0f};
+    uint64_t lastSceneVersion = 0;
+    float lastShadowSettings[6]{};
     glm::mat4 prevViewProj{1.0f};
     bool hasPrev = false;
-    glm::vec4 frozenFrustum[5]{};
-    glm::vec3 frozenCamPos{0.0f};
+    GpuViewData frozenView{};
 };

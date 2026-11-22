@@ -1,0 +1,27 @@
+#version 460
+// Bloom upsample: 3x3 tent of the lower mip added onto the current mip (in place).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uLower;
+layout(set = 0, binding = 1, rgba16f) uniform image2D uCur;
+layout(push_constant) uniform Push {
+    vec2 lowerTexel;
+    vec2 dstSize;
+} pcs;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pcs.dstSize)))) return;
+    vec2 uv = (vec2(p) + 0.5) / pcs.dstSize;
+    vec2 t = pcs.lowerTexel;
+    vec3 s = textureLod(uLower, uv + t * vec2(-1, -1), 0.0).rgb * 1.0;
+    s += textureLod(uLower, uv + t * vec2(0, -1), 0.0).rgb * 2.0;
+    s += textureLod(uLower, uv + t * vec2(1, -1), 0.0).rgb * 1.0;
+    s += textureLod(uLower, uv + t * vec2(-1, 0), 0.0).rgb * 2.0;
+    s += textureLod(uLower, uv, 0.0).rgb * 4.0;
+    s += textureLod(uLower, uv + t * vec2(1, 0), 0.0).rgb * 2.0;
+    s += textureLod(uLower, uv + t * vec2(-1, 1), 0.0).rgb * 1.0;
+    s += textureLod(uLower, uv + t * vec2(0, 1), 0.0).rgb * 2.0;
+    s += textureLod(uLower, uv + t * vec2(1, 1), 0.0).rgb * 1.0;
+    vec3 cur = imageLoad(uCur, p).rgb;
+    imageStore(uCur, p, vec4(cur + s / 16.0, 1.0));
+}

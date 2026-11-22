@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Horizon-based ambient occlusion with a fixed 4x4 interleaved pattern. The 4x4 blur
+// that follows cancels the pattern exactly, so the result is smooth AND temporally stable.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uDepth;
+layout(set = 0, binding = 1) uniform sampler2D uNormal;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D uOut;
+layout(push_constant, scalar) uniform Push { FrameRef frame; } pcs;
+
+const float PI = 3.14159265359;
+
+vec3 reconstruct(vec2 uv, float depth) {
+    vec4 h = pcs.frame.f.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return h.xyz / h.w;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec2 res = pcs.frame.f.resolution;
+    if (any(greaterThanEqual(p, ivec2(res)))) return;
+    float d = texelFetch(uDepth, p, 0).r;
+    if (d <= 0.0) { imageStore(uOut, p, vec4(1.0)); return; }
+
+    vec3 P = reconstruct((vec2(p) + 0.5) / res, d);
+    vec3 N = normalize(texelFetch(uNormal, p, 0).xyz);
+    bool ortho = (pcs.frame.f.flags & FRAME_ORTHO) != 0u;
+    float viewDepth = max(dot(P - pcs.frame.f.camPos, pcs.frame.f.camForward), 1e-3);
+    float R = pcs.frame.f.aoRadius;
+    float radiusPx = R * pcs.frame.f.projScale / (ortho ? 1.0 : viewDepth);
+    if (radiusPx < 1.0) { imageStore(uOut, p, vec4(1.0)); return; }
+    radiusPx = min(radiusPx, 160.0);
+
+    const float bayer[16] = float[](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+    float n1 = bayer[(p.x & 3) + (p.y & 3) * 4] / 16.0;
+    float n2 = fract(n1 * 5.0 + 0.37);
+
+    const int DIRS = 4, STEPS = 5;
+    float occ = 0.0;
+    for (int i = 0; i < DIRS; i++) {
+        float ang = (float(i) + n1) * (2.0 * PI / float(DIRS));
+        vec2 dir = vec2(cos(ang), sin(ang));
+        for (int s = 0; s < STEPS; s++) {
+            float t = (float(s) + n2) / float(STEPS);
+            ivec2 q = p + ivec2(round(dir * t * t * radiusPx + dir));
+            q = clamp(q, ivec2(0), ivec2(res) - 1);
+            float dq = texelFetch(uDepth, q, 0).r;
+            if (dq <= 0.0) continue;
+            vec3 v = reconstruct((vec2(q) + 0.5) / res, dq) - P;
+            float dist2 = dot(v, v);
+            float nv = dot(N, v) * inversesqrt(dist2 + 1e-6);
+            float falloff = clamp(1.0 - dist2 / (R * R), 0.0, 1.0);
+            occ += max(nv - 0.1, 0.0) * falloff;
+        }
+    }
+    float ao = clamp(1.0 - 2.0 * pcs.frame.f.aoStrength * occ / float(DIRS * STEPS), 0.0, 1.0);
+    imageStore(uOut, p, vec4(ao));
+}

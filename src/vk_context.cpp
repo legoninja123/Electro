@@ -134,6 +134,8 @@ bool VkContext::init(GLFWwindow* window, bool validation) {
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
     f2.features.shaderInt64 = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;
+    f2.features.depthClamp = VK_TRUE;
+    f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
 
     const char* devExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_MESH_SHADER_EXTENSION_NAME,
                              VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
@@ -207,7 +209,8 @@ bool VkContext::createSwapchain(uint32_t width, uint32_t height, VkPresentModeKH
     vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fc, formats.data());
     VkSurfaceFormatKHR chosen = formats[0];
     for (auto& f : formats) {
-        if ((f.format == VK_FORMAT_B8G8R8A8_SRGB || f.format == VK_FORMAT_R8G8B8A8_SRGB) &&
+        // UNORM: the tonemapper encodes sRGB itself, so the UI (which blends in sRGB space) looks right.
+        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
             f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             chosen = f;
             break;
@@ -401,4 +404,41 @@ VkShaderModule VkContext::loadShader(const char* name) {
     VkShaderModule m;
     VK_CHECK(vkCreateShaderModule(device, &ci, nullptr, &m));
     return m;
+}
+
+Image VkContext::createImageEx(VkFormat format, uint32_t width, uint32_t height, uint32_t mips, uint32_t layers,
+                               VkImageUsageFlags usage, VkImageAspectFlags aspect, bool cube) {
+    Image img;
+    img.format = format;
+    img.extent = {width, height};
+    img.mips = mips;
+    img.layers = layers;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = mips;
+    ici.arrayLayers = layers;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VK_CHECK(vmaCreateImage(vma, &ici, &aci, &img.image, &img.alloc, nullptr));
+    VkImageViewType type = cube ? VK_IMAGE_VIEW_TYPE_CUBE : (layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+    img.view = createView(img.image, format, type, aspect, 0, mips, 0, layers);
+    return img;
+}
+
+VkImageView VkContext::createView(VkImage image, VkFormat format, VkImageViewType type, VkImageAspectFlags aspect,
+                                  uint32_t baseMip, uint32_t mipCount, uint32_t baseLayer, uint32_t layerCount) {
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = image;
+    vci.viewType = type;
+    vci.format = format;
+    vci.subresourceRange = {aspect, baseMip, mipCount, baseLayer, layerCount};
+    VkImageView v;
+    VK_CHECK(vkCreateImageView(device, &vci, nullptr, &v));
+    return v;
 }

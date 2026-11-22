@@ -1,14 +1,17 @@
 #version 460
-// Exposure + AgX view transform (Blender's default) + light contrast-adaptive sharpening.
+// Bloom composite + exposure + AgX view transform (Blender's default) + light,
+// halo-free sharpening + sRGB encode (swapchain is UNORM so the UI blends correctly).
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D uInput;
+layout(set = 0, binding = 1) uniform sampler2D uBloom;
 layout(push_constant) uniform Push {
     float exposure;
     float sharpen;
+    float bloomIntensity;
+    uint raw;
 } pcs;
 
-// AgX approximation (Benjamin Wrensch, polynomial fit of Troy Sobotka's AgX).
 vec3 agxContrast(vec3 x) {
     vec3 x2 = x * x;
     vec3 x4 = x2 * x2;
@@ -29,27 +32,34 @@ vec3 agxEotf(vec3 v) {
                          -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
                          -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
     v = mi * v;
-    return pow(max(v, vec3(0.0)), vec3(2.2));  // linear, the sRGB swapchain encodes
+    return pow(max(v, vec3(0.0)), vec3(2.2));
+}
+vec3 linearToSrgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
 
-vec3 display(ivec2 p) {
-    ivec2 size = textureSize(uInput, 0);
+vec3 display(ivec2 p, ivec2 size) {
     p = clamp(p, ivec2(0), size - 1);
-    return agxEotf(agx(texelFetch(uInput, p, 0).rgb * pcs.exposure));
+    vec3 c = texelFetch(uInput, p, 0).rgb;
+    if (pcs.raw != 0u) return c;
+    vec3 bloom = textureLod(uBloom, (vec2(p) + 0.5) / vec2(size), 0.0).rgb;
+    c = mix(c, bloom, pcs.bloomIntensity);
+    return agxEotf(agx(c * pcs.exposure));
 }
 
 void main() {
+    ivec2 size = textureSize(uInput, 0);
     ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 c = display(p);
-    if (pcs.sharpen > 0.0) {
-        vec3 n = display(p + ivec2(0, -1));
-        vec3 s = display(p + ivec2(0, 1));
-        vec3 e = display(p + ivec2(1, 0));
-        vec3 w = display(p + ivec2(-1, 0));
+    vec3 c = display(p, size);
+    if (pcs.sharpen > 0.0 && pcs.raw == 0u) {
+        vec3 n = display(p + ivec2(0, -1), size), s = display(p + ivec2(0, 1), size);
+        vec3 e = display(p + ivec2(1, 0), size), w = display(p + ivec2(-1, 0), size);
         vec3 mn = min(c, min(min(n, s), min(e, w)));
         vec3 mx = max(c, max(max(n, s), max(e, w)));
-        vec3 sharp = c + (4.0 * c - (n + s + e + w)) * (pcs.sharpen * 0.25);
-        c = clamp(sharp, mn, mx);  // never overshoots its neighbourhood -> no halos / ringing
+        c = clamp(c + (4.0 * c - (n + s + e + w)) * (pcs.sharpen * 0.25), mn, mx);
     }
-    outColor = vec4(c, 1.0);
+    // Tiny dither breaks up 8-bit banding in smooth sky gradients.
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    outColor = vec4(linearToSrgb(c) + (noise - 0.5) / 255.0, 1.0);
 }

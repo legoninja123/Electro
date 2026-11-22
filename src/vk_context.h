@@ -35,6 +35,8 @@ struct Image {
     VmaAllocation alloc = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent{};
+    uint32_t mips = 1;
+    uint32_t layers = 1;
 };
 
 struct UploadRequest {
@@ -58,6 +60,11 @@ public:
     void invalidate(const Buffer& b);
 
     Image createImage(VkFormat format, VkExtent2D extent, VkImageUsageFlags usage, VkImageAspectFlags aspect);
+    // Generic image: mips/layers/cube. Returns image with a default view of all mips/layers.
+    Image createImageEx(VkFormat format, uint32_t width, uint32_t height, uint32_t mips, uint32_t layers,
+                        VkImageUsageFlags usage, VkImageAspectFlags aspect, bool cube);
+    VkImageView createView(VkImage image, VkFormat format, VkImageViewType type, VkImageAspectFlags aspect,
+                           uint32_t baseMip, uint32_t mipCount, uint32_t baseLayer, uint32_t layerCount);
     void destroyImage(Image& img);
 
     // Uploads several buffers to device-local memory with a single submit.

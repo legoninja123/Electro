@@ -4,27 +4,32 @@ A standalone, GPU-driven real-time renderer (C++20 / Vulkan 1.3) with a live bri
 Goal: Unreal Engine 5-class quality (Nanite-style geometry, Lumen-style GI, virtual shadow maps)
 while staying fast on mid-range GPUs like the GTX 1660 Super.
 
-## Status: milestone 1
+## Features
 
-| Feature | State |
+| Area | What's in |
 |---|---|
-| Vulkan 1.3 core: dynamic rendering, sync2, buffer device address, push descriptors | done |
-| GPU-driven meshlet pipeline (task + mesh shaders, meshoptimizer clusters) | done |
-| Per-meshlet frustum + backface-cone culling, per-triangle backface + small-triangle culling | done |
-| Background-thread mesh processing (welding, vertex cache, meshlet build) | done |
-| PBR (GGX + Smith + Schlick), sun + world ambient, emission | done |
-| AgX view transform (Blender default) + exposure, halo-free sharpening | done |
-| Stable TAA: Halton jitter, motion vectors, closest-depth dilation, Catmull-Rom history, adaptive variance clipping | done |
-| Geometric specular anti-aliasing (no sparkling highlights) | done |
-| Live Blender bridge: meshes, modifiers, instances, materials, sun/world, viewport camera | done |
-| Two-pass Hi-Z occlusion culling | next |
-| Virtual shadow maps | next |
-| Cluster LOD DAG (Nanite-style) + software rasterizer for tiny triangles | planned |
-| SDF / surface-cache GI (Lumen-style) + reflections | planned |
-| FSR 3.1 upscaling | planned |
+| Geometry | GPU-driven meshlets (task + mesh shaders): per-meshlet frustum + backface-cone culling, per-triangle backface + small-triangle culling, background mesh processing |
+| Shading | Deferred G-buffer, GGX + Smith + Schlick with multi-scatter energy compensation, geometric specular AA |
+| Shadows | 4 cascaded sun shadow maps, texel-snapped (no swimming), 4x4 bilinear PCF (soft, noise-free), cascade blending, light-space caster culling, cached far cascades |
+| Sky & reflections | Physically based Rayleigh/Mie atmosphere baked to a cubemap, GGX-prefiltered specular IBL + irradiance, horizon & specular occlusion, sun disk |
+| Ambient occlusion | Horizon-based AO with interleaved pattern + matching depth/normal-aware blur (stable, no temporal noise) |
+| Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up), AgX view transform, halo-free sharpening, dither |
+| Viewport | Blender navigation (MMB orbit, Shift pan, Ctrl/wheel zoom, numpad views, auto perspective, smooth view, walk mode), clickable axis gizmo |
+| UI | Dear ImGui with custom dark theme, docking, properties panel, frame-time graph, per-pass GPU timings, debug views |
+| Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
-Measured on GTX 1660 Super, 1080p: 47M-triangle scene in 6.3 ms GPU, 189M triangles in 16.4 ms.
-Temporal stability (static camera, consecutive frames): mean change 0.23/255, 0.42% of pixels change by more than 3/255.
+Roadmap: two-pass Hi-Z occlusion culling, cluster LOD DAG + software rasterizer (Nanite-style),
+SDF / surface-cache GI (Lumen-style), screen-space reflections, image textures, FSR 3.1.
+
+### Measured (GTX 1660 Super)
+
+| Scene | Frame (GPU) |
+|---|---|
+| Blender test scene, 1600x900, everything on | 2.7 ms |
+| 47M-triangle benchmark, 1600x900, everything on | 13-16 ms (shadows ~6-8, G-buffer ~5-6) |
+
+Temporal stability (static camera, consecutive frames, all effects on): mean change 0.29/255,
+0.22% of pixels change by more than 3/255.
 
 ## Build
 
@@ -34,52 +39,57 @@ Toolchain (portable, in `E:\compilers`): LLVM-MinGW (clang), CMake, Ninja, Vulka
 .\build.ps1
 ```
 
-Output: `build\blender_rt.exe` plus `build\shaders\*.spv`.
-
 ## Run
 
 ```powershell
-build\blender_rt.exe              # built-in benchmark scene (24x24 rocks, 47M triangles)
-build\blender_rt.exe --grid 48    # 189M triangles
-build\blender_rt.exe --no-test-scene   # empty, waits for Blender
+build\blender_rt.exe                 # benchmark scene (24x24 rocks, 47M triangles)
+build\blender_rt.exe --no-test-scene # empty, waits for Blender
 ```
 
-Options: `--validation`, `--uncapped`, `--vsync`, `--no-taa`, `--width/--height`, `--port`,
-`--capture out.bmp --capture-frames N` (automated screenshot + stats).
+Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--no-taa`, `--grid N`,
+`--width/--height`, `--port`, `--view yaw,pitch,dist`, `--debug N`, `--set name=value`
+(`sharpen, bloom, ao, shadows, taa, exposure, sky, ibl, sun, elevation, azimuth`),
+`--capture out.bmp --capture-frames N` (screenshot + stats, then exit).
 
-Controls: right mouse drag = look, WASD/QE = move (Shift = fast), F = follow Blender camera,
-1/2/3 = lit / meshlets / normals, T = TAA on/off, C = freeze culling (fly around to see it),
-V = cycle present mode (mailbox / vsync / uncapped), Esc = quit.
+### Controls (Blender defaults)
+
+| Input | Action |
+|---|---|
+| Middle mouse | Orbit |
+| Shift + Middle mouse | Pan |
+| Ctrl + Middle mouse, Wheel | Zoom |
+| Ctrl / Shift + Wheel | Pan horizontally / vertically |
+| Numpad 1 / 3 / 7 (Ctrl = opposite) | Front / Right / Top |
+| Numpad 2 4 6 8, 9 | Orbit 15°, opposite side |
+| Numpad 5 | Perspective / Orthographic |
+| Numpad 0 | Follow Blender camera |
+| Home, Numpad . | Frame all |
+| Shift + ` | Walk mode (WASD, Q/E, Shift, wheel = speed; LMB confirm, RMB/Esc cancel) |
+| N | Properties panel |
+| Ctrl + Space | Hide/show UI |
+| F11 | Fullscreen |
+
+Laptop options in the Viewport panel: Emulate 3 button mouse (Alt + LMB), Emulate numpad (top-row digits).
 
 ## Blender add-on (Blender 4.2+, tested on 5.2)
 
-1. Build the package: `blender --command extension build --source-dir blender_addon/blender_rt_bridge --output-dir dist`
-2. Blender > Edit > Preferences > Get Extensions > (dropdown) Install from Disk > `dist/blender_rt_bridge-0.1.0.zip`
-3. 3D View sidebar (N) > **Blender RT** tab > **Launch Renderer** (or start the exe yourself and press **Connect**).
+1. `blender --command extension build --source-dir blender_addon/blender_rt_bridge --output-dir dist`
+2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.2.0.zip`
+3. 3D View sidebar (N) > **Blender RT** > **Launch Renderer** (or start the exe and press **Connect**).
 
-Geometry is resent only when an object's evaluated geometry changes; transforms, viewport camera
-and lighting stream live. Camera source can be the viewport or the scene camera.
-
-Known limitations (milestone 1): first material slot per object, Principled BSDF constant values
-only (no textures yet), orthographic views render as perspective, no shadows/GI yet (ambient is the
-world colour).
+Known limitations: first material slot per object, constant Principled BSDF values (no textures yet),
+Blender world is used as a colour (HDRIs not yet), procedural sky is on by default (toggle in Sun & Sky).
 
 ## Layout
 
 ```
 src/vk_context.*   instance, device, swapchain, VMA, uploads
-src/renderer.*     frame loop, pipelines, TAA, tonemap, capture, GPU timing
-src/scene.*        GPU data layouts, meshlet building (thread pool), instance/task lists
+src/renderer.*     frame graph: shadows, G-buffer, AO, lighting, TAA, bloom, tonemap; env baking; timings
+src/scene.*        GPU layouts, meshlet building (thread pool), instance/task lists, bounds
+src/camera.*       Blender-style orbit camera, axis views, walk mode
+src/gui.*          ImGui theme, panels, gizmo
 src/bridge.*       TCP server (127.0.0.1) + protocol
-src/test_scene.cpp procedural benchmark scene
-shaders/           task/mesh culling, shading, TAA, AgX tonemap
+shaders/           meshlet task/mesh, gbuffer, lighting, sky/prefilter/irradiance, ao, taa, bloom, tonemap
 blender_addon/     Blender extension
-tools/e2e_test.py  headless Blender end-to-end test
-```
-
-## End-to-end test
-
-```bash
-build/blender_rt.exe --no-test-scene --wait-bridge --capture e2e.bmp &
-blender -b --factory-startup --python tools/e2e_test.py
+tools/             e2e test, bmp2png, crop helpers
 ```

@@ -4,8 +4,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// One workgroup = 32 meshlets of one instance. Each thread culls one meshlet
-// (frustum + backface cone), survivors are compacted into the payload.
+// One workgroup = 32 meshlets of one instance. Each thread culls one meshlet against
+// the current view (camera or shadow cascade); survivors are compacted into the payload.
 layout(local_size_x = MESHLETS_PER_TASK) in;
 
 taskPayloadSharedEXT TaskPayload payload;
@@ -27,18 +27,22 @@ void main() {
             float maxScale = pc.instances.i[instIndex].maxScale;
             uint flags = pc.instances.i[instIndex].flags;
             Meshlet m = MeshletRef(mi.meshlets).m[meshletIndex];
+            uint viewFlags = pc.view.v.flags;
 
             vec3 center = (model * vec4(m.center, 1.0)).xyz;
             float radius = m.radius * maxScale;
             visible = true;
             for (int i = 0; i < 5; i++)
-                visible = visible && (dot(pc.frame.f.frustum[i].xyz, center) + pc.frame.f.frustum[i].w > -radius);
+                visible = visible && (dot(pc.view.v.frustum[i].xyz, center) + pc.view.v.frustum[i].w > -radius);
 
-            // Backface cone culling (only valid for single-sided, uniformly scaled instances).
-            if (visible && (flags & (INST_DOUBLE_SIDED | INST_NONUNIFORM)) == 0u && m.coneCutoff < 1.0) {
+            // Backface cone culling (single-sided, uniformly scaled instances). For shadow views the
+            // "camera" is the light, so only faces turned towards the sun are rendered.
+            bool singleSided = (flags & INST_DOUBLE_SIDED) == 0u || (viewFlags & VIEW_SINGLE_SIDED) != 0u;
+            if (visible && singleSided && (flags & INST_NONUNIFORM) == 0u && m.coneCutoff < 1.0) {
                 vec3 apex = (model * vec4(m.coneApex, 1.0)).xyz;
                 vec3 axis = normalize(mat3(model) * m.coneAxis);
-                if (dot(normalize(apex - pc.frame.f.camPos), axis) >= m.coneCutoff) visible = false;
+                vec3 dir = (viewFlags & VIEW_ORTHO) != 0u ? pc.view.v.viewDir : normalize(apex - pc.view.v.camPos);
+                if (dot(dir, axis) >= m.coneCutoff) visible = false;
             }
         }
     }
@@ -49,7 +53,7 @@ void main() {
     if (visible) payload.meshlets[slot] = meshletIndex;
     if (gl_LocalInvocationID.x == 0) {
         payload.instance = instIndex;
-        if (count > 0) atomicAdd(pc.stats.meshlets, count);
+        if (count > 0 && (pc.view.v.flags & VIEW_SHADOW) == 0u) atomicAdd(pc.stats.meshlets, count);
     }
     EmitMeshTasksEXT(count, 1, 1);
 }
