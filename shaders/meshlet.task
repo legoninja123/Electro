@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// One workgroup = 32 meshlets of one instance. Each thread culls one meshlet
+// (frustum + backface cone), survivors are compacted into the payload.
+layout(local_size_x = MESHLETS_PER_TASK) in;
+
+taskPayloadSharedEXT TaskPayload payload;
+
+void main() {
+    uint taskIndex = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.frame.f.taskDispatchX;
+    bool visible = false;
+    uint meshletIndex = 0;
+    uint instIndex = 0;
+
+    if (taskIndex < pc.frame.f.taskCount) {
+        uvec2 task = pc.tasks.t[taskIndex];
+        instIndex = task.x;
+        meshletIndex = task.y + gl_LocalInvocationID.x;
+        uint meshIndex = pc.instances.i[instIndex].meshIndex;
+        MeshInfo mi = pc.meshes.m[meshIndex];
+        if (meshletIndex < mi.meshletCount) {
+            mat4 model = pc.instances.i[instIndex].model;
+            float maxScale = pc.instances.i[instIndex].maxScale;
+            uint flags = pc.instances.i[instIndex].flags;
+            Meshlet m = MeshletRef(mi.meshlets).m[meshletIndex];
+
+            vec3 center = (model * vec4(m.center, 1.0)).xyz;
+            float radius = m.radius * maxScale;
+            visible = true;
+            for (int i = 0; i < 5; i++)
+                visible = visible && (dot(pc.frame.f.frustum[i].xyz, center) + pc.frame.f.frustum[i].w > -radius);
+
+            // Backface cone culling (only valid for single-sided, uniformly scaled instances).
+            if (visible && (flags & (INST_DOUBLE_SIDED | INST_NONUNIFORM)) == 0u && m.coneCutoff < 1.0) {
+                vec3 apex = (model * vec4(m.coneApex, 1.0)).xyz;
+                vec3 axis = normalize(mat3(model) * m.coneAxis);
+                if (dot(normalize(apex - pc.frame.f.camPos), axis) >= m.coneCutoff) visible = false;
+            }
+        }
+    }
+
+    uvec4 ballot = subgroupBallot(visible);
+    uint count = subgroupBallotBitCount(ballot);
+    uint slot = subgroupBallotExclusiveBitCount(ballot);
+    if (visible) payload.meshlets[slot] = meshletIndex;
+    if (gl_LocalInvocationID.x == 0) {
+        payload.instance = instIndex;
+        if (count > 0) atomicAdd(pc.stats.meshlets, count);
+    }
+    EmitMeshTasksEXT(count, 1, 1);
+}

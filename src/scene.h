@@ -1,0 +1,165 @@
+#pragma once
+#include "vk_context.h"
+
+#include <glm/glm.hpp>
+
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+// ---- GPU layouts (must match shaders/common.glsl, scalar block layout)
+struct GpuVertex {
+    float pos[3];
+    float nrm[3];
+};
+struct GpuMeshlet {
+    float center[3];
+    float radius;
+    float coneApex[3];
+    float coneCutoff;
+    float coneAxis[3];
+    uint32_t vertexOffset;
+    uint32_t triangleOffset;  // in bytes
+    uint32_t counts;          // vertexCount | triangleCount << 8
+};
+struct GpuMesh {
+    uint64_t vertices;
+    uint64_t meshletVertices;
+    uint64_t meshletTriangles;
+    uint64_t meshlets;
+    uint32_t meshletCount;
+    uint32_t triangleCount;
+};
+struct GpuInstance {
+    glm::mat4 model;
+    glm::mat4 prevModel;
+    float normalMatrix[9];
+    glm::vec4 baseColor;
+    float metallic;
+    float roughness;
+    uint32_t meshIndex;
+    float maxScale;
+    glm::vec3 emission;
+    uint32_t flags;
+};
+static_assert(sizeof(GpuVertex) == 24);
+static_assert(sizeof(GpuMeshlet) == 56);
+static_assert(sizeof(GpuMesh) == 40);
+static_assert(sizeof(GpuInstance) == 212);
+
+enum : uint32_t { MAT_DOUBLE_SIDED = 1u };
+enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u };
+
+struct Material {
+    glm::vec4 baseColor{0.8f, 0.8f, 0.8f, 1.0f};
+    float metallic = 0.0f;
+    float roughness = 0.5f;
+    glm::vec3 emission{0.0f};
+    uint32_t flags = 0;
+};
+
+struct InstanceDesc {
+    uint32_t id;      // stable id (for motion vectors)
+    uint32_t meshId;
+    glm::mat4 model;
+};
+
+struct SceneGpuView {
+    VkDeviceAddress meshes = 0;
+    VkDeviceAddress instances = 0;
+    VkDeviceAddress tasks = 0;
+    uint32_t taskCount = 0;
+};
+
+class ThreadPool {
+public:
+    void start(unsigned count);
+    void stop();
+    void push(std::function<void()> job);
+
+private:
+    std::vector<std::thread> workers;
+    std::deque<std::function<void()>> jobs;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool quit = false;
+};
+
+class Scene {
+public:
+    static constexpr uint32_t kSlots = 2;
+
+    void init(VkContext* ctx);
+    void destroy();
+
+    // Corner (unindexed triangle list) positions and normals: 3 floats per corner.
+    void submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals);
+    void removeMesh(uint32_t meshId);
+    void setInstances(std::vector<InstanceDesc> instances);
+    void clear();
+
+    // Called once per frame on the main thread: uploads finished meshes, frees old buffers.
+    void update(uint64_t frameIndex);
+    SceneGpuView prepare(uint32_t slot);
+
+    uint64_t totalTriangles() const { return totalTris; }
+    size_t meshCount() const { return meshes.size(); }
+    size_t instanceCount() const { return instances.size(); }
+    int pendingBuilds() const { return pending; }
+
+private:
+    struct BuiltMesh {
+        uint32_t meshId;
+        uint64_t generation;
+        Material mat;
+        std::vector<GpuVertex> vertices;
+        std::vector<uint32_t> meshletVertices;
+        std::vector<uint32_t> meshletTriangles;
+        std::vector<GpuMeshlet> meshlets;
+        uint32_t triangleCount = 0;
+    };
+    struct MeshGpu {
+        Buffer vertices, meshletVertices, meshletTriangles, meshlets;
+        uint32_t meshletCount = 0;
+        uint32_t triangleCount = 0;
+        Material mat;
+    };
+    struct SlotBuffers {
+        Buffer meshes, instances, tasks;
+        uint64_t version = ~0ull;
+        uint32_t taskCount = 0;
+    };
+
+    static void buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::vector<float>& nrm);
+    void retire(MeshGpu& m);
+    void rebuildCpuArrays();
+    void ensure(Buffer& b, size_t bytes);
+
+    VkContext* ctx = nullptr;
+    ThreadPool pool;
+
+    std::mutex doneMtx;
+    std::vector<BuiltMesh> done;
+    int pending = 0;
+    std::unordered_map<uint32_t, uint64_t> generations;
+
+    std::unordered_map<uint32_t, MeshGpu> meshes;
+    std::vector<InstanceDesc> instances;
+    std::unordered_map<uint32_t, glm::mat4> prevModels;
+    int motionSettleFrames = 0;
+
+    std::vector<std::pair<uint64_t, Buffer>> garbage;
+    uint64_t currentFrame = 0;
+
+    uint64_t version = 1;
+    uint64_t cpuVersion = 0;
+    std::vector<GpuMesh> cpuMeshes;
+    std::vector<GpuInstance> cpuInstances;
+    std::vector<glm::uvec2> cpuTasks;
+    uint64_t totalTris = 0;
+    SlotBuffers slots[kSlots];
+};

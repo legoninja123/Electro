@@ -1,0 +1,295 @@
+#include "scene.h"
+
+#include <meshoptimizer.h>
+
+#include <algorithm>
+#include <cstring>
+
+// ------------------------------------------------------------------ thread pool
+void ThreadPool::start(unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        workers.emplace_back([this] {
+            for (;;) {
+                std::function<void()> job;
+                {
+                    std::unique_lock lock(mtx);
+                    cv.wait(lock, [this] { return quit || !jobs.empty(); });
+                    if (quit && jobs.empty()) return;
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
+                }
+                job();
+            }
+        });
+    }
+}
+
+void ThreadPool::stop() {
+    {
+        std::lock_guard lock(mtx);
+        quit = true;
+    }
+    cv.notify_all();
+    for (auto& t : workers) t.join();
+    workers.clear();
+}
+
+void ThreadPool::push(std::function<void()> job) {
+    {
+        std::lock_guard lock(mtx);
+        jobs.push_back(std::move(job));
+    }
+    cv.notify_one();
+}
+
+// ------------------------------------------------------------------ scene
+static constexpr size_t kMaxVertices = 64;
+static constexpr size_t kMaxTriangles = 124;
+static constexpr float kConeWeight = 0.25f;
+
+void Scene::init(VkContext* c) {
+    ctx = c;
+    unsigned n = std::max(1u, std::thread::hardware_concurrency() - 1);
+    pool.start(n);
+}
+
+void Scene::destroy() {
+    pool.stop();
+    for (auto& [id, m] : meshes) {
+        ctx->destroyBuffer(m.vertices);
+        ctx->destroyBuffer(m.meshletVertices);
+        ctx->destroyBuffer(m.meshletTriangles);
+        ctx->destroyBuffer(m.meshlets);
+    }
+    meshes.clear();
+    for (auto& g : garbage) ctx->destroyBuffer(g.second);
+    garbage.clear();
+    for (auto& s : slots) {
+        ctx->destroyBuffer(s.meshes);
+        ctx->destroyBuffer(s.instances);
+        ctx->destroyBuffer(s.tasks);
+    }
+}
+
+void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::vector<float>& nrm) {
+    size_t corners = pos.size() / 3;
+    if (corners < 3) return;
+    std::vector<GpuVertex> stream(corners);
+    for (size_t i = 0; i < corners; i++) {
+        memcpy(stream[i].pos, &pos[i * 3], 12);
+        memcpy(stream[i].nrm, &nrm[i * 3], 12);
+    }
+    // Weld identical corners (same position + normal) into shared vertices.
+    std::vector<unsigned> remap(corners);
+    size_t unique = meshopt_generateVertexRemap(remap.data(), nullptr, corners, stream.data(), corners, sizeof(GpuVertex));
+    std::vector<GpuVertex> verts(unique);
+    meshopt_remapVertexBuffer(verts.data(), stream.data(), corners, sizeof(GpuVertex), remap.data());
+    std::vector<unsigned> indices(corners);
+    meshopt_remapIndexBuffer(indices.data(), nullptr, corners, remap.data());
+    meshopt_optimizeVertexCache(indices.data(), indices.data(), corners, unique);
+    meshopt_optimizeVertexFetch(verts.data(), indices.data(), corners, verts.data(), unique, sizeof(GpuVertex));
+
+    size_t maxMeshlets = meshopt_buildMeshletsBound(corners, kMaxVertices, kMaxTriangles);
+    std::vector<meshopt_Meshlet> mls(maxMeshlets);
+    std::vector<unsigned> mlVerts(maxMeshlets * kMaxVertices);
+    std::vector<unsigned char> mlTris(maxMeshlets * kMaxTriangles * 3);
+    size_t count = meshopt_buildMeshlets(mls.data(), mlVerts.data(), mlTris.data(), indices.data(), corners,
+                                         &verts[0].pos[0], unique, sizeof(GpuVertex), kMaxVertices, kMaxTriangles,
+                                         kConeWeight);
+    mls.resize(count);
+    const meshopt_Meshlet& last = mls.back();
+    mlVerts.resize(last.vertex_offset + last.vertex_count);
+    mlTris.resize(last.triangle_offset + ((last.triangle_count * 3 + 3) & ~3u));
+
+    out.meshlets.resize(count);
+    for (size_t i = 0; i < count; i++) {
+        meshopt_Meshlet& m = mls[i];
+        meshopt_optimizeMeshlet(&mlVerts[m.vertex_offset], &mlTris[m.triangle_offset], m.triangle_count, m.vertex_count);
+        meshopt_Bounds b = meshopt_computeMeshletBounds(&mlVerts[m.vertex_offset], &mlTris[m.triangle_offset],
+                                                        m.triangle_count, &verts[0].pos[0], unique, sizeof(GpuVertex));
+        GpuMeshlet& g = out.meshlets[i];
+        memcpy(g.center, b.center, 12);
+        g.radius = b.radius;
+        memcpy(g.coneApex, b.cone_apex, 12);
+        g.coneCutoff = b.cone_cutoff;
+        memcpy(g.coneAxis, b.cone_axis, 12);
+        g.vertexOffset = m.vertex_offset;
+        g.triangleOffset = m.triangle_offset;
+        g.counts = m.vertex_count | (m.triangle_count << 8);
+    }
+    out.vertices = std::move(verts);
+    out.meshletVertices.assign(mlVerts.begin(), mlVerts.end());
+    out.meshletTriangles.resize((mlTris.size() + 3) / 4);
+    memcpy(out.meshletTriangles.data(), mlTris.data(), mlTris.size());
+    out.triangleCount = (uint32_t)(corners / 3);
+}
+
+void Scene::submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals) {
+    uint64_t gen = ++generations[meshId];
+    pending++;
+    pool.push([this, meshId, gen, mat, p = std::move(positions), n = std::move(normals)]() {
+        BuiltMesh bm;
+        bm.meshId = meshId;
+        bm.generation = gen;
+        bm.mat = mat;
+        buildMesh(bm, p, n);
+        std::lock_guard lock(doneMtx);
+        done.push_back(std::move(bm));
+    });
+}
+
+void Scene::retire(MeshGpu& m) {
+    garbage.push_back({currentFrame, m.vertices});
+    garbage.push_back({currentFrame, m.meshletVertices});
+    garbage.push_back({currentFrame, m.meshletTriangles});
+    garbage.push_back({currentFrame, m.meshlets});
+    m = MeshGpu{};
+}
+
+void Scene::removeMesh(uint32_t meshId) {
+    generations[meshId]++;  // drop in-flight builds
+    auto it = meshes.find(meshId);
+    if (it != meshes.end()) {
+        retire(it->second);
+        meshes.erase(it);
+        version++;
+    }
+}
+
+void Scene::setInstances(std::vector<InstanceDesc> list) {
+    prevModels.clear();
+    for (auto& i : instances) prevModels[i.id] = i.model;
+    instances = std::move(list);
+    motionSettleFrames = 2;  // update() of this frame -> 1 (render with prev), next frame -> 0 (settle)
+    version++;
+}
+
+void Scene::clear() {
+    for (auto& [id, m] : meshes) retire(m);
+    meshes.clear();
+    for (auto& [id, g] : generations) g++;
+    instances.clear();
+    prevModels.clear();
+    version++;
+}
+
+void Scene::update(uint64_t frameIndex) {
+    currentFrame = frameIndex;
+
+    // After one frame with motion vectors for moved objects, settle prev = current.
+    if (motionSettleFrames > 0 && --motionSettleFrames == 0) {
+        prevModels.clear();
+        version++;
+    }
+
+    std::vector<BuiltMesh> ready;
+    {
+        std::lock_guard lock(doneMtx);
+        ready.swap(done);
+    }
+    for (auto& bm : ready) {
+        pending--;
+        if (generations[bm.meshId] != bm.generation) continue;  // stale
+        auto it = meshes.find(bm.meshId);
+        if (it != meshes.end()) retire(it->second);
+        MeshGpu& m = meshes[bm.meshId];
+        m.mat = bm.mat;
+        if (bm.meshlets.empty()) {
+            version++;
+            continue;
+        }
+        const VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        std::vector<UploadRequest> reqs = {
+            {bm.vertices.data(), bm.vertices.size() * sizeof(GpuVertex), u, &m.vertices},
+            {bm.meshletVertices.data(), bm.meshletVertices.size() * 4, u, &m.meshletVertices},
+            {bm.meshletTriangles.data(), bm.meshletTriangles.size() * 4, u, &m.meshletTriangles},
+            {bm.meshlets.data(), bm.meshlets.size() * sizeof(GpuMeshlet), u, &m.meshlets},
+        };
+        ctx->uploadBuffers(reqs);
+        m.meshletCount = (uint32_t)bm.meshlets.size();
+        m.triangleCount = bm.triangleCount;
+        version++;
+    }
+
+    // Free buffers no frame in flight can still reference.
+    auto it = std::remove_if(garbage.begin(), garbage.end(), [&](auto& g) {
+        if (g.first + kSlots + 1 <= frameIndex) {
+            ctx->destroyBuffer(g.second);
+            return true;
+        }
+        return false;
+    });
+    garbage.erase(it, garbage.end());
+}
+
+void Scene::rebuildCpuArrays() {
+    cpuMeshes.clear();
+    cpuInstances.clear();
+    cpuTasks.clear();
+    totalTris = 0;
+    std::unordered_map<uint32_t, uint32_t> tableIndex;
+    for (auto& [id, m] : meshes) {
+        if (m.meshletCount == 0) continue;
+        tableIndex[id] = (uint32_t)cpuMeshes.size();
+        cpuMeshes.push_back({m.vertices.address, m.meshletVertices.address, m.meshletTriangles.address,
+                             m.meshlets.address, m.meshletCount, m.triangleCount});
+    }
+    for (auto& inst : instances) {
+        auto ti = tableIndex.find(inst.meshId);
+        if (ti == tableIndex.end()) continue;
+        const MeshGpu& m = meshes[inst.meshId];
+        GpuInstance g{};
+        g.model = inst.model;
+        auto pm = prevModels.find(inst.id);
+        g.prevModel = pm != prevModels.end() ? pm->second : inst.model;
+        glm::mat3 m3(inst.model);
+        glm::mat3 nm = glm::transpose(glm::inverse(m3));
+        memcpy(g.normalMatrix, &nm[0][0], sizeof(g.normalMatrix));
+        float sx = glm::length(m3[0]), sy = glm::length(m3[1]), sz = glm::length(m3[2]);
+        float smax = std::max(sx, std::max(sy, sz)), smin = std::min(sx, std::min(sy, sz));
+        g.maxScale = smax;
+        g.flags = 0;
+        if (glm::determinant(m3) < 0.0f) g.flags |= INST_MIRRORED;
+        if (smin <= 0.0f || smax / smin > 1.001f) g.flags |= INST_NONUNIFORM;
+        if (m.mat.flags & MAT_DOUBLE_SIDED) g.flags |= INST_DOUBLE_SIDED;
+        g.baseColor = m.mat.baseColor;
+        g.metallic = m.mat.metallic;
+        g.roughness = m.mat.roughness;
+        g.emission = m.mat.emission;
+        g.meshIndex = ti->second;
+        uint32_t gi = (uint32_t)cpuInstances.size();
+        cpuInstances.push_back(g);
+        for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuTasks.push_back({gi, s});
+        totalTris += m.triangleCount;
+    }
+    cpuVersion = version;
+}
+
+void Scene::ensure(Buffer& b, size_t bytes) {
+    bytes = std::max<size_t>(bytes, 256);
+    if (b.buffer && b.size >= bytes) return;
+    ctx->destroyBuffer(b);  // safe: this slot's previous frame has completed
+    b = ctx->createBuffer(bytes + bytes / 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
+}
+
+SceneGpuView Scene::prepare(uint32_t slot) {
+    SlotBuffers& s = slots[slot];
+    if (s.version != version) {
+        if (cpuVersion != version) rebuildCpuArrays();
+        size_t mb = cpuMeshes.size() * sizeof(GpuMesh);
+        size_t ib = cpuInstances.size() * sizeof(GpuInstance);
+        size_t tb = cpuTasks.size() * sizeof(glm::uvec2);
+        ensure(s.meshes, mb);
+        ensure(s.instances, ib);
+        ensure(s.tasks, tb);
+        if (mb) memcpy(s.meshes.mapped, cpuMeshes.data(), mb);
+        if (ib) memcpy(s.instances.mapped, cpuInstances.data(), ib);
+        if (tb) memcpy(s.tasks.mapped, cpuTasks.data(), tb);
+        ctx->flush(s.meshes);
+        ctx->flush(s.instances);
+        ctx->flush(s.tasks);
+        s.taskCount = (uint32_t)cpuTasks.size();
+        s.version = version;
+    }
+    return {s.meshes.address, s.instances.address, s.tasks.address, s.taskCount};
+}
