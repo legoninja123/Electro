@@ -1,0 +1,16 @@
+#version 460
+// 3D mip of the radiance volume: average of 8 children (radiance is premultiplied by occupancy).
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0) uniform sampler3D uSrc;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D uDst;
+layout(push_constant) uniform Push { int dstSize; } pcs;
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(p, ivec3(pcs.dstSize)))) return;
+    vec4 s = vec4(0.0);
+    for (int z = 0; z < 2; z++)
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 2; x++) s += texelFetch(uSrc, p * 2 + ivec3(x, y, z), 0);
+    imageStore(uDst, p, s * 0.125);
+}

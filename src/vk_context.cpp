@@ -135,6 +135,7 @@ bool VkContext::init(GLFWwindow* window, bool validation) {
     f2.features.shaderInt64 = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;
     f2.features.depthClamp = VK_TRUE;
+    f2.features.fragmentStoresAndAtomics = VK_TRUE;  // voxelization writes 3D images from fragments
     f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
 
     const char* devExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_MESH_SHADER_EXTENSION_NAME,
@@ -441,4 +442,25 @@ VkImageView VkContext::createView(VkImage image, VkFormat format, VkImageViewTyp
     VkImageView v;
     VK_CHECK(vkCreateImageView(device, &vci, nullptr, &v));
     return v;
+}
+
+Image VkContext::createImage3D(VkFormat format, uint32_t size, uint32_t mips, VkImageUsageFlags usage) {
+    Image img;
+    img.format = format;
+    img.extent = {size, size};
+    img.mips = mips;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_3D;
+    ici.format = format;
+    ici.extent = {size, size, size};
+    ici.mipLevels = mips;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VK_CHECK(vmaCreateImage(vma, &ici, &aci, &img.image, &img.alloc, nullptr));
+    img.view = createView(img.image, format, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1);
+    return img;
 }

@@ -63,6 +63,7 @@ public:
     // Generic image: mips/layers/cube. Returns image with a default view of all mips/layers.
     Image createImageEx(VkFormat format, uint32_t width, uint32_t height, uint32_t mips, uint32_t layers,
                         VkImageUsageFlags usage, VkImageAspectFlags aspect, bool cube);
+    Image createImage3D(VkFormat format, uint32_t size, uint32_t mips, VkImageUsageFlags usage);
     VkImageView createView(VkImage image, VkFormat format, VkImageViewType type, VkImageAspectFlags aspect,
                            uint32_t baseMip, uint32_t mipCount, uint32_t baseLayer, uint32_t layerCount);
     void destroyImage(Image& img);

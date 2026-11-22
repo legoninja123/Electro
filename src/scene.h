@@ -50,11 +50,12 @@ struct GpuInstance {
     float maxScale;
     glm::vec3 emission;
     uint32_t flags;
+    glm::vec4 boundsSphere;  // world space, for per-object culling
 };
 static_assert(sizeof(GpuVertex) == 24);
 static_assert(sizeof(GpuMeshlet) == 96);
 static_assert(sizeof(GpuMesh) == 40);
-static_assert(sizeof(GpuInstance) == 212);
+static_assert(sizeof(GpuInstance) == 228);
 
 enum : uint32_t { MAT_DOUBLE_SIDED = 1u };
 enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u };

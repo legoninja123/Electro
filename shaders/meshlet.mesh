@@ -64,7 +64,8 @@ void main() {
     barrier();
 
     bool mirrored = (inst.flags & INST_MIRRORED) != 0u;
-    bool doubleSided = (inst.flags & INST_DOUBLE_SIDED) != 0u && (pc.view.v.flags & VIEW_SINGLE_SIDED) == 0u;
+    bool voxel = (pc.view.v.flags & VIEW_VOXEL) != 0u;
+    bool doubleSided = voxel || ((inst.flags & INST_DOUBLE_SIDED) != 0u && (pc.view.v.flags & VIEW_SINGLE_SIDED) == 0u);
     vec2 res = pc.view.v.resolution;
     uint drawn = 0;
     for (uint i = gl_LocalInvocationID.x; i < triCount; i += 32) {
@@ -83,13 +84,13 @@ void main() {
             // Small primitive culling: triangle covers no pixel/texel center.
             vec2 sa = (pa * 0.5 + 0.5) * res, sb = (pb * 0.5 + 0.5) * res, sc = (pcc * 0.5 + 0.5) * res;
             vec2 bmin = min(sa, min(sb, sc)), bmax = max(sa, max(sb, sc));
-            if (any(equal(round(bmin), round(bmax)))) cull = true;
+            if (!voxel && any(equal(round(bmin), round(bmax)))) cull = true;
         }
         gl_MeshPrimitivesEXT[i].gl_CullPrimitiveEXT = cull;
         if (!cull) drawn++;
     }
 #ifndef SHADOW_PASS
     uint total = subgroupAdd(drawn);
-    if (gl_LocalInvocationID.x == 0 && total > 0) atomicAdd(pc.stats.triangles, total);
+    if (gl_LocalInvocationID.x == 0 && total > 0 && !voxel) atomicAdd(pc.stats.triangles, total);
 #endif
 }

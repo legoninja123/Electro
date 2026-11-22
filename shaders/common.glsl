@@ -14,11 +14,15 @@
 #define VIEW_SINGLE_SIDED 4u   // treat every caster as single-sided (closed meshes)
 #define VIEW_EARLY        8u   // occlusion pass 1: draw what was visible last frame
 #define VIEW_LATE         16u  // occlusion pass 2: test against the Hi-Z, draw the newly visible
+#define VIEW_VOXEL        32u  // voxelization: box culling, own LOD, no backface / small-triangle culling
 
 #define FRAME_ORTHO       1u
 #define FRAME_SHADOWS     2u
 #define FRAME_AO          4u
 #define FRAME_LOD         8u
+#define GI_DIFFUSE        1u
+#define GI_SPECULAR       2u
+#define GI_SSR            4u
 
 #define DEBUG_LIT       0u
 #define DEBUG_MESHLETS  1u
@@ -29,6 +33,8 @@
 #define DEBUG_LIGHTING  6u
 #define DEBUG_CASCADES  7u
 #define DEBUG_LOD       8u
+#define DEBUG_GI        9u
+#define DEBUG_VOXELS    10u
 
 #define NUM_CASCADES 4
 
@@ -51,6 +57,8 @@ struct FrameData {
     uint frameIndex;   float projScale; float envMips; float shadowMapSize;
     vec3 lodCamPos;    float lodScale;      // LOD is always chosen from the main camera
     float lodThreshold; float znear; float pad0; float pad1;
+    vec3 voxelMin;     float voxelExtent;   // world-space GI volume (snapped to the voxel grid)
+    float voxelRes;    float giIntensity; uint giFlags; float ssrMaxRoughness;
 };
 
 struct ViewData {
@@ -95,6 +103,7 @@ struct Instance {
     float maxScale;
     vec3 emission;
     uint flags;
+    vec4 boundsSphere;  // world space
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FrameRef    { FrameData f; };
@@ -126,6 +135,36 @@ struct TaskPayload {
     uint instance;
     uint meshlets[MESHLETS_PER_TASK];
 };
+
+vec2 octEncode(vec3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 p = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return p * 0.5 + 0.5;
+}
+vec3 octDecode(vec2 e) {
+    e = e * 2.0 - 1.0;
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = max(-n.z, 0.0);
+    n.x += n.x >= 0.0 ? -t : t;
+    n.y += n.y >= 0.0 ? -t : t;
+    return normalize(n);
+}
+// Shared-exponent HDR colour in 32 bits (orderable for atomicMax).
+uint encodeRGB9E5(vec3 c) {
+    const float maxV = 65408.0;
+    c = clamp(c, 0.0, maxV);
+    float m = max(c.r, max(c.g, c.b));
+    int e = max(-16, int(floor(log2(max(m, 1e-20))))) + 1 + 15;
+    e = clamp(e, 0, 31);
+    float scale = exp2(float(e - 15 - 9));
+    uvec3 q = uvec3(round(c / scale));
+    if (any(greaterThan(q, uvec3(511)))) { e++; scale *= 2.0; q = uvec3(round(c / scale)); }
+    return (uint(e) << 27) | (min(q.b, 511u) << 18) | (min(q.g, 511u) << 9) | min(q.r, 511u);
+}
+vec3 decodeRGB9E5(uint v) {
+    float scale = exp2(float(int(v >> 27) - 15 - 9));
+    return vec3(float(v & 511u), float((v >> 9) & 511u), float((v >> 18) & 511u)) * scale;
+}
 
 // Projected LOD error (fraction of screen height) of a bounds sphere, world space.
 float lodError(vec3 center, float radius, float error, float lodScale, vec3 camPos, float znear, bool ortho) {

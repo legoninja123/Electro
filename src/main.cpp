@@ -378,6 +378,11 @@ int main(int argc, char** argv) {
         else if (k == "lodpx") r.lodPixels = v;
         else if (k == "occlusion") r.occlusionCulling = v != 0.0f;
         else if (k == "shadowcache") r.shadowCache = v != 0.0f;
+        else if (k == "gi") r.gi = v != 0.0f;
+        else if (k == "gispec") r.giSpecular = v != 0.0f;
+        else if (k == "ssr") r.ssr = v != 0.0f;
+        else if (k == "giint") r.giIntensity = v;
+        else if (k == "girange") r.giRange = v;
     }
     app.showUi = app.opt.ui;
     app.testGrid = app.opt.grid;

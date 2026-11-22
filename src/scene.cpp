@@ -320,6 +320,7 @@ void Scene::rebuildCpuArrays() {
         g.roughness = m.mat.roughness;
         g.emission = m.mat.emission;
         g.meshIndex = ti->second;
+        g.boundsSphere = glm::vec4(glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f)), m.sphere.w * smax);
         uint32_t gi = (uint32_t)cpuInstances.size();
         cpuInstances.push_back(g);
         for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuTasks.push_back({gi, s});

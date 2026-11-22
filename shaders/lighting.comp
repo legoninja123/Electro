@@ -17,6 +17,9 @@ layout(set = 0, binding = 6) uniform samplerCube uEnvSpec;
 layout(set = 0, binding = 7) uniform samplerCube uEnvIrr;
 layout(set = 0, binding = 8) uniform samplerCube uSky;
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D uOut;
+layout(set = 0, binding = 10) uniform sampler3D uRadiance;   // voxel GI volume (mipmapped)
+layout(set = 0, binding = 11) uniform sampler2D uPrevColor;  // last frame's resolved HDR image (SSR)
+layout(set = 0, binding = 12) uniform sampler2D uVelocity;
 
 layout(push_constant, scalar) uniform Push { FrameRef frame; } pcs;
 
@@ -84,6 +87,136 @@ float sunShadow(vec3 P, vec3 N, vec3 L, out int cascade) {
     return s;
 }
 
+// ------------------------------------------------------------------ voxel cone tracing
+float voxelSizeW() { return pcs.frame.f.voxelExtent / pcs.frame.f.voxelRes; }
+
+// Front-to-back cone march through the radiance volume. rgb = gathered radiance, a = occlusion.
+vec4 coneTrace(vec3 origin, vec3 dir, float aperture, float maxDist, int maxSteps, float stepScale) {
+    float vs = voxelSizeW();
+    float maxMip = log2(pcs.frame.f.voxelRes);
+    vec3 vmin = pcs.frame.f.voxelMin;
+    float ext = pcs.frame.f.voxelExtent;
+    vec3 col = vec3(0.0);
+    float occ = 0.0;
+    float dist = vs;
+    for (int i = 0; i < maxSteps && dist < maxDist && occ < 0.97; i++) {
+        float diam = max(vs, 2.0 * aperture * dist);
+        float mip = min(log2(diam / vs), maxMip);
+        vec3 uvw = (origin + dir * dist - vmin) / ext;
+        if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) break;
+        vec4 s = textureLod(uRadiance, uvw, mip);
+        col += (1.0 - occ) * s.rgb;
+        occ += (1.0 - occ) * s.a;
+        dist += diam * stepScale;
+    }
+    return vec4(col, occ);
+}
+
+// How much the GI volume can be trusted at P (fades out near the volume border).
+float volumeWeight(vec3 P) {
+    vec3 rel = (P - pcs.frame.f.voxelMin) / pcs.frame.f.voxelExtent;
+    vec3 edge = min(rel, 1.0 - rel);
+    return clamp(min(edge.x, min(edge.y, edge.z)) * 8.0, 0.0, 1.0);
+}
+
+// Hemisphere irradiance (E/pi) from 6 cones; sky fills whatever the voxels don't occlude.
+vec3 diffuseGI(vec3 P, vec3 N, out vec3 voxelPart) {
+    vec3 up = abs(N.z) < 0.999 ? vec3(0, 0, 1) : vec3(1, 0, 0);
+    vec3 T = normalize(cross(up, N)), B = cross(N, T);
+    vec3 origin = P + N * voxelSizeW();
+    float maxDist = pcs.frame.f.voxelExtent * 0.5;
+    float skyMip = pcs.frame.f.envMips - 1.0;
+    vec3 sum = vec3(0.0), vox = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
+        vec3 d;
+        float w;
+        if (i == 0) { d = N; w = 0.25; }
+        else {
+            float phi = float(i - 1) * (2.0 * PI / 5.0);
+            d = normalize(N * 0.5 + (T * cos(phi) + B * sin(phi)) * 0.866);
+            w = 0.15;
+        }
+        vec4 c = coneTrace(origin, d, 0.577, maxDist, 16, 0.75);
+        vec3 sky = textureLod(uEnvSpec, d, skyMip).rgb * pcs.frame.f.iblIntensity;
+        vox += w * c.rgb;
+        sum += w * (c.rgb * pcs.frame.f.giIntensity + (1.0 - c.a) * sky);
+    }
+    voxelPart = vox;
+    return sum;
+}
+
+// ------------------------------------------------------------------ screen-space reflections
+float viewDepthAt(vec2 uv, float d) {
+    // Reverse-Z infinite perspective: view depth is simply near / depth (no matrix needed).
+    if ((pcs.frame.f.flags & FRAME_ORTHO) == 0u) return pcs.frame.f.znear / max(d, 1e-9);
+    return dot(reconstruct(uv, d) - pcs.frame.f.camPos, pcs.frame.f.camForward);
+}
+
+// Returns reflected radiance (rgb) and confidence (a).
+vec4 screenSpaceReflection(vec3 P, vec3 N, vec3 R, float roughness) {
+    float maxRough = pcs.frame.f.ssrMaxRoughness;
+    if (roughness > maxRough) return vec4(0.0);
+    vec2 res = pcs.frame.f.resolution;
+    mat4 vp = pcs.frame.f.viewProj;
+    vec3 fwd = pcs.frame.f.camForward, cam = pcs.frame.f.camPos;
+    float startDepth = dot(P - cam, fwd);
+    vec3 origin = P + N * (0.01 + startDepth * 0.002);
+    // Fine, growing steps + crossing detection + refinement (no dither: nothing can shimmer).
+    float stepLen = 0.04 + startDepth * 0.006;
+    float t = stepLen, prevT = 0.0, prevDiff = -1.0;
+    vec2 hitUV = vec2(-1.0);
+    for (int i = 0; i < 64; i++) {
+        vec3 X = origin + R * t;
+        vec4 c = vp * vec4(X, 1.0);
+        if (c.w <= 1e-4) break;
+        vec2 uv = c.xy / c.w * 0.5 + 0.5;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
+        float sd = texelFetch(uDepth, ivec2(uv * res), 0).r;
+        float rayDepth = dot(X - cam, fwd);
+        float diff = sd > 0.0 ? rayDepth - viewDepthAt(uv, sd) : -1.0;
+        float thickness = 0.25 + t * 0.06;
+        // Hit when the ray is just behind the surface, or when it crossed the surface since the last
+        // step (large steps at grazing angles would otherwise alternate hit/miss = staircase bands).
+        bool crossed = diff > 0.0 && prevDiff < 0.0;
+        if (sd > 0.0 && diff > 0.0 && (diff < thickness || crossed)) {
+            {
+                // Binary refinement between the last miss and this hit.
+                float lo = prevT, hi = t;
+                for (int k = 0; k < 6; k++) {
+                    float mid = 0.5 * (lo + hi);
+                    vec3 Xm = origin + R * mid;
+                    vec4 cm = vp * vec4(Xm, 1.0);
+                    vec2 um = cm.xy / cm.w * 0.5 + 0.5;
+                    float dm = texelFetch(uDepth, ivec2(clamp(um, 0.0, 1.0) * res), 0).r;
+                    if (dm > 0.0 && dot(Xm - cam, fwd) > viewDepthAt(um, dm)) hi = mid; else lo = mid;
+                }
+                vec3 Xh = origin + R * hi;
+                vec4 ch = vp * vec4(Xh, 1.0);
+                vec2 uh = ch.xy / ch.w * 0.5 + 0.5;
+                float dh = texelFetch(uDepth, ivec2(clamp(uh, 0.0, 1.0) * res), 0).r;
+                // Validate the refined hit (rejects rays that passed behind thin objects).
+                if (dh > 0.0 && abs(dot(Xh - cam, fwd) - viewDepthAt(uh, dh)) < thickness) {
+                    hitUV = uh;
+                    break;
+                }
+            }
+        }
+        prevDiff = diff;
+        prevT = t;
+        stepLen *= 1.08;
+        t += stepLen;
+    }
+    if (hitUV.x < 0.0) return vec4(0.0);
+    vec2 vel = texelFetch(uVelocity, ivec2(clamp(hitUV, 0.0, 1.0) * res), 0).xy;
+    vec2 prevUV = hitUV - vel;
+    if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThan(prevUV, vec2(1.0)))) return vec4(0.0);
+    vec3 col = textureLod(uPrevColor, prevUV, 0.0).rgb;
+    if (any(isnan(col)) || any(isinf(col))) return vec4(0.0);
+    vec2 e = smoothstep(vec2(0.0), vec2(0.08), hitUV) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - hitUV);
+    float conf = e.x * e.y * (1.0 - smoothstep(maxRough * 0.6, maxRough, roughness));
+    return vec4(col, conf);
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     vec2 res = pcs.frame.f.resolution;
@@ -99,6 +232,20 @@ void main() {
     float depth = texelFetch(uDepth, p, 0).r;
     vec3 nearP = reconstruct(uv, 1.0);
     vec3 viewRay = ortho ? pcs.frame.f.camForward : normalize(nearP - camPos);
+
+    if (debugMode == DEBUG_VOXELS) {
+        vec3 o = ortho ? nearP : camPos;
+        vec3 c = vec3(0.0);
+        float vs = voxelSizeW();
+        for (int i = 0; i < 512; i++) {
+            vec3 uvw = (o + viewRay * (float(i) + 0.5) * vs * 0.5 - pcs.frame.f.voxelMin) / pcs.frame.f.voxelExtent;
+            if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) continue;
+            vec4 s = textureLod(uRadiance, uvw, 0.0);
+            if (s.a > 0.5) { c = s.rgb / s.a; break; }
+        }
+        imageStore(uOut, p, vec4(c, 1.0));
+        return;
+    }
 
     if (depth <= 0.0) {
         vec3 sky = textureLod(uSky, viewRay, 0.0).rgb;
@@ -119,7 +266,7 @@ void main() {
     vec3 base = gb.rgb;
     float roughness = gb.a;
     float metallic = gn.w;
-    if (debugMode == DEBUG_LIGHTING) { base = vec3(0.8); metallic = 0.0; roughness = max(roughness, 0.5); }
+    if (debugMode == DEBUG_LIGHTING || debugMode == DEBUG_GI) { base = vec3(0.8); metallic = 0.0; roughness = max(roughness, 0.5); }
 
     vec3 V = ortho ? -pcs.frame.f.camForward : normalize(camPos - P);
     // Interpolated normals at silhouettes can face away from the viewer, which zeroes the
@@ -155,19 +302,36 @@ void main() {
     vec3 spec = D_GGX(NoH, a) * V_SmithGGXCorrelated(NoV, NoL, a) * F * energyComp;
     vec3 direct = (diffuseColor / PI * (1.0 - F) + spec) * sunRadiance * NoL * shadow;
 
-    // Image based lighting
+    // ---- Indirect light: screen traces -> voxel cone traces -> sky (Lumen-style fallback chain)
+    uint giFlags = pcs.frame.f.giFlags;
+    float ibl = pcs.frame.f.iblIntensity;
     vec3 R = reflect(-V, N);
     float mip = roughness * (pcs.frame.f.envMips - 1.0);
-    vec3 prefiltered = textureLod(uEnvSpec, R, mip).rgb;
+    vec3 prefiltered = textureLod(uEnvSpec, R, mip).rgb * ibl;
     // Fade reflections that point into the surface (horizon occlusion).
     float horizon = clamp(1.0 + dot(R, N), 0.0, 1.0);
     prefiltered *= horizon * horizon;
-    vec3 irradiance = textureLod(uEnvIrr, N, 0.0).rgb;
+    vec3 irradiance = textureLod(uEnvIrr, N, 0.0).rgb * ibl;
+    vec3 specular = prefiltered;
+    float wVol = volumeWeight(P);
+    if ((giFlags & GI_DIFFUSE) != 0u && wVol > 0.0) {
+        vec3 voxelPart;
+        irradiance = mix(irradiance, diffuseGI(P, N, voxelPart), wVol);
+    }
+    if ((giFlags & GI_SPECULAR) != 0u && wVol > 0.0) {
+        float aperture = clamp(a * 0.9, 0.035, 0.6);
+        vec4 c = coneTrace(P + N * voxelSizeW(), R, aperture, pcs.frame.f.voxelExtent * 0.5, 48, 0.5);
+        specular = mix(specular, c.rgb * pcs.frame.f.giIntensity + (1.0 - c.a) * prefiltered, wVol);
+    }
+    if ((giFlags & GI_SSR) != 0u) {
+        vec4 s = screenSpaceReflection(P, N, R, roughness);
+        specular = mix(specular, s.rgb, s.a);
+    }
     float specOcc = clamp(pow(NoV + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    vec3 indirect = (diffuseColor * irradiance * ao + prefiltered * specColor * energyComp * specOcc) *
-                    pcs.frame.f.iblIntensity;
+    vec3 indirect = diffuseColor * irradiance * ao + specular * specColor * energyComp * specOcc;
 
     vec3 color = direct + indirect + emission;
+    if (debugMode == DEBUG_GI) color = indirect;
     if (debugMode == DEBUG_CASCADES && cascade < NUM_CASCADES) {
         const vec3 tint[4] = vec3[](vec3(1, 0.3, 0.3), vec3(0.3, 1, 0.3), vec3(0.3, 0.5, 1), vec3(1, 1, 0.3));
         color *= tint[cascade];

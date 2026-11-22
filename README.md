@@ -10,9 +10,11 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 |---|---|
 | Geometry | GPU-driven meshlets (task + mesh shaders): per-meshlet frustum + backface-cone culling, per-triangle backface + small-triangle culling, background mesh processing |
 | Cluster LOD | Nanite-style DAG per mesh (meshoptimizer clusterlod): per-cluster LOD cut on the GPU with a pixel-error threshold (default 1 px), normals included in the error, shadows use the camera's cut |
+| Culling | Per-object sphere culling for every view (camera, cascades, voxels) before per-cluster tests |
 | Occlusion | Two-pass Hi-Z: draw last frame's visible clusters, build a depth pyramid, test everything else; per-cluster visibility bits. Verified pixel-identical to no culling under camera motion |
 | Shading | Deferred G-buffer, GGX + Smith + Schlick with multi-scatter energy compensation, geometric specular AA |
 | Shadows | 4 cascaded sun shadow maps, texel-snapped (no swimming), 4x4 bilinear PCF (soft, noise-free), cascade blending, light-space caster culling, cached far cascades |
+| Global illumination | Voxel cone tracing (Lumen-style fallback chain): scene voxelized each frame around the camera from coarse LOD clusters (deterministic atomics), sun + emission injected with shadows, 3D mips; 6-cone diffuse bounce + sky occlusion, roughness-driven glossy cone; screen-space reflections with crossing detection; sky as last fallback. Deterministic = no noise, no flicker |
 | Sky & reflections | Physically based Rayleigh/Mie atmosphere baked to a cubemap, GGX-prefiltered specular IBL + irradiance, horizon & specular occlusion, sun disk |
 | Ambient occlusion | Horizon-based AO with interleaved pattern + matching depth/normal-aware blur (stable, no temporal noise) |
 | Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up), AgX view transform, halo-free sharpening, dither |
@@ -20,19 +22,19 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | UI | Dear ImGui with custom dark theme, docking, properties panel, frame-time graph, per-pass GPU timings, debug views |
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
-Roadmap: cluster hierarchy (BVH) traversal to skip whole LOD levels/instances, software rasterizer for
-tiny triangles, SDF / surface-cache GI (Lumen-style), screen-space reflections, image textures, FSR 3.1.
+Roadmap: half-resolution GI with bilateral upsample, multi-bounce GI, cluster hierarchy (BVH) traversal,
+software rasterizer for tiny triangles, image textures + HDRI worlds, FSR 3.1.
 
 ### Measured (GTX 1660 Super)
 
 | Scene | Frame (GPU) |
 |---|---|
-| Blender test scene, 1600x900, everything on | 2.8 ms |
-| 47M-triangle benchmark, 1600x900 | 7.0 ms (was 14.1 ms without LOD/occlusion) |
-| 189M-triangle benchmark, 1600x900 | 12.3 ms (was 28.8 ms) |
+| Blender test scene, 1600x900, everything incl. GI | 4.7 ms |
+| 47M-triangle benchmark, 1600x900, everything incl. GI + SSR | 10.7 ms |
+| 189M-triangle benchmark, 1600x900, everything incl. GI + SSR | ~15.5 ms |
 
-Temporal stability (static camera, consecutive frames, all effects on): mean change 0.26/255,
-0.16% of pixels change by more than 3/255.
+Temporal stability (static camera, consecutive frames, all effects incl. GI + SSR): mean change 0.31/255,
+0.18% of pixels change by more than 3/255.
 
 ## Build
 
@@ -51,7 +53,7 @@ build\blender_rt.exe --no-test-scene # empty, waits for Blender
 
 Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--no-taa`, `--grid N`,
 `--width/--height`, `--port`, `--view yaw,pitch,dist`, `--debug N`, `--set name=value`
-(`sharpen, bloom, ao, shadows, taa, exposure, sky, ibl, sun, elevation, azimuth, lod, lodpx, occlusion, shadowcache`),
+(`sharpen, bloom, ao, shadows, taa, exposure, sky, ibl, sun, elevation, azimuth, lod, lodpx, occlusion, shadowcache, gi, gispec, ssr, giint, girange`),
 `--spin deg` (deterministic camera motion for tests),
 `--capture out.bmp --capture-frames N` (screenshot + stats, then exit).
 

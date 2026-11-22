@@ -67,7 +67,10 @@ set(SHADERS
   "bloom_up.comp|bloom_up.comp.spv|"
   "fullscreen.vert|fullscreen.vert.spv|"
   "tonemap.frag|tonemap.frag.spv|"
-  "hzb.comp|hzb.comp.spv|")
+  "hzb.comp|hzb.comp.spv|"
+  "voxelize.frag|voxelize.frag.spv|"
+  "voxel_inject.comp|voxel_inject.comp.spv|"
+  "voxel_mip.comp|voxel_mip.comp.spv|")
 set(SPV_FILES "")
 foreach(entry ${SHADERS})
   string(REPLACE "|" ";" parts "${entry}")

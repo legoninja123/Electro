@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Direct light per voxel: sun (with cascaded shadows) + emission. Output alpha = occupancy.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage3D uVoxAlbedo;
+layout(set = 0, binding = 1, r32ui) uniform readonly uimage3D uVoxNormal;
+layout(set = 0, binding = 2, r32ui) uniform readonly uimage3D uVoxEmission;
+layout(set = 0, binding = 3) uniform sampler2DArrayShadow uShadow;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D uRadiance;
+layout(push_constant, scalar) uniform Push { FrameRef frame; } pcs;
+
+const float PI = 3.14159265359;
+
+float shadowAt(vec3 P) {
+    if ((pcs.frame.f.flags & FRAME_SHADOWS) == 0u) return 1.0;
+    float viewDepth = dot(P - pcs.frame.f.camPos, pcs.frame.f.camForward);
+    vec4 splits = pcs.frame.f.cascadeSplits;
+    int c = 0;
+    while (c < NUM_CASCADES - 1 && viewDepth > splits[c]) c++;
+    if (viewDepth > splits[NUM_CASCADES - 1] || viewDepth < 0.0) c = NUM_CASCADES - 1;
+    vec4 sc = pcs.frame.f.shadowMatrices[c] * vec4(P, 1.0);
+    vec2 uv = sc.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 1.0;
+    float t = 1.0 / pcs.frame.f.shadowMapSize;
+    float s = 0.0;
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++) s += texture(uShadow, vec4(uv + (vec2(x, y) - 0.5) * t, float(c), sc.z));
+    return s * 0.25;
+}
+
+void main() {
+    ivec3 v = ivec3(gl_GlobalInvocationID);
+    int res = int(pcs.frame.f.voxelRes);
+    if (any(greaterThanEqual(v, ivec3(res)))) return;
+    uint a = imageLoad(uVoxAlbedo, v).r;
+    if (a == 0u) { imageStore(uRadiance, v, vec4(0.0)); return; }
+    vec3 albedo = unpackUnorm4x8(a).rgb;
+    vec3 N = octDecode(unpackUnorm2x16(imageLoad(uVoxNormal, v).r));
+    vec3 emission = decodeRGB9E5(imageLoad(uVoxEmission, v).r);
+    float voxelSize = pcs.frame.f.voxelExtent / pcs.frame.f.voxelRes;
+    vec3 P = pcs.frame.f.voxelMin + (vec3(v) + 0.5) * voxelSize;
+    vec3 L = -pcs.frame.f.sunDir;
+    // Test from the lit side of the voxel so its own surface does not shadow it.
+    float NoL = abs(dot(N, L));
+    vec3 Pl = P + L * voxelSize * 0.9 + N * sign(dot(N, L)) * voxelSize * 0.5;
+    vec3 direct = albedo / PI * pcs.frame.f.sunColor * pcs.frame.f.sunIntensity * NoL * shadowAt(Pl);
+    imageStore(uRadiance, v, vec4(direct + emission, 1.0));
+}

@@ -20,7 +20,12 @@ static constexpr uint32_t kSpecSize = 128, kSpecMips = 6;
 static constexpr uint32_t kIrrSize = 16;
 
 static constexpr uint32_t FRAME_ORTHO = 1u, FRAME_SHADOWS = 2u, FRAME_AO = 4u, FRAME_LOD = 8u;
-static constexpr uint32_t VIEW_ORTHO = 1u, VIEW_SHADOW = 2u, VIEW_SINGLE_SIDED = 4u, VIEW_EARLY = 8u, VIEW_LATE = 16u;
+static constexpr uint32_t VIEW_ORTHO = 1u, VIEW_SHADOW = 2u, VIEW_SINGLE_SIDED = 4u, VIEW_EARLY = 8u, VIEW_LATE = 16u,
+                          VIEW_VOXEL = 32u;
+static constexpr uint32_t GI_DIFFUSE = 1u, GI_SPECULAR = 2u, GI_SSR = 4u;
+struct VoxelMipPush {
+    int32_t dstSize;
+};
 
 struct DrawPush {
     VkDeviceAddress frame, view, meshes, instances, tasks, stats, visibility;
@@ -262,6 +267,35 @@ void Renderer::init(VkContext* c) {
     createPipelines();
     createEnvironment();
     createShadowMap(2048);
+    {
+        const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        voxAlbedo = ctx->createImage3D(VK_FORMAT_R32_UINT, kVoxelRes, 1, u);
+        voxNormal = ctx->createImage3D(VK_FORMAT_R32_UINT, kVoxelRes, 1, u);
+        voxEmission = ctx->createImage3D(VK_FORMAT_R32_UINT, kVoxelRes, 1, u);
+        uint32_t mips = 1;
+        while ((kVoxelRes >> mips) > 0) mips++;
+        voxRadiance = ctx->createImage3D(VK_FORMAT_R16G16B16A16_SFLOAT, kVoxelRes, mips,
+                                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        for (uint32_t m = 0; m < mips; m++)
+            voxRadianceMipViews.push_back(ctx->createView(voxRadiance.image, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                          VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
+        ctx->immediateSubmit([&](VkCommandBuffer cmd) {
+            for (VkImage img : {voxAlbedo.image, voxNormal.image, voxEmission.image, voxRadiance.image}) {
+                imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                VkClearColorValue zero{};
+                VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
+                vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            }
+        });
+        VkSamplerCreateInfo vs{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        vs.magFilter = vs.minFilter = VK_FILTER_LINEAR;
+        vs.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        vs.addressModeU = vs.addressModeV = vs.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        vs.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;  // outside the volume = empty space
+        vs.maxLod = VK_LOD_CLAMP_NONE;
+        VK_CHECK(vkCreateSampler(ctx->device, &vs, nullptr, &volumeSampler));
+    }
     onSwapchainRecreated();
 }
 
@@ -270,11 +304,15 @@ void Renderer::createPipelines() {
     const VkShaderStageFlags drawStages =
         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT;
     {
-        VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr};
+        VkDescriptorSetLayoutBinding b[4] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-        sci.bindingCount = 1;
-        sci.pBindings = &b;
+        sci.bindingCount = 4;
+        sci.pBindings = b;
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &sci, nullptr, &drawSetLayout));
         VkPushConstantRange pcr{drawStages, 0, sizeof(DrawPush)};
         VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -380,9 +418,46 @@ void Renderer::createPipelines() {
         vkDestroyShaderModule(dev, mesh, nullptr);
     }
 
+    // ---- voxelization (no attachments; fragments write into 3D images)
+    {
+        VkShaderModule task = ctx->loadShader("meshlet.task.spv");
+        VkShaderModule mesh = ctx->loadShader("meshlet.mesh.spv");
+        VkShaderModule frag = ctx->loadShader("voxelize.frag.spv");
+        VkPipelineShaderStageCreateInfo stages[3] = {stage(VK_SHADER_STAGE_TASK_BIT_EXT, task),
+                                                     stage(VK_SHADER_STAGE_MESH_BIT_EXT, mesh),
+                                                     stage(VK_SHADER_STAGE_FRAGMENT_BIT, frag)};
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.lineWidth = 1.0f;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dsi.dynamicStateCount = 2;
+        dsi.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        VkGraphicsPipelineCreateInfo gci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+        gci.stageCount = 3;
+        gci.pStages = stages;
+        gci.pViewportState = &vp;
+        gci.pRasterizationState = &rs;
+        gci.pMultisampleState = &msaa;
+        gci.pDepthStencilState = &ds;
+        gci.pColorBlendState = &cb;
+        gci.pDynamicState = &dsi;
+        gci.layout = drawLayout;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &voxelPipeline));
+        vkDestroyShaderModule(dev, task, nullptr);
+        vkDestroyShaderModule(dev, mesh, nullptr);
+        vkDestroyShaderModule(dev, frag, nullptr);
+    }
+
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S}, sizeof(FramePush));
+    voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I}, sizeof(FramePush));
+    voxelMipPass = makeCompute("voxel_mip.comp.spv", {S, I}, sizeof(VoxelMipPush));
     aoPass = makeCompute("ao.comp.spv", {S, S, I}, sizeof(FramePush));
     aoBlurPass = makeCompute("ao_blur.comp.spv", {S, S, S, I}, sizeof(FramePush));
     taaPass = makeCompute("taa.comp.spv", {S, S, S, S, I}, sizeof(TaaPush));
@@ -477,7 +552,7 @@ void Renderer::createTargets() {
             ctx->createView(hzb.image, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
     aoRaw = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
     ao = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
-    for (auto& h : history) h = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    for (auto& h : history) h = ctx->createImage(kHdrFormat, e, st | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
 
     uint32_t bw = std::max(1u, e.width / 2), bh = std::max(1u, e.height / 2);
     uint32_t mips = 1;
@@ -493,6 +568,10 @@ void Renderer::createTargets() {
             imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        VkClearColorValue zero{};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (VkImage img : {history[0].image, history[1].image})
+            vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     });
     captureBuffer = ctx->createBuffer((VkDeviceSize)e.width * e.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                       MemType::Readback);
@@ -595,11 +674,15 @@ void Renderer::destroy() {
     ctx->destroyBuffer(stats);
     ctx->destroyBuffer(visibility);
     vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
-    for (ComputePass* p : {&hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    for (ComputePass* p : {&voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
     vkDestroyPipeline(dev, shadowPipeline, nullptr);
+    vkDestroyPipeline(dev, voxelPipeline, nullptr);
+    for (Image* img : {&voxAlbedo, &voxNormal, &voxEmission, &voxRadiance}) ctx->destroyImage(*img);
+    for (auto v : voxRadianceMipViews) vkDestroyImageView(dev, v, nullptr);
+    vkDestroySampler(dev, volumeSampler, nullptr);
     vkDestroyPipeline(dev, tonemapPipeline, nullptr);
     vkDestroyPipelineLayout(dev, drawLayout, nullptr);
     vkDestroyPipelineLayout(dev, tonemapLayout, nullptr);
@@ -833,6 +916,41 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     if (rs.lod) fd.flags |= FRAME_LOD;
     computeCascades(cam, fd.sunDir, rs, fd, views);
 
+    // ---- GI volume around the camera, snapped to 8 voxels so the grid (and the GI) never swims.
+    bool doGi = rs.gi || rs.giSpecular;
+    {
+        float extent = std::max(rs.giRange, 4.0f);
+        float voxel = extent / (float)kVoxelRes;
+        float snap = voxel * 8.0f;
+        glm::vec3 center = glm::floor(camPos / snap + 0.5f) * snap;
+        fd.voxelMin = center - glm::vec3(extent * 0.5f);
+        fd.voxelExtent = extent;
+        fd.voxelRes = (float)kVoxelRes;
+        fd.giIntensity = rs.giIntensity;
+        fd.giFlags = (rs.gi ? GI_DIFFUSE : 0u) | (rs.giSpecular ? GI_SPECULAR : 0u) | (rs.ssr && rs.taa ? GI_SSR : 0u);
+        fd.ssrMaxRoughness = rs.ssrMaxRoughness;
+        const glm::vec3 o = fd.voxelMin;
+        const float E = extent;
+        for (int axis = 0; axis < 3; axis++) {
+            // Orthographic projection along one axis covering the volume: (u, v) -> clip xy, w -> depth.
+            int u = (axis + 1) % 3, v = (axis + 2) % 3, wAxis = axis;
+            glm::mat4 M(0.0f);
+            M[u][0] = 2.0f / E;
+            M[3][0] = -o[u] * 2.0f / E - 1.0f;
+            M[v][1] = 2.0f / E;
+            M[3][1] = -o[v] * 2.0f / E - 1.0f;
+            M[wAxis][2] = 1.0f / E;
+            M[3][2] = -o[wAxis] / E;
+            M[3][3] = 1.0f;
+            GpuViewData& vv = views[2 + kCascades + axis];
+            vv.viewProj = M;
+            vv.flags = VIEW_ORTHO | VIEW_VOXEL;
+            vv.resolution = {(float)kVoxelRes, (float)kVoxelRes};
+            vv.pad0 = 1.0f / voxel;  // LOD: cluster error measured in voxels
+            vv.pad1 = 0.5f;          // keep clusters within half a voxel of the true surface
+        }
+    }
+
     bool occlusion = rs.occlusionCulling && !rs.freezeCulling;
     GpuViewData& mv = views[0];
     if (rs.freezeCulling) {
@@ -908,13 +1026,19 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     const VkAccessFlags2 kDepthRW = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
     auto pushHzb = [&]() {
-        VkDescriptorImageInfo ii{pointSampler, hzb.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        wr.dstBinding = 0;
-        wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        wr.pImageInfo = &ii;
-        ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 0, 1, &wr);
+        VkDescriptorImageInfo ii[4] = {{pointSampler, hzb.view, VK_IMAGE_LAYOUT_GENERAL},
+                                       {VK_NULL_HANDLE, voxAlbedo.view, VK_IMAGE_LAYOUT_GENERAL},
+                                       {VK_NULL_HANDLE, voxNormal.view, VK_IMAGE_LAYOUT_GENERAL},
+                                       {VK_NULL_HANDLE, voxEmission.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet wr[4]{};
+        for (uint32_t i = 0; i < 4; i++) {
+            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[i].dstBinding = i;
+            wr[i].descriptorCount = 1;
+            wr[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wr[i].pImageInfo = &ii[i];
+        }
+        ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 0, 4, wr);
     };
 
     // ---- 1. cascaded shadow maps
@@ -1047,6 +1171,54 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     uint32_t gx = (ext.width + 7) / 8, gy = (ext.height + 7) / 8;
     FramePush fp{fs.frameData.address};
 
+    // ---- 2b. voxel GI: voxelize (coarse LOD) -> inject sun + emission -> 3D mips
+    if (doGi && sv.taskCount > 0) {
+        VkClearColorValue zero{};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (VkImage img : {voxAlbedo.image, voxNormal.image, voxEmission.image})
+            vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {kVoxelRes, kVoxelRes}};
+        ri.layerCount = 1;
+        vkCmdBeginRendering(cmd, &ri);
+        VkViewport vvp{0, 0, (float)kVoxelRes, (float)kVoxelRes, 0, 1};
+        VkRect2D vsc{{0, 0}, {kVoxelRes, kVoxelRes}};
+        vkCmdSetViewport(cmd, 0, 1, &vvp);
+        vkCmdSetScissor(cmd, 0, 1, &vsc);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelPipeline);
+        pushHzb();
+        for (uint32_t axis = 0; axis < 3; axis++) {
+            DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (2 + kCascades + axis), sv.meshes,
+                          sv.instances, sv.tasks, stats.address, visibility.address};
+            vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(push), &push);
+            ctx->cmdDrawMeshTasks(cmd, groupsX, groupsY, 1);
+        }
+        vkCmdEndRendering(cmd);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        uint32_t vg = (kVoxelRes + 3) / 4;
+        dispatch(cmd, voxelInjectPass,
+                 {{VK_NULL_HANDLE, voxAlbedo.view, GEN},
+                  {VK_NULL_HANDLE, voxNormal.view, GEN},
+                  {VK_NULL_HANDLE, voxEmission.view, GEN},
+                  {shadowSampler, shadowMap.view, RO},
+                  {VK_NULL_HANDLE, voxRadianceMipViews[0], GEN}},
+                 &fp, sizeof(fp), vg, vg, vg);
+        computeToCompute(cmd);
+        for (uint32_t m = 1; m < (uint32_t)voxRadianceMipViews.size(); m++) {
+            int32_t size = (int32_t)(kVoxelRes >> m);
+            VoxelMipPush mp{size};
+            uint32_t g = (uint32_t)(size + 3) / 4;
+            dispatch(cmd, voxelMipPass,
+                     {{pointSampler, voxRadianceMipViews[m - 1], GEN}, {VK_NULL_HANDLE, voxRadianceMipViews[m], GEN}}, &mp,
+                     sizeof(mp), g, g, g);
+            computeToCompute(cmd);
+        }
+    }
+    stamp(5);
+
     // ---- 3. ambient occlusion
     if (rs.ao) {
         dispatch(cmd, aoPass, {{pointSampler, depth.view, RO}, {pointSampler, gNormal.view, RO}, {VK_NULL_HANDLE, aoRaw.view, GEN}},
@@ -1060,7 +1232,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                  &fp, sizeof(fp), gx, gy);
         computeToCompute(cmd);
     }
-    stamp(5);
+    stamp(6);
 
     // ---- 4. deferred lighting
     dispatch(cmd, lightingPass,
@@ -1073,10 +1245,13 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {cubeSampler, envSpec.view, GEN},
               {cubeSampler, envIrr.view, GEN},
               {cubeSampler, skyCube.view, GEN},
-              {VK_NULL_HANDLE, hdr.view, GEN}},
+              {VK_NULL_HANDLE, hdr.view, GEN},
+              {volumeSampler, voxRadiance.view, GEN},
+              {linearSampler, history[historyIndex].view, GEN},
+              {pointSampler, velocity.view, RO}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
-    stamp(6);
+    stamp(7);
 
     // ---- 5. TAA
     Image* finalImage = &hdr;
@@ -1098,7 +1273,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     } else {
         historyValid = false;
     }
-    stamp(7);
+    stamp(8);
 
     // ---- 6. bloom
     bool lit = rs.debugMode == DEBUG_LIT || rs.debugMode == DEBUG_LIGHTING || rs.debugMode == DEBUG_CASCADES;
@@ -1128,7 +1303,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    stamp(8);
+    stamp(9);
 
     // ---- 7. tonemap + UI into the swapchain
     VkImage swapImage = ctx->swapImages[imageIndex];
@@ -1188,7 +1363,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
-    stamp(9);
+    stamp(10);
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     // ---- submit + present

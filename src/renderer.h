@@ -17,6 +17,8 @@ enum DebugMode : uint32_t {
     DEBUG_LIGHTING = 6,
     DEBUG_CASCADES = 7,
     DEBUG_LOD = 8,
+    DEBUG_GI = 9,
+    DEBUG_VOXELS = 10,
 };
 
 struct RenderSettings {
@@ -45,6 +47,12 @@ struct RenderSettings {
     bool lod = true;               // Nanite-style cluster LOD
     float lodPixels = 1.0f;        // max screen-space error in pixels
     bool occlusionCulling = true;  // two-pass Hi-Z occlusion culling
+    bool gi = true;                // voxel cone traced diffuse bounce light + sky occlusion
+    bool giSpecular = true;        // glossy reflections of the scene from the voxel volume
+    bool ssr = true;               // sharp screen-space reflections (needs TAA history)
+    float giIntensity = 1.0f;
+    float giRange = 64.0f;         // size of the GI volume around the camera (meters)
+    float ssrMaxRoughness = 0.5f;
 };
 
 struct CameraInput {
@@ -94,6 +102,12 @@ struct GpuFrameData {
     float lodThreshold;
     float znear;
     float pad0, pad1;
+    glm::vec3 voxelMin;
+    float voxelExtent;
+    float voxelRes;
+    float giIntensity;
+    uint32_t giFlags;
+    float ssrMaxRoughness;
 };
 
 // Matches ViewData in shaders/common.glsl.
@@ -117,9 +131,10 @@ class Renderer {
 public:
     static constexpr uint32_t kFrames = Scene::kSlots;
     static constexpr uint32_t kCascades = 4;
-    static constexpr uint32_t kViews = 2 + kCascades;  // main early, main late, cascades
-    static constexpr uint32_t kTimers = 10;
-    static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "AO",
+    static constexpr uint32_t kViews = 2 + kCascades + 3;  // main early, main late, cascades, voxel X/Y/Z
+    static constexpr uint32_t kVoxelRes = 128;
+    static constexpr uint32_t kTimers = 11;
+    static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "Voxel GI", "AO",
                                                               "Lighting", "TAA",            "Bloom", "Tonemap + UI"};
 
     void init(VkContext* ctx);
@@ -218,9 +233,14 @@ private:
               cubeSampler = VK_NULL_HANDLE;
     VkPipelineLayout drawLayout = VK_NULL_HANDLE, tonemapLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout tonemapSetLayout = VK_NULL_HANDLE;
-    VkPipeline gbufferPipeline = VK_NULL_HANDLE, shadowPipeline = VK_NULL_HANDLE, tonemapPipeline = VK_NULL_HANDLE;
+    VkPipeline gbufferPipeline = VK_NULL_HANDLE, shadowPipeline = VK_NULL_HANDLE, tonemapPipeline = VK_NULL_HANDLE,
+               voxelPipeline = VK_NULL_HANDLE;
+    // voxel GI
+    Image voxAlbedo, voxNormal, voxEmission, voxRadiance;
+    std::vector<VkImageView> voxRadianceMipViews;
+    VkSampler volumeSampler = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
-    ComputePass hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+    ComputePass voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
         bloomUpPass;
 
     // Last rendered state of each cascade (far cascades are refreshed less often).

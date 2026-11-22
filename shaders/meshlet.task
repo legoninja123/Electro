@@ -74,7 +74,17 @@ void main() {
         meshletIndex = task.y + lane;
         uint meshIndex = pc.instances.i[instIndex].meshIndex;
         MeshInfo mi = pc.meshes.m[meshIndex];
-        if (meshletIndex < mi.meshletCount) {
+        // Per-object culling first: skip all 32 clusters if the whole object is outside this view.
+        vec4 bs = pc.instances.i[instIndex].boundsSphere;
+        bool objectVisible = true;
+        if ((viewFlags & VIEW_VOXEL) != 0u) {
+            vec3 lo = pc.frame.f.voxelMin, hi = lo + pc.frame.f.voxelExtent;
+            objectVisible = all(greaterThan(bs.xyz + bs.w, lo)) && all(lessThan(bs.xyz - bs.w, hi));
+        } else {
+            for (int i = 0; objectVisible && i < 5; i++)
+                objectVisible = dot(pc.view.v.frustum[i].xyz, bs.xyz) + pc.view.v.frustum[i].w > -bs.w;
+        }
+        if (objectVisible && meshletIndex < mi.meshletCount) {
             mat4 model = pc.instances.i[instIndex].model;
             float maxScale = pc.instances.i[instIndex].maxScale;
             uint flags = pc.instances.i[instIndex].flags;
@@ -82,7 +92,12 @@ void main() {
 
             // ---- LOD cut: parent too coarse for this view AND this cluster fine enough
             bool lodOn = (pc.frame.f.flags & FRAME_LOD) != 0u;
-            if (lodOn) {
+            if ((viewFlags & VIEW_VOXEL) != 0u) {
+                // Voxelization picks clusters whose error is below half a voxel (view.pad0 = 1/voxel size).
+                float thr = pc.view.v.pad1, scale = pc.view.v.pad0;
+                float parentErr = m.parentError >= 3.0e38 ? 3.0e38 : m.parentError * maxScale * scale;
+                selected = parentErr > thr && m.selfError * maxScale * scale <= thr;
+            } else if (lodOn) {
                 bool ortho = (pc.frame.f.flags & FRAME_ORTHO) != 0u;
                 float thr = pc.frame.f.lodThreshold, scale = pc.frame.f.lodScale, zn = pc.frame.f.znear;
                 vec3 cam = pc.frame.f.lodCamPos;
@@ -98,13 +113,19 @@ void main() {
 
             centerW = (model * vec4(m.center, 1.0)).xyz;
             radiusW = m.radius * maxScale;
-            for (int i = 0; selected && i < 5; i++)
-                selected = dot(pc.view.v.frustum[i].xyz, centerW) + pc.view.v.frustum[i].w > -radiusW;
+            if ((viewFlags & VIEW_VOXEL) != 0u) {
+                vec3 lo = pc.frame.f.voxelMin, hi = lo + pc.frame.f.voxelExtent;
+                selected = selected && all(greaterThan(centerW + radiusW, lo)) && all(lessThan(centerW - radiusW, hi));
+            } else {
+                for (int i = 0; selected && i < 5; i++)
+                    selected = dot(pc.view.v.frustum[i].xyz, centerW) + pc.view.v.frustum[i].w > -radiusW;
+            }
 
             // Backface cone culling (single-sided, uniformly scaled instances). For shadow views the
             // "camera" is the light, so only faces turned towards the sun are rendered.
             bool singleSided = (flags & INST_DOUBLE_SIDED) == 0u || (viewFlags & VIEW_SINGLE_SIDED) != 0u;
-            if (selected && singleSided && (flags & INST_NONUNIFORM) == 0u && m.coneCutoff < 1.0) {
+            if (selected && singleSided && (viewFlags & VIEW_VOXEL) == 0u && (flags & INST_NONUNIFORM) == 0u &&
+                m.coneCutoff < 1.0) {
                 vec3 apex = (model * vec4(m.coneApex, 1.0)).xyz;
                 vec3 axis = normalize(mat3(model) * m.coneAxis);
                 vec3 dir = (viewFlags & VIEW_ORTHO) != 0u ? pc.view.v.viewDir : normalize(apex - pc.view.v.camPos);
@@ -133,7 +154,7 @@ void main() {
     if (draw) payload.meshlets[slot] = meshletIndex;
     if (lane == 0) {
         payload.instance = instIndex;
-        if (count > 0 && (viewFlags & VIEW_SHADOW) == 0u) atomicAdd(pc.stats.meshlets, count);
+        if (count > 0 && (viewFlags & (VIEW_SHADOW | VIEW_VOXEL)) == 0u) atomicAdd(pc.stats.meshlets, count);
     }
     EmitMeshTasksEXT(count, 1, 1);
 }

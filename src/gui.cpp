@@ -194,7 +194,7 @@ void propertiesPanel(App& app) {
     ImGui::PushItemWidth(-ImGui::GetFontSize() * 9.5f);
 
     if (ImGui::CollapsingHeader("Viewport", ImGuiTreeNodeFlags_DefaultOpen)) {
-        const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only", "Shadow Cascades", "LOD Levels"};
+        const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only", "Shadow Cascades", "LOD Levels", "Indirect Light (GI)", "GI Voxels"};
         int mode = (int)rs.debugMode;
         if (ImGui::Combo("View", &mode, modes, IM_ARRAYSIZE(modes))) {
             rs.debugMode = (uint32_t)mode;
@@ -251,6 +251,23 @@ void propertiesPanel(App& app) {
         if (rs.proceduralSky) ImGui::SliderFloat("Sky Strength", &rs.skyIntensity, 0.0f, 4.0f, "%.2f");
         else if (manual) ImGui::ColorEdit3("World Color", &app.worldColor.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
         ImGui::SliderFloat("Environment Light", &rs.iblIntensity, 0.0f, 4.0f, "%.2f");
+    }
+
+    if (ImGui::CollapsingHeader("Global Illumination", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Bounce light (voxel GI)", &rs.gi);
+        helpMarker("Light bounces between surfaces (colour bleeding) and enclosed areas get darker, from cone tracing a voxelized copy of the scene around the camera. No noise, no flicker.");
+        ImGui::Checkbox("Scene reflections (glossy)", &rs.giSpecular);
+        helpMarker("Reflections of other objects from the voxel volume, blurred by roughness. Falls back to the sky.");
+        ImGui::Checkbox("Screen-space reflections", &rs.ssr);
+        helpMarker("Sharp reflections of what is on screen. Needs temporal anti-aliasing.");
+        ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
+        ImGui::SliderFloat("GI Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
+        ImGui::SliderFloat("GI Range", &rs.giRange, 8.0f, 256.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        helpMarker("Size of the voxel volume around the camera. Smaller = finer detail.");
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(!rs.ssr);
+        ImGui::SliderFloat("SSR max roughness", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
+        ImGui::EndDisabled();
     }
 
     if (ImGui::CollapsingHeader("Shadows", ImGuiTreeNodeFlags_DefaultOpen)) {
