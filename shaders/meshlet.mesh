@@ -18,6 +18,7 @@ layout(location = 3) out vec4 vPrevClip[];
 layout(location = 4) flat out uint vInstance[];
 layout(location = 5) flat out uint vMeshlet[];
 layout(location = 6) flat out uint vLevel[];
+layout(location = 7) out vec2 vUV[];
 #endif
 
 shared vec4 sClip[64];
@@ -59,6 +60,7 @@ void main() {
         vInstance[i] = instIndex;
         vMeshlet[i] = meshletIndex;
         vLevel[i] = (m.counts >> 16) & 0xFFu;
+        vUV[i] = v.uv;
 #endif
     }
     barrier();

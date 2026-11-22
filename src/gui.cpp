@@ -343,6 +343,8 @@ void propertiesPanel(App& app) {
         else ImGui::Text("Waiting for Blender on port %u", app.opt.port);
         ImGui::Text("%zu meshes   %zu instances   %.2f M triangles", app.scene.meshCount(), app.scene.instanceCount(),
                     app.scene.totalTriangles() / 1e6);
+        ImGui::Text("%zu textures   %.0f MB", app.textures.count(), app.textures.bytes() / 1048576.0);
+        if (app.currentLighting().hdriTexture >= 0) ImGui::TextColored(kAccent, "World: Blender HDRI");
         if (app.scene.pendingBuilds() > 0) ImGui::TextColored(kAccent, "Building %d meshes...", app.scene.pendingBuilds());
         ImGui::SliderInt("Test grid", &app.testGrid, 1, 64);
         if (ImGui::Button("Load test scene")) app.requestTestScene = true;

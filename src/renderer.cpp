@@ -54,7 +54,8 @@ struct SkyPush {
     uint32_t procedural;
     glm::vec3 worldColor;
     uint32_t size;
-    float skyIntensity, pad0, pad1, pad2;
+    float skyIntensity, hdriStrength, hdriRotation;
+    uint32_t hdriEnabled;
 };
 struct PrefilterPush {
     float roughness;
@@ -214,8 +215,9 @@ void Renderer::dispatch(VkCommandBuffer cmd, ComputePass& p, std::initializer_li
 }
 
 // ------------------------------------------------------------------ setup
-void Renderer::init(VkContext* c) {
+void Renderer::init(VkContext* c, TextureManager* t) {
     ctx = c;
+    textures = t;
     VkDevice dev = ctx->device;
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -316,8 +318,9 @@ void Renderer::createPipelines() {
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &sci, nullptr, &drawSetLayout));
         VkPushConstantRange pcr{drawStages, 0, sizeof(DrawPush)};
         VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        lci.setLayoutCount = 1;
-        lci.pSetLayouts = &drawSetLayout;
+        VkDescriptorSetLayout layouts[2] = {drawSetLayout, textures->setLayout};
+        lci.setLayoutCount = 2;
+        lci.pSetLayouts = layouts;
         lci.pushConstantRangeCount = 1;
         lci.pPushConstantRanges = &pcr;
         VK_CHECK(vkCreatePipelineLayout(dev, &lci, nullptr, &drawLayout));
@@ -455,13 +458,13 @@ void Renderer::createPipelines() {
 
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S}, sizeof(FramePush));
     voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I}, sizeof(FramePush));
     voxelMipPass = makeCompute("voxel_mip.comp.spv", {S, I}, sizeof(VoxelMipPush));
     aoPass = makeCompute("ao.comp.spv", {S, S, I}, sizeof(FramePush));
     aoBlurPass = makeCompute("ao_blur.comp.spv", {S, S, S, I}, sizeof(FramePush));
     taaPass = makeCompute("taa.comp.spv", {S, S, S, S, I}, sizeof(TaaPush));
-    skyPass = makeCompute("sky.comp.spv", {I}, sizeof(SkyPush));
+    skyPass = makeCompute("sky.comp.spv", {I, S}, sizeof(SkyPush));
     prefilterPass = makeCompute("prefilter.comp.spv", {S, I}, sizeof(PrefilterPush));
     irradiancePass = makeCompute("irradiance.comp.spv", {S, I}, sizeof(IrradiancePush));
     bloomDownPass = makeCompute("bloom_down.comp.spv", {S, I}, sizeof(BloomDownPush));
@@ -694,10 +697,13 @@ void Renderer::destroy() {
 void Renderer::bakeEnvironment(VkCommandBuffer cmd, const LightingInput& light, const RenderSettings& rs) {
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+    bool hdri = textures->slot(light.hdriTexture) >= 0;
     SkyPush sp{glm::normalize(light.sunDir), light.sunIntensity, light.sunColor, rs.proceduralSky ? 1u : 0u,
-               light.worldColor, kSkySize, rs.skyIntensity, 0, 0, 0};
-    dispatch(cmd, skyPass, {{VK_NULL_HANDLE, skyStorageView, VK_IMAGE_LAYOUT_GENERAL}}, &sp, sizeof(sp), kSkySize / 8,
-             kSkySize / 8, 6);
+               light.worldColor, kSkySize, rs.skyIntensity, light.hdriStrength, light.hdriRotation, hdri ? 1u : 0u};
+    dispatch(cmd, skyPass,
+             {{VK_NULL_HANDLE, skyStorageView, VK_IMAGE_LAYOUT_GENERAL},
+              {textures->sampler, textures->view(light.hdriTexture), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+             &sp, sizeof(sp), kSkySize / 8, kSkySize / 8, 6);
     // Mip chain for filtered importance sampling.
     for (uint32_t m = 1; m < kSkyMips; m++) {
         memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -929,6 +935,9 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         fd.giIntensity = rs.giIntensity;
         fd.giFlags = (rs.gi ? GI_DIFFUSE : 0u) | (rs.giSpecular ? GI_SPECULAR : 0u) | (rs.ssr && rs.taa ? GI_SSR : 0u);
         fd.ssrMaxRoughness = rs.ssrMaxRoughness;
+        fd.hdriEnabled = textures->slot(light.hdriTexture) >= 0 ? 1u : 0u;
+        fd.hdriStrength = light.hdriStrength;
+        fd.hdriRotation = light.hdriRotation;
         const glm::vec3 o = fd.voxelMin;
         const float E = extent;
         for (int axis = 0; axis < 3; axis++) {
@@ -1005,8 +1014,10 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 
-    glm::vec4 key[3] = {glm::vec4(light.sunDir, light.sunIntensity), glm::vec4(light.sunColor, rs.proceduralSky ? 1.0f : 0.0f),
-                        glm::vec4(light.worldColor, rs.skyIntensity)};
+    glm::vec4 key[4] = {glm::vec4(light.sunDir, light.sunIntensity), glm::vec4(light.sunColor, rs.proceduralSky ? 1.0f : 0.0f),
+                        glm::vec4(light.worldColor, rs.skyIntensity),
+                        glm::vec4((float)light.hdriTexture, light.hdriStrength, light.hdriRotation,
+                                  (float)textures->generation(light.hdriTexture))};
     if (!envValid || memcmp(key, envKey, sizeof(key)) != 0) {
         memcpy(envKey, key, sizeof(key));
         bakeEnvironment(cmd, light, rs);
@@ -1039,6 +1050,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             wr[i].pImageInfo = &ii[i];
         }
         ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 0, 4, wr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 1, 1, &textures->set, 0, nullptr);
     };
 
     // ---- 1. cascaded shadow maps
@@ -1248,7 +1260,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {VK_NULL_HANDLE, hdr.view, GEN},
               {volumeSampler, voxRadiance.view, GEN},
               {linearSampler, history[historyIndex].view, GEN},
-              {pointSampler, velocity.view, RO}},
+              {pointSampler, velocity.view, RO},
+              {textures->sampler, textures->view(light.hdriTexture), RO}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
     stamp(7);

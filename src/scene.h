@@ -15,6 +15,7 @@
 struct GpuVertex {
     float pos[3];
     float nrm[3];
+    float uv[2];
 };
 struct GpuMeshlet {
     float center[3];
@@ -51,11 +52,15 @@ struct GpuInstance {
     glm::vec3 emission;
     uint32_t flags;
     glm::vec4 boundsSphere;  // world space, for per-object culling
+    int32_t texBase, texMetal, texRough, texNormal, texEmission;  // bindless slots, -1 = none
+    uint32_t texChannels;    // roughness channel (bits 0-1), metallic channel (bits 2-3)
+    float normalStrength;
+    float pad;
 };
-static_assert(sizeof(GpuVertex) == 24);
+static_assert(sizeof(GpuVertex) == 32);
 static_assert(sizeof(GpuMeshlet) == 96);
 static_assert(sizeof(GpuMesh) == 40);
-static_assert(sizeof(GpuInstance) == 228);
+static_assert(sizeof(GpuInstance) == 260);
 
 enum : uint32_t { MAT_DOUBLE_SIDED = 1u };
 enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u };
@@ -66,7 +71,13 @@ struct Material {
     float roughness = 0.5f;
     glm::vec3 emission{0.0f};
     uint32_t flags = 0;
+    // Texture ids as sent by the bridge (-1 = constant value).
+    int32_t texBase = -1, texMetal = -1, texRough = -1, texNormal = -1, texEmission = -1;
+    uint32_t texChannels = 0;
+    float normalStrength = 1.0f;
 };
+
+class TextureManager;
 
 struct InstanceDesc {
     uint32_t id;      // stable id (for motion vectors)
@@ -99,11 +110,13 @@ class Scene {
 public:
     static constexpr uint32_t kSlots = 2;
 
-    void init(VkContext* ctx);
+    void init(VkContext* ctx, TextureManager* textures);
     void destroy();
 
     // Corner (unindexed triangle list) positions and normals: 3 floats per corner.
-    void submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals);
+    void submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals,
+                    std::vector<float> uvs = {});
+    void markDirty() { version_++; }
     void removeMesh(uint32_t meshId);
     void setInstances(std::vector<InstanceDesc> instances);
     void clear();
@@ -151,12 +164,14 @@ private:
         uint32_t taskCount = 0;
     };
 
-    static void buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::vector<float>& nrm);
+    static void buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::vector<float>& nrm,
+                          const std::vector<float>& uv);
     void retire(MeshGpu& m);
     void rebuildCpuArrays();
     void ensure(Buffer& b, size_t bytes);
 
     VkContext* ctx = nullptr;
+    TextureManager* textures = nullptr;
     ThreadPool pool;
 
     std::mutex doneMtx;

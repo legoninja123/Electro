@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-void loadTestScene(Scene& scene, int grid, int subdiv);
+void loadTestScene(Scene& scene, TextureManager& textures, int grid, int subdiv);
 
 static constexpr float kDeg = 3.14159265f / 180.0f;
 
@@ -87,9 +87,12 @@ static void handleMessage(App& app, BridgeMessage& m) {
             break;
         case MSG_CLEAR:
             app.scene.clear();
+            app.textures.clear(app.frameCounter);
+            app.blenderLighting.hdriTexture = -1;
             app.renderer.resetHistory();
             break;
         case MSG_MESH: {
+            const uint32_t MESH_HAS_UV = 0x100;
             uint32_t id = r.get<uint32_t>();
             Material mat;
             r.read(&mat.baseColor, 16);
@@ -97,13 +100,37 @@ static void handleMessage(App& app, BridgeMessage& m) {
             mat.roughness = r.get<float>();
             r.read(&mat.emission, 12);
             mat.flags = r.get<uint32_t>();
+            mat.texBase = r.get<int32_t>();
+            mat.texMetal = r.get<int32_t>();
+            mat.texRough = r.get<int32_t>();
+            mat.texNormal = r.get<int32_t>();
+            mat.texEmission = r.get<int32_t>();
+            mat.texChannels = r.get<uint32_t>();
+            mat.normalStrength = r.get<float>();
             uint32_t n = r.get<uint32_t>();
-            std::vector<float> pos((size_t)n * 3), nrm((size_t)n * 3);
+            std::vector<float> pos((size_t)n * 3), nrm((size_t)n * 3), uv;
             r.read(pos.data(), pos.size() * 4);
             r.read(nrm.data(), nrm.size() * 4);
-            if (r.ok) app.scene.submitMesh(id, mat, std::move(pos), std::move(nrm));
+            if (mat.flags & MESH_HAS_UV) {
+                uv.resize((size_t)n * 2);
+                r.read(uv.data(), uv.size() * 4);
+            }
+            if (r.ok) app.scene.submitMesh(id, mat, std::move(pos), std::move(nrm), std::move(uv));
             break;
         }
+        case MSG_TEXTURE: {
+            uint32_t id = r.get<uint32_t>(), w = r.get<uint32_t>(), h = r.get<uint32_t>(), fmt = r.get<uint32_t>();
+            size_t bytes = (size_t)w * h * (fmt == TEX_RGBA16F ? 8 : 4);
+            if (r.ok && r.left >= bytes) {
+                app.textures.upload(id, w, h, fmt, r.p, app.frameCounter);
+                app.scene.markDirty();  // materials now resolve to the new bindless slot
+            }
+            break;
+        }
+        case MSG_REMOVE_TEXTURE:
+            app.textures.remove(r.get<uint32_t>(), app.frameCounter);
+            app.scene.markDirty();
+            break;
         case MSG_REMOVE_MESH:
             app.scene.removeMesh(r.get<uint32_t>());
             break;
@@ -163,6 +190,12 @@ static void handleMessage(App& app, BridgeMessage& m) {
             app.blenderLighting.sunColor = col;
             app.blenderLighting.sunIntensity = hasSun ? strength : 0.0f;
             app.blenderLighting.worldColor = amb;
+            app.blenderLighting.hdriTexture = -1;
+            if (r.left >= 12) {  // world environment texture (HDRI)
+                app.blenderLighting.hdriTexture = r.get<int32_t>();
+                app.blenderLighting.hdriStrength = r.get<float>();
+                app.blenderLighting.hdriRotation = r.get<float>();
+            }
             app.settings.exposure = exposure;
             app.blenderHasLighting = true;
             break;
@@ -400,13 +433,14 @@ int main(int argc, char** argv) {
     int fbw, fbh;
     glfwGetFramebufferSize(app.window, &fbw, &fbh);
     app.ctx.createSwapchain((uint32_t)fbw, (uint32_t)fbh, app.opt.present);
-    app.scene.init(&app.ctx);
-    app.renderer.init(&app.ctx);
+    app.textures.init(&app.ctx);
+    app.scene.init(&app.ctx, &app.textures);
+    app.renderer.init(&app.ctx, &app.textures);
     gui::init(app);
     app.bridge.start(app.opt.port);
 
     bool framedTestScene = false;
-    if (app.opt.testScene && !app.opt.waitBridge) loadTestScene(app.scene, app.opt.grid, app.opt.subdiv);
+    if (app.opt.testScene && !app.opt.waitBridge) loadTestScene(app.scene, app.textures, app.opt.grid, app.opt.subdiv);
     glfwGetCursorPos(app.window, &app.lastX, &app.lastY);
 
     auto last = std::chrono::high_resolution_clock::now();
@@ -430,7 +464,7 @@ int main(int argc, char** argv) {
         }
         if (app.requestTestScene) {
             app.scene.clear();
-            loadTestScene(app.scene, app.testGrid, app.opt.subdiv);
+            loadTestScene(app.scene, app.textures, app.testGrid, app.opt.subdiv);
             app.requestTestScene = false;
             framedTestScene = false;
         }
@@ -451,6 +485,8 @@ int main(int argc, char** argv) {
             app.camera.yaw += app.opt.spin * kDeg;
             app.camera.pivot += app.camera.right() * 0.05f;
         }
+        app.frameCounter = frameIndex;
+        app.textures.collect(frameIndex);
         app.scene.update(frameIndex);
         // Frame the procedural test scene nicely once it has been built.
         if (!framedTestScene && !app.bridge.connected() && app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0) {
@@ -513,6 +549,7 @@ int main(int argc, char** argv) {
     gui::shutdown();
     app.scene.destroy();
     app.renderer.destroy();
+    app.textures.destroy();
     app.ctx.destroy();
     glfwDestroyWindow(app.window);
     glfwTerminate();

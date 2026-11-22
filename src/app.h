@@ -3,6 +3,7 @@
 #include "camera.h"
 #include "renderer.h"
 #include "scene.h"
+#include "textures.h"
 #include "vk_context.h"
 
 #include <glm/glm.hpp>
@@ -39,6 +40,7 @@ struct App {
     GLFWwindow* window = nullptr;
     VkContext ctx;
     Scene scene;
+    TextureManager textures;
     Renderer renderer;
     Bridge bridge;
 
@@ -85,6 +87,7 @@ struct App {
     bool requestTestScene = false;
     bool requestClearScene = false;
     bool swapchainDirty = false;
+    uint64_t frameCounter = 0;
 
     LightingInput currentLighting() const;
     CameraInput currentCamera() const;

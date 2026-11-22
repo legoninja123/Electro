@@ -1,5 +1,7 @@
 #include "scene.h"
 
+#include "textures.h"
+
 #include <meshoptimizer.h>
 #include "clusterlod.h"
 
@@ -47,8 +49,9 @@ void ThreadPool::push(std::function<void()> job) {
 static constexpr size_t kMaxVertices = 64;
 static constexpr size_t kMaxTriangles = 124;
 
-void Scene::init(VkContext* c) {
+void Scene::init(VkContext* c, TextureManager* t) {
     ctx = c;
+    textures = t;
     unsigned n = std::max(1u, std::thread::hardware_concurrency() - 1);
     pool.start(n);
 }
@@ -71,13 +74,16 @@ void Scene::destroy() {
     }
 }
 
-void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::vector<float>& nrm) {
+void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::vector<float>& nrm,
+                      const std::vector<float>& uv) {
     size_t corners = pos.size() / 3;
     if (corners < 3) return;
     std::vector<GpuVertex> stream(corners);
     for (size_t i = 0; i < corners; i++) {
         memcpy(stream[i].pos, &pos[i * 3], 12);
         memcpy(stream[i].nrm, &nrm[i * 3], 12);
+        if (uv.size() >= (i + 1) * 2) memcpy(stream[i].uv, &uv[i * 2], 8);
+        else stream[i].uv[0] = stream[i].uv[1] = 0.0f;
     }
     // Weld identical corners (same position + normal) into shared vertices.
     std::vector<unsigned> remap(corners);
@@ -96,7 +102,7 @@ void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::
     // Count normal deviation fully in the LOD error: shading (highlights on shiny metals) must not change
     // when a coarser cluster is chosen, not just the silhouette.
     config.simplify_error_clamped = false;
-    static const float attributeWeights[3] = {1.0f, 1.0f, 1.0f};
+    static const float attributeWeights[5] = {1.0f, 1.0f, 1.0f, 0.5f, 0.5f};  // normal xyz, uv
     clodMesh mesh{};
     mesh.indices = indices.data();
     mesh.index_count = indices.size();
@@ -106,8 +112,8 @@ void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::
     mesh.vertex_attributes = &verts[0].nrm[0];
     mesh.vertex_attributes_stride = sizeof(GpuVertex);
     mesh.attribute_weights = attributeWeights;
-    mesh.attribute_count = 3;
-    mesh.attribute_protect_mask = 7;  // keep hard-edge normal seams intact
+    mesh.attribute_count = 5;
+    mesh.attribute_protect_mask = 31;  // keep hard-edge normal seams and UV seams intact
 
     struct PendingCluster {
         int refined;
@@ -184,15 +190,16 @@ void Scene::buildMesh(BuiltMesh& out, const std::vector<float>& pos, const std::
     out.lodLevels = maxLevel + 1;
 }
 
-void Scene::submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals) {
+void Scene::submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals,
+                       std::vector<float> uvs) {
     uint64_t gen = ++generations[meshId];
     pending++;
-    pool.push([this, meshId, gen, mat, p = std::move(positions), n = std::move(normals)]() {
+    pool.push([this, meshId, gen, mat, p = std::move(positions), n = std::move(normals), u = std::move(uvs)]() {
         BuiltMesh bm;
         bm.meshId = meshId;
         bm.generation = gen;
         bm.mat = mat;
-        buildMesh(bm, p, n);
+        buildMesh(bm, p, n, u);
         std::lock_guard lock(doneMtx);
         done.push_back(std::move(bm));
     });
@@ -319,6 +326,13 @@ void Scene::rebuildCpuArrays() {
         g.metallic = m.mat.metallic;
         g.roughness = m.mat.roughness;
         g.emission = m.mat.emission;
+        g.texBase = textures->slot(m.mat.texBase);
+        g.texMetal = textures->slot(m.mat.texMetal);
+        g.texRough = textures->slot(m.mat.texRough);
+        g.texNormal = textures->slot(m.mat.texNormal);
+        g.texEmission = textures->slot(m.mat.texEmission);
+        g.texChannels = m.mat.texChannels;
+        g.normalStrength = m.mat.normalStrength;
         g.meshIndex = ti->second;
         g.boundsSphere = glm::vec4(glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f)), m.sphere.w * smax);
         uint32_t gi = (uint32_t)cpuInstances.size();

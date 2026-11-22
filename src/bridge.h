@@ -10,12 +10,16 @@
 enum BridgeMsg : uint32_t {
     MSG_HELLO = 1,
     MSG_MESH = 2,         // u32 meshId, f32 baseColor[4], f32 metallic, f32 roughness, f32 emission[3], u32 flags,
-                          // u32 cornerCount, f32 pos[3*n], f32 nrm[3*n]
+                          // i32 texBase, texMetal, texRough, texNormal, texEmission, u32 texChannels, f32 normalStrength,
+                          // u32 cornerCount, f32 pos[3*n], f32 nrm[3*n], [f32 uv[2*n] if flags & MESH_HAS_UV]
     MSG_REMOVE_MESH = 3,  // u32 meshId
     MSG_INSTANCES = 4,    // u32 count, then per instance: u32 id, u32 meshId, f32 model[16] (column major)
     MSG_CAMERA = 5,       // f32 view[16] (column major, world->view), f32 fovY, f32 clipStart, u32 flags
-    MSG_LIGHTING = 6,     // f32 sunDir[3], f32 sunColor[3], f32 sunStrength, f32 ambient[3], f32 exposure, u32 hasSun
+    MSG_LIGHTING = 6,     // f32 sunDir[3], f32 sunColor[3], f32 sunStrength, f32 ambient[3], f32 exposure, u32 hasSun,
+                          // [i32 hdriTexture, f32 hdriStrength, f32 hdriRotation]
     MSG_CLEAR = 7,
+    MSG_TEXTURE = 8,         // u32 id, u32 width, u32 height, u32 format (TextureFormat), pixels (bottom row first)
+    MSG_REMOVE_TEXTURE = 9,  // u32 id
     MSG_CONNECTED = 100,     // internal
     MSG_DISCONNECTED = 101,  // internal
 };

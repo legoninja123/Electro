@@ -101,6 +101,7 @@ add_executable(blender_rt
   src/test_scene.cpp
   src/bridge.cpp
   src/camera.cpp
+  src/textures.cpp
   src/clusterlod_impl.cpp
   src/gui.cpp
   src/vma_impl.cpp)

@@ -6,17 +6,25 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0, rgba16f) uniform writeonly image2DArray uOut;
+layout(set = 0, binding = 1) uniform sampler2D uHdri;
 layout(push_constant, scalar) uniform Push {
     vec3 sunDir; float sunIntensity;
     vec3 sunColor; uint procedural;
     vec3 worldColor; uint size;
-    float skyIntensity; float pad0; float pad1; float pad2;
+    float skyIntensity; float hdriStrength; float hdriRotation; uint hdriEnabled;
 } pcs;
 
 void main() {
     uvec3 id = gl_GlobalInvocationID;
     if (id.x >= pcs.size || id.y >= pcs.size) return;
     vec3 dir = cubeDir(id.z, (vec2(id.xy) + 0.5) / float(pcs.size));
+    if (pcs.hdriEnabled != 0u) {
+        // Blender HDRI world. Clamp extreme texels (sun) so the IBL integration stays noise free.
+        vec3 h = textureLod(uHdri, equirectUV(dir, pcs.hdriRotation), 0.0).rgb * pcs.hdriStrength;
+        float l = max(h.r, max(h.g, h.b));
+        imageStore(uOut, ivec3(id), vec4(h * min(1.0, 200.0 / max(l, 1e-6)), 1.0));
+        return;
+    }
     vec3 c = pcs.procedural != 0u
                  ? skyRadiance(dir, normalize(pcs.sunDir), pcs.sunIntensity, pcs.sunColor) * pcs.skyIntensity
                  : pcs.worldColor;

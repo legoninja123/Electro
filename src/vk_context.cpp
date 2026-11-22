@@ -131,6 +131,12 @@ bool VkContext::init(GLFWwindow* window, bool validation) {
     f12.bufferDeviceAddress = VK_TRUE;
     f12.scalarBlockLayout = VK_TRUE;
     f12.hostQueryReset = VK_TRUE;
+    // Bindless textures
+    f12.runtimeDescriptorArray = VK_TRUE;
+    f12.descriptorBindingPartiallyBound = VK_TRUE;
+    f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+    f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
     f2.features.shaderInt64 = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;

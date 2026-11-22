@@ -21,6 +21,13 @@ MSG_INSTANCES = 4
 MSG_CAMERA = 5
 MSG_LIGHTING = 6
 MSG_CLEAR = 7
+MSG_TEXTURE = 8
+MSG_REMOVE_TEXTURE = 9
+
+TEX_SRGB8 = 0
+TEX_UNORM8 = 1
+TEX_RGBA16F = 2
+MESH_HAS_UV = 0x100
 
 MESH_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
 MAT_DOUBLE_SIDED = 1
@@ -72,42 +79,102 @@ class _Sender:
 
 # --------------------------------------------------------------------------- scene extraction
 def _principled(mat):
-    if mat is None:
+    if mat is None or not mat.node_tree:
         return None
-    if mat.use_nodes and mat.node_tree:
-        for node in mat.node_tree.nodes:
-            if node.type == "BSDF_PRINCIPLED":
-                return node
+    for node in mat.node_tree.nodes:
+        if node.type == "BSDF_PRINCIPLED":
+            return node
     return None
 
 
-def _material_params(ob_eval, mesh):
-    mat = None
-    if ob_eval.material_slots:
-        mat = ob_eval.material_slots[0].material
-    elif mesh.materials:
-        mat = mesh.materials[0]
-    base = (0.8, 0.8, 0.8, 1.0)
-    metallic, roughness, emission, flags = 0.0, 0.5, (0.0, 0.0, 0.0), MAT_DOUBLE_SIDED
-    if mat is not None:
-        flags = 0 if mat.use_backface_culling else MAT_DOUBLE_SIDED
-        node = _principled(mat)
-        if node is not None:
-            base = tuple(node.inputs["Base Color"].default_value)
-            metallic = node.inputs["Metallic"].default_value
-            roughness = node.inputs["Roughness"].default_value
-            ec = node.inputs.get("Emission Color")
-            es = node.inputs.get("Emission Strength")
-            if ec is not None and es is not None:
-                emission = tuple(c * es.default_value for c in ec.default_value[:3])
+def _source(socket):
+    """Follow a socket's link back through reroutes. Returns (node, output_socket) or (None, None)."""
+    if socket is None or not socket.is_linked:
+        return None, None
+    link = socket.links[0]
+    node, out = link.from_node, link.from_socket
+    while node.type == "REROUTE":
+        if not node.inputs[0].is_linked:
+            return None, None
+        link = node.inputs[0].links[0]
+        node, out = link.from_node, link.from_socket
+    return node, out
+
+
+def _image_of(socket):
+    """Image feeding a socket: direct Image Texture, or one channel through Separate Color/RGB.
+    Returns (image, channel 0..3) or (None, 0)."""
+    node, out = _source(socket)
+    if node is None:
+        return None, 0
+    if node.type == "TEX_IMAGE" and node.image is not None:
+        return node.image, 3 if out.name == "Alpha" else 0
+    if node.type in ("SEPARATE_COLOR", "SEPRGB", "SEPARATE_RGB"):
+        names = {"Red": 0, "Green": 1, "Blue": 2, "R": 0, "G": 1, "B": 2}
+        img, _ = _image_of(node.inputs[0])
+        return img, names.get(out.name, 0)
+    return None, 0
+
+
+class _Material:
+    __slots__ = ("base", "metallic", "roughness", "emission", "flags", "tex", "channels", "normal_strength")
+
+    def __init__(self):
+        self.base = (0.8, 0.8, 0.8, 1.0)
+        self.metallic, self.roughness = 0.0, 0.5
+        self.emission = (0.0, 0.0, 0.0)
+        self.flags = MAT_DOUBLE_SIDED
+        self.tex = {"base": None, "metal": None, "rough": None, "normal": None, "emission": None}
+        self.channels = 0
+        self.normal_strength = 1.0
+
+
+def _material_params(mat):
+    m = _Material()
+    if mat is None:
+        return m
+    m.flags = 0 if mat.use_backface_culling else MAT_DOUBLE_SIDED
+    node = _principled(mat)
+    if node is None:
+        m.base = tuple(mat.diffuse_color)
+        m.metallic, m.roughness = mat.metallic, mat.roughness
+        return m
+    base_in = node.inputs["Base Color"]
+    m.base = tuple(base_in.default_value)
+    m.metallic = node.inputs["Metallic"].default_value
+    m.roughness = node.inputs["Roughness"].default_value
+    img, _ = _image_of(base_in)
+    if img is not None:
+        m.tex["base"] = img
+        m.base = (1.0, 1.0, 1.0, 1.0)  # a linked socket ignores its default value
+    img, ch = _image_of(node.inputs["Roughness"])
+    if img is not None:
+        m.tex["rough"], m.channels = img, m.channels | ch
+    img, ch = _image_of(node.inputs["Metallic"])
+    if img is not None:
+        m.tex["metal"], m.channels = img, m.channels | (ch << 2)
+    nmap, _ = _source(node.inputs["Normal"])
+    if nmap is not None and nmap.type == "NORMAL_MAP":
+        img, _ = _image_of(nmap.inputs["Color"])
+        if img is not None:
+            m.tex["normal"] = img
+            m.normal_strength = nmap.inputs["Strength"].default_value
+    ec = node.inputs.get("Emission Color")
+    es = node.inputs.get("Emission Strength")
+    if ec is not None and es is not None:
+        strength = es.default_value
+        img, _ = _image_of(ec)
+        if img is not None and strength > 0.0:
+            m.tex["emission"] = img
+            m.emission = (strength, strength, strength)
         else:
-            base = tuple(mat.diffuse_color)
-            metallic, roughness = mat.metallic, mat.roughness
-    return base, metallic, roughness, emission, flags
+            m.emission = tuple(c * strength for c in ec.default_value[:3])
+    return m
 
 
-def _extract_mesh(ob_eval):
-    """Returns (header_fields, positions bytes, normals bytes) as an unindexed triangle list."""
+def _extract_submeshes(ob_eval):
+    """Splits the evaluated mesh by material slot. Returns a list of
+    (slot, _Material, corner_count, positions, normals, uvs or None)."""
     try:
         mesh = ob_eval.to_mesh()
     except RuntimeError:
@@ -117,12 +184,13 @@ def _extract_mesh(ob_eval):
     try:
         mesh.calc_loop_triangles()
         tri_count = len(mesh.loop_triangles)
-        material = _material_params(ob_eval, mesh)
+        slots = [s.material for s in ob_eval.material_slots] or list(mesh.materials) or [None]
         if tri_count == 0:
-            empty = np.zeros(0, np.float32)
-            return material, 0, empty, empty
+            return []
         tri_loops = np.empty(tri_count * 3, np.int32)
         mesh.loop_triangles.foreach_get("loops", tri_loops)
+        tri_mat = np.empty(tri_count, np.int32)
+        mesh.loop_triangles.foreach_get("material_index", tri_mat)
         loop_count = len(mesh.loops)
         loop_vert = np.empty(loop_count, np.int32)
         mesh.loops.foreach_get("vertex_index", loop_vert)
@@ -130,11 +198,62 @@ def _extract_mesh(ob_eval):
         mesh.vertices.foreach_get("co", co)
         cn = np.empty(loop_count * 3, np.float32)
         mesh.corner_normals.foreach_get("vector", cn)
-        pos = co.reshape(-1, 3)[loop_vert[tri_loops]]
-        nrm = cn.reshape(-1, 3)[tri_loops]
-        return material, tri_count * 3, np.ascontiguousarray(pos), np.ascontiguousarray(nrm)
+        uv_all = None
+        if mesh.uv_layers.active is not None:
+            uv_all = np.empty(loop_count * 2, np.float32)
+            mesh.uv_layers.active.data.foreach_get("uv", uv_all)
+            uv_all = uv_all.reshape(-1, 2)
+        co, cn = co.reshape(-1, 3), cn.reshape(-1, 3)
+        result = []
+        for slot in np.unique(tri_mat):
+            tris = np.nonzero(tri_mat == slot)[0]
+            loops = tri_loops.reshape(-1, 3)[tris].reshape(-1)
+            pos = np.ascontiguousarray(co[loop_vert[loops]])
+            nrm = np.ascontiguousarray(cn[loops])
+            uv = np.ascontiguousarray(uv_all[loops]) if uv_all is not None else None
+            mat = slots[min(int(slot), len(slots) - 1)] if slots else None
+            result.append((int(slot), _material_params(mat), len(loops), pos, nrm, uv))
+        return result
     finally:
         ob_eval.to_mesh_clear()
+
+
+def _image_pixels(image, max_size):
+    """RGBA pixels (bottom row first) as bytes, downscaled by 2x2 averaging to fit max_size."""
+    w, h = image.size
+    if w == 0 or h == 0:
+        return None
+    px = np.empty(w * h * 4, np.float32)
+    image.pixels.foreach_get(px)
+    px = px.reshape(h, w, 4)
+    while max(w, h) > max_size and w > 1 and h > 1:
+        w2, h2 = w // 2, h // 2
+        px = px[: h2 * 2, : w2 * 2].reshape(h2, 2, w2, 2, 4).mean(axis=(1, 3))
+        w, h = w2, h2
+    if image.is_float:
+        return w, h, TEX_RGBA16F, np.ascontiguousarray(px, dtype=np.float16).tobytes()
+    fmt = TEX_SRGB8 if image.colorspace_settings.name == "sRGB" else TEX_UNORM8  # Non-Color / linear data
+    return w, h, fmt, (np.clip(px, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8).tobytes()
+
+
+def _world_hdri(world):
+    """(image, strength, z_rotation) of a world whose Background colour is an Environment Texture."""
+    if world is None or not world.node_tree:
+        return None
+    for node in world.node_tree.nodes:
+        if node.type != "BACKGROUND":
+            continue
+        env, _ = _source(node.inputs["Color"])
+        if env is None or env.type != "TEX_ENVIRONMENT" or env.image is None:
+            return None
+        rot = 0.0
+        mapping, _ = _source(env.inputs["Vector"])
+        if mapping is not None and mapping.type == "MAPPING":
+            r = mapping.inputs.get("Rotation")
+            if r is not None:
+                rot = r.default_value[2]
+        return env.image, node.inputs["Strength"].default_value, rot
+    return None
 
 
 def _view_camera(context_wm):
@@ -198,7 +317,8 @@ class Bridge:
     def __init__(self):
         self.sock = None
         self.sender = None
-        self.mesh_ids = {}  # key -> mesh id
+        self.mesh_ids = {}  # legacy
+        self.object_parts = {}  # object key -> [(material slot, mesh id)]
         self.next_mesh_id = 1
         self.dirty_objects = set()
         self.need_sync = False
@@ -206,6 +326,11 @@ class Bridge:
         self.last_camera = None
         self.last_lighting = None
         self.meshes_sent = 0
+        self.texture_ids = {}   # image name -> texture id
+        self.next_texture_id = 1
+        self.dirty_images = set()
+        self.max_texture_size = 2048
+        self.textures_sent = 0
 
     @property
     def connected(self):
@@ -231,12 +356,16 @@ class Bridge:
         self.sock = None
         self.sender = None
         self.mesh_ids.clear()
+        self.object_parts.clear()
+        self.texture_ids.clear()
         self.last_camera = None
         self.last_lighting = None
 
     # ---- geometry + instances
     def full_sync(self, depsgraph):
         self.mesh_ids.clear()
+        self.object_parts.clear()
+        self.texture_ids.clear()
         self.sender.send(MSG_CLEAR)
         self.last_lighting = None
         self.send_lighting(depsgraph.scene_eval)
@@ -258,20 +387,24 @@ class Bridge:
             key = ob.name + "\x00" + data_name
             if key not in seen:
                 seen.add(key)
-                if resend_all or key not in self.mesh_ids or ob.name in dirty:
-                    self._send_mesh(key, ob)
-            mesh_id = self.mesh_ids.get(key)
-            if mesh_id is None:
+                if resend_all or key not in self.object_parts or ob.name in dirty:
+                    self._send_object(key, ob)
+            parts = self.object_parts.get(key)
+            if not parts:
                 continue
             if inst.is_instance:
                 parent = inst.parent.name if inst.parent else ""
                 ident = "I\x00%s\x00%s\x00%s" % (parent, key, tuple(inst.persistent_id))
             else:
                 ident = "O\x00" + ob.name
-            rows.append((zlib.crc32(ident.encode()), mesh_id, inst.matrix_world.copy()))
+            m = inst.matrix_world.copy()
+            for slot, mesh_id in parts:
+                rows.append((zlib.crc32(("%s\x00%d" % (ident, slot)).encode()), mesh_id, m))
 
-        for key in [k for k in self.mesh_ids if k not in seen]:
-            self.sender.send(MSG_REMOVE_MESH, struct.pack("<I", self.mesh_ids.pop(key)))
+        for key in [k for k in self.object_parts if k not in seen]:
+            for _, mesh_id in self.object_parts.pop(key):
+                self.sender.send(MSG_REMOVE_MESH, struct.pack("<I", mesh_id))
+                self.mesh_ids.pop((key, _), None)
 
         arr = np.zeros(len(rows), INSTANCE_DTYPE)
         if rows:
@@ -281,19 +414,54 @@ class Bridge:
             arr["m"] = mats.transpose(0, 2, 1).reshape(-1, 16)
         self.sender.send(MSG_INSTANCES, struct.pack("<I", len(rows)), arr.tobytes())
 
-    def _send_mesh(self, key, ob_eval):
-        result = _extract_mesh(ob_eval)
-        if result is None:
+    def _texture(self, image):
+        """Sends an image once (or again after it changed). Returns its texture id, or -1."""
+        if image is None:
+            return -1
+        tid = self.texture_ids.get(image.name)
+        if tid is not None and image.name not in self.dirty_images:
+            return tid
+        self.dirty_images.discard(image.name)
+        try:
+            data = _image_pixels(image, self.max_texture_size)
+        except Exception as e:  # missing file, unsupported format...
+            print("Blender RT: cannot read image %s: %s" % (image.name, e))
+            data = None
+        if data is None:
+            return -1
+        if tid is None:
+            tid = self.next_texture_id
+            self.next_texture_id += 1
+            self.texture_ids[image.name] = tid
+        w, h, fmt, pixels = data
+        self.sender.send(MSG_TEXTURE, struct.pack("<IIII", tid, w, h, fmt), pixels)
+        self.textures_sent += 1
+        return tid
+
+    def _send_object(self, key, ob_eval):
+        parts = _extract_submeshes(ob_eval)
+        if parts is None:
             return
-        (base, metallic, roughness, emission, flags), corners, pos, nrm = result
-        mesh_id = self.mesh_ids.get(key)
-        if mesh_id is None:
-            mesh_id = self.next_mesh_id
-            self.next_mesh_id += 1
-            self.mesh_ids[key] = mesh_id
-        header = struct.pack("<I4f2f3fII", mesh_id, *base[:4], metallic, roughness, *emission, flags, corners)
-        self.sender.send(MSG_MESH, header, pos.tobytes(), nrm.tobytes())
-        self.meshes_sent += 1
+        old = {slot: mid for slot, mid in self.object_parts.get(key, [])}
+        new_parts = []
+        for slot, mat, corners, pos, nrm, uv in parts:
+            mesh_id = old.pop(slot, None)
+            if mesh_id is None:
+                mesh_id = self.next_mesh_id
+                self.next_mesh_id += 1
+            tex = [self._texture(mat.tex[k]) for k in ("base", "metal", "rough", "normal", "emission")]
+            flags = mat.flags | (MESH_HAS_UV if uv is not None else 0)
+            header = struct.pack("<I4f2f3fI5iIfI", mesh_id, *mat.base[:4], mat.metallic, mat.roughness, *mat.emission,
+                                 flags, *tex, mat.channels, mat.normal_strength, corners)
+            chunks = [header, pos.tobytes(), nrm.tobytes()]
+            if uv is not None:
+                chunks.append(uv.tobytes())
+            self.sender.send(MSG_MESH, *chunks)
+            self.meshes_sent += 1
+            new_parts.append((slot, mesh_id))
+        for mesh_id in old.values():  # material slots that disappeared
+            self.sender.send(MSG_REMOVE_MESH, struct.pack("<I", mesh_id))
+        self.object_parts[key] = new_parts
 
     # ---- camera + lighting
     def send_camera(self, view, fov_or_half, clip_start, ortho, pivot=(0.0, 0.0, 0.0), distance=10.0):
@@ -315,7 +483,7 @@ class Bridge:
         world = scene.world
         if world is not None:
             ambient = tuple(world.color)
-            if world.use_nodes and world.node_tree:
+            if world.node_tree:
                 for node in world.node_tree.nodes:
                     if node.type == "BACKGROUND":
                         c = node.inputs["Color"].default_value
@@ -323,7 +491,13 @@ class Bridge:
                         ambient = (c[0] * s, c[1] * s, c[2] * s)
                         break
         exposure = scene.view_settings.exposure
-        payload = struct.pack("<3f3ff3ffI", *sun_dir, *sun_col, strength, *ambient, exposure, has_sun)
+        hdri_id, hdri_strength, hdri_rot = -1, 1.0, 0.0
+        hdri = _world_hdri(world)
+        if hdri is not None:
+            hdri_id = self._texture(hdri[0])
+            hdri_strength, hdri_rot = hdri[1], hdri[2]
+        payload = struct.pack("<3f3ff3ffIiff", *sun_dir, *sun_col, strength, *ambient, exposure, has_sun,
+                              hdri_id, hdri_strength, hdri_rot)
         if payload != self.last_lighting:
             self.last_lighting = payload
             self.sender.send(MSG_LIGHTING, payload)
@@ -345,6 +519,13 @@ def _on_depsgraph_update(scene, depsgraph):
         elif isinstance(idb, bpy.types.Material):
             for ob in scene.objects:
                 if any(s.material is not None and s.material.name == idb.name for s in ob.material_slots):
+                    _bridge.dirty_objects.add(ob.name)
+            _bridge.need_sync = True
+        elif isinstance(idb, bpy.types.Image):
+            _bridge.dirty_images.add(idb.name)
+            _bridge.need_lighting = True
+            for ob in scene.objects:
+                if any(sl.material is not None for sl in ob.material_slots):
                     _bridge.dirty_objects.add(ob.name)
             _bridge.need_sync = True
         elif isinstance(idb, (bpy.types.Light, bpy.types.World)):
@@ -384,7 +565,8 @@ def _tick():
             cam = _view_camera(context.window_manager)
         if cam is not None:
             _bridge.send_camera(*cam)
-        props.status = "Connected | %d meshes sent | %.1f MB" % (_bridge.meshes_sent, _bridge.sender.bytes_sent / 1e6)
+        props.status = "Connected | %d meshes, %d textures | %.1f MB" % (
+            _bridge.meshes_sent, _bridge.textures_sent, _bridge.sender.bytes_sent / 1e6)
     except Exception as e:  # keep the timer alive no matter what
         print("Blender RT bridge error:", e)
     return 1.0 / 120.0
@@ -421,12 +603,19 @@ class BRT_Props(bpy.types.PropertyGroup):
         default="VIEWPORT",
     )
     status: bpy.props.StringProperty(name="Status", default="Not connected")
+    max_texture_size: bpy.props.EnumProperty(
+        name="Max Texture Size",
+        items=[("1024", "1K", ""), ("2048", "2K", ""), ("4096", "4K", ""), ("8192", "8K", "")],
+        default="2048",
+        description="Larger images are downscaled before streaming (saves VRAM and transfer time)",
+    )
 
 
 def _connect(context):
     props = context.window_manager.blender_rt
     _bridge.connect(props.host, props.port)
     _bridge.meshes_sent = 0
+    _bridge.max_texture_size = int(props.max_texture_size)
     _bridge.full_sync(context.evaluated_depsgraph_get())
     _start_live()
     props.status = "Connected"
@@ -518,6 +707,7 @@ class BRT_PT_panel(bpy.types.Panel):
             col.operator("blender_rt.launch", icon="PLAY")
             col.operator("blender_rt.connect", icon="LINKED")
         col.prop(props, "camera_source")
+        col.prop(props, "max_texture_size")
         col.label(text=props.status)
         box = layout.box()
         box.prop(props, "renderer_path")

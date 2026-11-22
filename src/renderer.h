@@ -1,5 +1,6 @@
 #pragma once
 #include "scene.h"
+#include "textures.h"
 #include "vk_context.h"
 
 #include <glm/glm.hpp>
@@ -68,6 +69,9 @@ struct LightingInput {
     glm::vec3 sunColor{1.0f, 0.96f, 0.9f};
     float sunIntensity = 4.0f;
     glm::vec3 worldColor{0.05f, 0.05f, 0.05f};
+    int32_t hdriTexture = -1;  // bridge texture id of the world's environment map
+    float hdriStrength = 1.0f;
+    float hdriRotation = 0.0f;
 };
 
 // Matches FrameData in shaders/common.glsl (scalar layout).
@@ -108,6 +112,10 @@ struct GpuFrameData {
     float giIntensity;
     uint32_t giFlags;
     float ssrMaxRoughness;
+    float hdriStrength;
+    float hdriRotation;
+    uint32_t hdriEnabled;
+    float pad2;
 };
 
 // Matches ViewData in shaders/common.glsl.
@@ -137,7 +145,7 @@ public:
     static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "Voxel GI", "AO",
                                                               "Lighting", "TAA",            "Bloom", "Tonemap + UI"};
 
-    void init(VkContext* ctx);
+    void init(VkContext* ctx, TextureManager* textures);
     void destroy();
     void onSwapchainRecreated();
     void resetHistory() { historyValid = false; }
@@ -195,6 +203,7 @@ private:
     void writeCapture(uint32_t width, uint32_t height);
 
     VkContext* ctx = nullptr;
+    TextureManager* textures = nullptr;
     FrameSlot slots[kFrames];
     std::vector<VkSemaphore> renderDone;
     uint64_t frameIndex = 0;
@@ -216,7 +225,7 @@ private:
     VkImageView skyStorageView = VK_NULL_HANDLE, irrStorageView = VK_NULL_HANDLE;
     std::vector<VkImageView> envSpecMipViews;
     bool envValid = false;
-    glm::vec4 envKey[3] = {};
+    glm::vec4 envKey[4] = {};
 
     Buffer stats;
     Buffer visibility;  // one bit per (task, lane): cluster visible last frame

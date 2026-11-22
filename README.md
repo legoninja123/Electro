@@ -15,6 +15,8 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Shading | Deferred G-buffer, GGX + Smith + Schlick with multi-scatter energy compensation, geometric specular AA |
 | Shadows | 4 cascaded sun shadow maps, texel-snapped (no swimming), 4x4 bilinear PCF (soft, noise-free), cascade blending, light-space caster culling, cached far cascades |
 | Global illumination | Voxel cone tracing (Lumen-style fallback chain): scene voxelized each frame around the camera from coarse LOD clusters (deterministic atomics), sun + emission injected with shadows, 3D mips; 6-cone diffuse bounce + sky occlusion, roughness-driven glossy cone; screen-space reflections with crossing detection; sky as last fallback. Deterministic = no noise, no flicker |
+| Textures | Bindless (one descriptor array, any number of textures), mipmaps, 8x anisotropic; base colour, roughness, metallic (incl. packed ORM via Separate Color), normal maps (tangent-free, derivative-based TBN, Toksvig AA), emission; multi-material objects |
+| HDRI worlds | Blender Environment Texture (+ strength, Mapping Z rotation) baked into IBL and GI, sharp equirect background |
 | Sky & reflections | Physically based Rayleigh/Mie atmosphere baked to a cubemap, GGX-prefiltered specular IBL + irradiance, horizon & specular occlusion, sun disk |
 | Ambient occlusion | Horizon-based AO with interleaved pattern + matching depth/normal-aware blur (stable, no temporal noise) |
 | Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up), AgX view transform, halo-free sharpening, dither |
@@ -23,7 +25,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
 Roadmap: half-resolution GI with bilateral upsample, multi-bounce GI, cluster hierarchy (BVH) traversal,
-software rasterizer for tiny triangles, image textures + HDRI worlds, FSR 3.1.
+software rasterizer for tiny triangles, transparency / alpha clip, texture compression (BC7), FSR 3.1.
 
 ### Measured (GTX 1660 Super)
 
@@ -33,8 +35,8 @@ software rasterizer for tiny triangles, image textures + HDRI worlds, FSR 3.1.
 | 47M-triangle benchmark, 1600x900, everything incl. GI + SSR | 10.7 ms |
 | 189M-triangle benchmark, 1600x900, everything incl. GI + SSR | ~15.5 ms |
 
-Temporal stability (static camera, consecutive frames, all effects incl. GI + SSR): mean change 0.31/255,
-0.18% of pixels change by more than 3/255.
+Temporal stability (static camera, consecutive frames, all effects incl. GI + SSR + textures): mean change 0.33/255,
+0.075% of pixels change by more than 3/255.
 
 ## Build
 
@@ -80,11 +82,12 @@ Laptop options in the Viewport panel: Emulate 3 button mouse (Alt + LMB), Emulat
 ## Blender add-on (Blender 4.2+, tested on 5.2)
 
 1. `blender --command extension build --source-dir blender_addon/blender_rt_bridge --output-dir dist`
-2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.2.0.zip`
+2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.3.0.zip`
 3. 3D View sidebar (N) > **Blender RT** > **Launch Renderer** (or start the exe and press **Connect**).
 
-Known limitations: first material slot per object, constant Principled BSDF values (no textures yet),
-Blender world is used as a colour (HDRIs not yet), procedural sky is on by default (toggle in Sun & Sky).
+Supported materials: Principled BSDF with constant values or Image Texture nodes (directly, through
+reroutes, or one channel through Separate Color), Normal Map node, emission. Not yet: procedural texture
+nodes, mix shaders, transparency. Images larger than "Max Texture Size" (add-on panel) are downscaled.
 
 ## Layout
 

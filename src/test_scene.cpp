@@ -1,8 +1,10 @@
 // Procedural benchmark scene: a grid of displaced high-poly rocks on a ground plane.
 #include "scene.h"
+#include "textures.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 
@@ -80,7 +82,7 @@ static void makeRock(int subdiv, int seed, std::vector<float>& outPos, std::vect
         }
 }
 
-static void makeGround(float size, int cells, std::vector<float>& pos, std::vector<float>& nrm) {
+static void makeGround(float size, int cells, std::vector<float>& pos, std::vector<float>& nrm, std::vector<float>& uv) {
     for (int y = 0; y < cells; y++)
         for (int x = 0; x < cells; x++) {
             float x0 = -size + 2 * size * x / cells, x1 = -size + 2 * size * (x + 1) / cells;
@@ -89,11 +91,45 @@ static void makeGround(float size, int cells, std::vector<float>& pos, std::vect
             for (auto& q : quad) {
                 pos.insert(pos.end(), {q[0], q[1], q[2]});
                 nrm.insert(nrm.end(), {0.0f, 0.0f, 1.0f});
+                uv.insert(uv.end(), {q[0] / 4.0f, q[1] / 4.0f});  // one tile texture per 4 m
             }
         }
 }
 
-void loadTestScene(Scene& scene, int grid, int subdiv) {
+// Stone tiles with grout: colour + normal map, generated so the renderer can be tested without Blender.
+static void makeTileTextures(TextureManager& textures) {
+    const uint32_t N = 512;
+    std::vector<uint8_t> color(N * N * 4), normal(N * N * 4);
+    std::vector<float> height(N * N);
+    for (uint32_t y = 0; y < N; y++)
+        for (uint32_t x = 0; x < N; x++) {
+            float u = (float)x / N * 4.0f, v = (float)y / N * 4.0f;  // 4x4 tiles per texture
+            float fu = u - std::floor(u), fv = v - std::floor(v);
+            float edge = std::min(std::min(fu, 1.0f - fu), std::min(fv, 1.0f - fv));
+            float grout = 1.0f - std::clamp((edge - 0.02f) / 0.03f, 0.0f, 1.0f);
+            int tx = (int)u, ty = (int)v;
+            float tone = 0.85f + 0.3f * hash3(tx, ty, 0, 77) + 0.08f * valueNoise(glm::vec3(u * 6, v * 6, 0), 5);
+            height[y * N + x] = (1.0f - grout) * (0.6f + 0.05f * valueNoise(glm::vec3(u * 10, v * 10, 1), 9));
+            glm::vec3 c = glm::mix(glm::vec3(0.46f, 0.43f, 0.40f) * tone, glm::vec3(0.18f, 0.17f, 0.16f), grout);
+            uint8_t* p = &color[(y * N + x) * 4];
+            for (int k = 0; k < 3; k++) p[k] = (uint8_t)std::clamp(std::pow(c[k], 1.0f / 2.2f) * 255.0f, 0.0f, 255.0f);
+            p[3] = 255;
+        }
+    for (uint32_t y = 0; y < N; y++)
+        for (uint32_t x = 0; x < N; x++) {
+            float hx = height[y * N + (x + 1) % N] - height[y * N + (x + N - 1) % N];
+            float hy = height[((y + 1) % N) * N + x] - height[((y + N - 1) % N) * N + x];
+            glm::vec3 n = glm::normalize(glm::vec3(-hx * 6.0f, -hy * 6.0f, 1.0f));
+            uint8_t* p = &normal[(y * N + x) * 4];
+            for (int k = 0; k < 3; k++) p[k] = (uint8_t)((n[k] * 0.5f + 0.5f) * 255.0f);
+            p[3] = 255;
+        }
+    textures.upload(1000, N, N, TEX_SRGB8, color.data(), 0);
+    textures.upload(1001, N, N, TEX_UNORM8, normal.data(), 0);
+}
+
+void loadTestScene(Scene& scene, TextureManager& textures, int grid, int subdiv) {
+    makeTileTextures(textures);
     const Material mats[4] = {
         {{0.55f, 0.45f, 0.38f, 1}, 0.0f, 0.75f, {0, 0, 0}, 0},
         {{0.90f, 0.62f, 0.25f, 1}, 1.0f, 0.30f, {0, 0, 0}, 0},
@@ -106,9 +142,12 @@ void loadTestScene(Scene& scene, int grid, int subdiv) {
         scene.submitMesh(1 + i, mats[i], std::move(p), std::move(n));
     }
     {
-        std::vector<float> p, n;
-        makeGround(400.0f, 96, p, n);
-        scene.submitMesh(100, {{0.5f, 0.5f, 0.5f, 1}, 0.0f, 0.85f, {0, 0, 0}, 0}, std::move(p), std::move(n));
+        std::vector<float> p, n, uv;
+        makeGround(400.0f, 96, p, n, uv);
+        Material ground{{1.0f, 1.0f, 1.0f, 1}, 0.0f, 0.75f, {0, 0, 0}, 0};
+        ground.texBase = 1000;
+        ground.texNormal = 1001;
+        scene.submitMesh(100, ground, std::move(p), std::move(n), std::move(uv));
     }
     std::vector<InstanceDesc> inst;
     inst.push_back({0, 100, glm::mat4(1.0f)});

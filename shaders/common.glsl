@@ -59,7 +59,15 @@ struct FrameData {
     float lodThreshold; float znear; float pad0; float pad1;
     vec3 voxelMin;     float voxelExtent;   // world-space GI volume (snapped to the voxel grid)
     float voxelRes;    float giIntensity; uint giFlags; float ssrMaxRoughness;
+    float hdriStrength; float hdriRotation; uint hdriEnabled; float pad2;
 };
+
+// Blender's equirectangular mapping (Z up), with the world's Z rotation applied.
+vec2 equirectUV(vec3 d, float rotation) {
+    float c = cos(rotation), s = sin(rotation);
+    d = vec3(c * d.x - s * d.y, s * d.x + c * d.y, d.z);
+    return vec2(-atan(d.y, d.x) / (2.0 * 3.14159265359) + 0.5, atan(d.z, length(d.xy)) / 3.14159265359 + 0.5);
+}
 
 struct ViewData {
     mat4 viewProj;
@@ -71,7 +79,7 @@ struct ViewData {
     vec2 hzbSize; float pad0; float pad1;
 };
 
-struct Vertex { vec3 pos; vec3 nrm; };
+struct Vertex { vec3 pos; vec3 nrm; vec2 uv; };
 
 struct Meshlet {
     vec3 center;  float radius;
@@ -104,6 +112,10 @@ struct Instance {
     vec3 emission;
     uint flags;
     vec4 boundsSphere;  // world space
+    int texBase; int texMetal; int texRough; int texNormal; int texEmission;
+    uint texChannels;   // roughness channel bits 0-1, metallic channel bits 2-3
+    float normalStrength;
+    float pad;
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FrameRef    { FrameData f; };
