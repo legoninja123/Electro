@@ -60,7 +60,27 @@ struct FrameData {
     vec3 voxelMin;     float voxelExtent;   // world-space GI volume (snapped to the voxel grid)
     float voxelRes;    float giIntensity; uint giFlags; float ssrMaxRoughness;
     float hdriStrength; float hdriRotation; uint hdriEnabled; float pad2;
+    uint lightCount;   uint fogCount; float fogNear; float fogFar;
+    vec4 fogMin[4];    // xyz = box min, w = density (extinction per meter)
+    vec4 fogMax[4];    // xyz = box max, w = anisotropy
+    vec4 fogColor[4];  // rgb = scattering colour
+    vec3 fogGrid;      float pad3;
 };
+
+struct Light {
+    vec3 position;  float range;
+    vec3 direction; uint type;      // direction the light points (spot / area)
+    vec3 intensity; float radius;   // W/sr (already includes colour and power)
+    float spotCos;  float spotBlend;
+    vec2 areaSize;
+    int shadowIndex; uint flags; float pad0; float pad1;
+};
+struct ShadowView {
+    mat4 viewProj;
+    vec4 rect;  // atlas offset uv, atlas scale, world texel size per meter of distance
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer LightRef      { Light l[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ShadowViewRef { ShadowView v[]; };
 
 // Blender's equirectangular mapping (Z up), with the world's Z rotation applied.
 vec2 equirectUV(vec3 d, float rotation) {

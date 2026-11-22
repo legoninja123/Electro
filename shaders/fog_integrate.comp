@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Volumetric fog, step 2: integrate scattering and transmittance front to back along each
+// froxel column. Texel z holds the result accumulated up to the far edge of slice z.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler3D uScatter;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D uOut;
+layout(push_constant, scalar) uniform Push { FrameRef frame; } pcs;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    vec3 grid = pcs.frame.f.fogGrid;
+    if (any(greaterThanEqual(vec2(xy), grid.xy))) return;
+    float n = pcs.frame.f.fogNear, f = pcs.frame.f.fogFar;
+    float prevD = n;
+    vec3 S = vec3(0.0);
+    float T = 1.0;
+    int depthSlices = int(grid.z);
+    for (int z = 0; z < depthSlices; z++) {
+        float d = n * pow(f / n, float(z + 1) / grid.z);
+        float stepLen = d - prevD;
+        prevD = d;
+        vec4 s = texelFetch(uScatter, ivec3(xy, z), 0);
+        float ext = max(s.a, 1e-7);
+        float tr = exp(-ext * stepLen);
+        // Analytic integration of constant scattering over the step (energy conserving).
+        S += T * s.rgb * (1.0 - tr) / ext;
+        T *= tr;
+        imageStore(uOut, ivec3(xy, z), vec4(S, T));
+    }
+}

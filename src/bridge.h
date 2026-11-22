@@ -20,6 +20,9 @@ enum BridgeMsg : uint32_t {
     MSG_CLEAR = 7,
     MSG_TEXTURE = 8,         // u32 id, u32 width, u32 height, u32 format (TextureFormat), pixels (bottom row first)
     MSG_REMOVE_TEXTURE = 9,  // u32 id
+    MSG_LIGHTS = 10,  // u32 count; per light: u32 type, f32 pos[3], f32 dir[3], f32 color[3], f32 power, f32 radius,
+                      // f32 spotSize, f32 spotBlend, f32 sizeX, f32 sizeY, u32 shadow, f32 cutoff
+    MSG_FOG = 11,     // u32 count; per volume: f32 min[3], f32 max[3], f32 density, f32 color[3], f32 anisotropy
     MSG_CONNECTED = 100,     // internal
     MSG_DISCONNECTED = 101,  // internal
 };

@@ -1,0 +1,144 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Volumetric fog, step 1: per froxel (camera-aligned 3D cell) density + in-scattered light.
+// Sun (cascaded shadows) + local lights (atlas shadows) + ambient, Henyey-Greenstein phase,
+// temporally accumulated with reprojection so the result is smooth and stable.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArrayShadow uShadow;
+layout(set = 0, binding = 1) uniform sampler2DShadow uShadowAtlas;
+layout(set = 0, binding = 2) uniform sampler3D uPrev;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image3D uOut;
+layout(set = 0, binding = 4) uniform samplerCube uEnvIrr;
+layout(set = 0, binding = 5) uniform sampler3D uRadiance;  // voxel GI volume: fog is lit by emissive surfaces + bounce light
+
+layout(push_constant, scalar) uniform Push {
+    FrameRef frame;
+    LightRef lights;
+    ShadowViewRef shadowViews;
+    float historyWeight;
+} pcs;
+
+#include "lights.glsl"
+
+const float PI = 3.14159265359;
+
+float phaseHG(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5));
+}
+
+float sliceDepth(float s) {
+    float n = pcs.frame.f.fogNear, f = pcs.frame.f.fogFar;
+    return n * pow(f / n, s / pcs.frame.f.fogGrid.z);
+}
+
+float sunShadowAt(vec3 P, float viewDepth) {
+    if ((pcs.frame.f.flags & FRAME_SHADOWS) == 0u) return 1.0;
+    vec4 splits = pcs.frame.f.cascadeSplits;
+    if (viewDepth > splits[NUM_CASCADES - 1]) return 1.0;
+    int c = 0;
+    while (c < NUM_CASCADES - 1 && viewDepth > splits[c]) c++;
+    vec4 sc = pcs.frame.f.shadowMatrices[c] * vec4(P, 1.0);
+    vec2 uv = sc.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 1.0;
+    return texture(uShadow, vec4(uv, float(c), sc.z - 0.0005));
+}
+
+vec4 evaluateFroxel(vec3 P, float d, vec3 rayDir) {
+    // Density, scattering colour and anisotropy from the fog volumes containing P.
+    float sigma = 0.0, g = 0.0;
+    vec3 albedo = vec3(0.0);
+    for (uint i = 0u; i < pcs.frame.f.fogCount; i++) {
+        vec3 lo = pcs.frame.f.fogMin[i].xyz, hi = pcs.frame.f.fogMax[i].xyz;
+        if (all(greaterThanEqual(P, lo)) && all(lessThanEqual(P, hi))) {
+            float s = pcs.frame.f.fogMin[i].w;
+            sigma += s;
+            albedo += pcs.frame.f.fogColor[i].rgb * s;
+            g += pcs.frame.f.fogMax[i].w * s;
+        }
+    }
+    vec4 result = vec4(0.0);
+    if (sigma > 0.0) {
+        albedo /= sigma;
+        g /= sigma;
+        vec3 inLight = vec3(0.0);
+        // Sun
+        if (pcs.frame.f.sunIntensity > 0.0) {
+            float ph = phaseHG(dot(pcs.frame.f.sunDir, -rayDir), g);
+            inLight += pcs.frame.f.sunColor * pcs.frame.f.sunIntensity * sunShadowAt(P, d) * ph;
+        }
+        // Local lights (this is what makes visible light beams)
+        for (uint i = 0u; i < pcs.frame.f.lightCount; i++) {
+            Light l = pcs.lights.l[i];
+            vec3 Ll;
+            float dist;
+            vec3 E = localLightIrradiance(l, P, Ll, dist);
+            if (max(E.r, max(E.g, E.b)) <= 0.0) continue;
+            float ph = phaseHG(dot(-Ll, -rayDir), g);
+            inLight += E * ph * localShadow(l, P, vec3(0.0), dist, 1);
+        }
+        // Global illumination in the fog (like Lumen): light from emissive surfaces and lit geometry nearby,
+        // gathered from blurry mips of the voxel radiance volume and treated as isotropic.
+        if ((pcs.frame.f.giFlags & GI_DIFFUSE) != 0u) {
+            vec3 uvw = (P - pcs.frame.f.voxelMin) / pcs.frame.f.voxelExtent;
+            if (all(greaterThan(uvw, vec3(0.0))) && all(lessThan(uvw, vec3(1.0)))) {
+                vec3 edge = min(uvw, 1.0 - uvw);
+                float w = clamp(min(edge.x, min(edge.y, edge.z)) * 8.0, 0.0, 1.0);
+                vec3 gi = textureLod(uRadiance, uvw, 2.0).rgb + textureLod(uRadiance, uvw, 3.0).rgb +
+                          textureLod(uRadiance, uvw, 4.0).rgb;
+                inLight += gi * (w * pcs.frame.f.giIntensity * (1.0 / (4.0 * PI)) * 4.0);
+            }
+        }
+        // Ambient (sky / world), treated as isotropic.
+        vec3 amb = 0.5 * (textureLod(uEnvIrr, vec3(0, 0, 1), 0.0).rgb + textureLod(uEnvIrr, vec3(0, 0, -1), 0.0).rgb);
+        inLight += amb * pcs.frame.f.iblIntensity;
+        result = vec4(inLight * albedo * sigma, sigma);
+    }
+
+    return result;
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    vec3 grid = pcs.frame.f.fogGrid;
+    if (any(greaterThanEqual(vec3(id), grid))) return;
+
+    vec3 grid3 = grid;
+    vec2 uv = (vec2(id.xy) + 0.5) / grid.xy;
+    vec3 camPos = pcs.frame.f.camPos, fwd = pcs.frame.f.camForward;
+    vec4 nh = pcs.frame.f.invViewProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec3 nearP = nh.xyz / nh.w;
+    bool ortho = (pcs.frame.f.flags & FRAME_ORTHO) != 0u;
+    vec3 rayDir = ortho ? fwd : normalize(nearP - camPos);
+    // Two stratified samples inside the slice, rotated every frame; the temporal blend integrates them.
+    float jitter = fract(float(pcs.frame.f.frameIndex) * 0.618034 + 0.25);
+    vec4 result = vec4(0.0);
+    vec3 Pc = vec3(0.0);
+    for (int k = 0; k < 2; k++) {
+        float d = sliceDepth(float(id.z) + fract(jitter + 0.5 * float(k)));
+        vec3 P = ortho ? nearP + fwd * d : camPos + rayDir * (d / max(dot(rayDir, fwd), 1e-4));
+        if (k == 0) Pc = ortho ? nearP + fwd * sliceDepth(float(id.z) + 0.5)
+                               : camPos + rayDir * (sliceDepth(float(id.z) + 0.5) / max(dot(rayDir, fwd), 1e-4));
+        result += 0.5 * evaluateFroxel(P, d, rayDir);
+    }
+    vec3 P = Pc;
+    // Temporal accumulation (reproject this froxel into last frame's grid).
+    if (pcs.historyWeight > 0.0 && !ortho) {
+        vec4 pc = pcs.frame.f.prevViewProjNoJitter * vec4(P, 1.0);
+        if (pc.w > 1e-4) {
+            vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
+            float n = pcs.frame.f.fogNear, f = pcs.frame.f.fogFar;
+            float ps = log(pc.w / n) / log(f / n) * grid.z;
+            vec3 uvw = vec3(puv, ps / grid.z);
+            if (all(greaterThanEqual(uvw, vec3(0.0))) && all(lessThanEqual(uvw, vec3(1.0)))) {
+                vec4 prev = textureLod(uPrev, uvw, 0.0);
+                if (!any(isnan(prev))) result = mix(result, prev, pcs.historyWeight);
+            }
+        }
+    }
+    imageStore(uOut, id, result);
+}

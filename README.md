@@ -15,6 +15,8 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Shading | Deferred G-buffer, GGX + Smith + Schlick with multi-scatter energy compensation, geometric specular AA |
 | Shadows | 4 cascaded sun shadow maps, texel-snapped (no swimming), 4x4 bilinear PCF (soft, noise-free), cascade blending, light-space caster culling, cached far cascades |
 | Global illumination | Voxel cone tracing (Lumen-style fallback chain): scene voxelized each frame around the camera from coarse LOD clusters (deterministic atomics), sun + emission injected with shadows, 3D mips; 6-cone diffuse bounce + sky occlusion, roughness-driven glossy cone; screen-space reflections with crossing detection; sky as last fallback. Deterministic = no noise, no flicker |
+| Lights | Blender point / spot / area lights (watts, spot cone + blend, area size, custom distance), sphere/area highlight widening, 4096^2 shadow atlas (spot/area 1 tile, point = 6-face cube), cached while nothing changes; lights feed voxel GI |
+| Volumetric fog | UE-style froxel fog (160x90x128) from Blender Principled Volume boxes or manual fog; lit by the sun (cascaded shadows), local lights (atlas shadows), the voxel GI volume (emissive surfaces glow in fog) and the world; temporal reprojection |
 | Textures | Bindless (one descriptor array, any number of textures), mipmaps, 8x anisotropic; base colour, roughness, metallic (incl. packed ORM via Separate Color), normal maps (tangent-free, derivative-based TBN, Toksvig AA), emission; multi-material objects |
 | HDRI worlds | Blender Environment Texture (+ strength, Mapping Z rotation) baked into IBL and GI, sharp equirect background |
 | Sky & reflections | Physically based Rayleigh/Mie atmosphere baked to a cubemap, GGX-prefiltered specular IBL + irradiance, horizon & specular occlusion, sun disk |
@@ -24,7 +26,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | UI | Dear ImGui with custom dark theme, docking, properties panel, frame-time graph, per-pass GPU timings, debug views |
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
-Roadmap: half-resolution GI with bilateral upsample, multi-bounce GI, cluster hierarchy (BVH) traversal,
+Roadmap: GI clipmaps (fine near, coarse far) + multi-bounce, half-resolution GI with bilateral upsample, cluster hierarchy (BVH) traversal,
 software rasterizer for tiny triangles, transparency / alpha clip, texture compression (BC7), FSR 3.1.
 
 ### Measured (GTX 1660 Super)
@@ -82,10 +84,10 @@ Laptop options in the Viewport panel: Emulate 3 button mouse (Alt + LMB), Emulat
 ## Blender add-on (Blender 4.2+, tested on 5.2)
 
 1. `blender --command extension build --source-dir blender_addon/blender_rt_bridge --output-dir dist`
-2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.3.0.zip`
+2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.4.0.zip`
 3. 3D View sidebar (N) > **Blender RT** > **Launch Renderer** (or start the exe and press **Connect**).
 
-Supported materials: Principled BSDF with constant values or Image Texture nodes (directly, through
+Supported materials: Emission shader, Principled Volume (as fog), Principled BSDF with constant values or Image Texture nodes (directly, through
 reroutes, or one channel through Separate Color), Normal Map node, emission. Not yet: procedural texture
 nodes, mix shaders, transparency. Images larger than "Max Texture Size" (add-on panel) are downscaled.
 

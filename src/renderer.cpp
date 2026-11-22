@@ -34,7 +34,9 @@ struct HzbPush {
     int32_t srcW, srcH, dstW, dstH;
 };
 struct FramePush {
-    VkDeviceAddress frame;
+    VkDeviceAddress frame, lights, shadowViews;
+    float historyWeight;
+    float pad;
 };
 struct TaaPush {
     glm::vec2 resolution;
@@ -257,6 +259,8 @@ void Renderer::init(VkContext* c, TextureManager* t) {
         s.viewData = ctx->createBuffer(sizeof(GpuViewData) * kViews, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                        MemType::Upload);
         s.statsReadback = ctx->createBuffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemType::Readback);
+        s.lights = ctx->createBuffer(sizeof(GpuLight) * kMaxLights, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
+        s.shadowViews = ctx->createBuffer(sizeof(GpuShadowView) * kShadowTiles, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
         VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qci.queryCount = kTimers;
@@ -269,6 +273,44 @@ void Renderer::init(VkContext* c, TextureManager* t) {
     createPipelines();
     createEnvironment();
     createShadowMap(2048);
+    {
+        const uint32_t atlas = kShadowTileSize * 4;
+        shadowAtlas = ctx->createImageEx(VK_FORMAT_D32_SFLOAT, atlas, atlas, 1, 1,
+                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                         VK_IMAGE_ASPECT_DEPTH_BIT, false);
+        auto make3D = [&](uint32_t w, uint32_t h, uint32_t d) {
+            Image img;
+            img.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            img.extent = {w, h};
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici.imageType = VK_IMAGE_TYPE_3D;
+            ici.format = img.format;
+            ici.extent = {w, h, d};
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VmaAllocationCreateInfo aci{};
+            aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            VK_CHECK(vmaCreateImage(ctx->vma, &ici, &aci, &img.image, &img.alloc, nullptr));
+            img.view = ctx->createView(img.image, img.format, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+            return img;
+        };
+        for (auto& f : fogScatter) f = make3D(kFogW, kFogH, kFogD);
+        fogIntegrated = make3D(kFogW, kFogH, kFogD);
+        ctx->immediateSubmit([&](VkCommandBuffer cmd) {
+            imageBarrier(cmd, shadowAtlas.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            for (VkImage img : {fogScatter[0].image, fogScatter[1].image, fogIntegrated.image}) {
+                imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                VkClearColorValue clear{{0, 0, 0, 1}};
+                VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &r);
+            }
+        });
+    }
     {
         const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         voxAlbedo = ctx->createImage3D(VK_FORMAT_R32_UINT, kVoxelRes, 1, u);
@@ -417,6 +459,8 @@ void Renderer::createPipelines() {
         gci.pDynamicState = &dsi;
         gci.layout = drawLayout;
         VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &shadowPipeline));
+        rs.depthClampEnable = VK_FALSE;  // perspective light views clip normally
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &localShadowPipeline));
         vkDestroyShaderModule(dev, task, nullptr);
         vkDestroyShaderModule(dev, mesh, nullptr);
     }
@@ -458,8 +502,10 @@ void Renderer::createPipelines() {
 
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S}, sizeof(FramePush));
-    voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S}, sizeof(FramePush));
+    voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I, S}, sizeof(FramePush));
+    fogInjectPass = makeCompute("fog_inject.comp.spv", {S, S, S, I, S, S}, sizeof(FramePush));
+    fogIntegratePass = makeCompute("fog_integrate.comp.spv", {S, I}, sizeof(FramePush));
     voxelMipPass = makeCompute("voxel_mip.comp.spv", {S, I}, sizeof(VoxelMipPush));
     aoPass = makeCompute("ao.comp.spv", {S, S, I}, sizeof(FramePush));
     aoBlurPass = makeCompute("ao_blur.comp.spv", {S, S, S, I}, sizeof(FramePush));
@@ -672,17 +718,21 @@ void Renderer::destroy() {
         ctx->destroyBuffer(s.frameData);
         ctx->destroyBuffer(s.viewData);
         ctx->destroyBuffer(s.statsReadback);
+        ctx->destroyBuffer(s.lights);
+        ctx->destroyBuffer(s.shadowViews);
     }
     for (auto s : renderDone) vkDestroySemaphore(dev, s, nullptr);
     ctx->destroyBuffer(stats);
     ctx->destroyBuffer(visibility);
     vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
-    for (ComputePass* p : {&voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    for (ComputePass* p : {&fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
     vkDestroyPipeline(dev, shadowPipeline, nullptr);
     vkDestroyPipeline(dev, voxelPipeline, nullptr);
+    vkDestroyPipeline(dev, localShadowPipeline, nullptr);
+    for (Image* img : {&shadowAtlas, &fogScatter[0], &fogScatter[1], &fogIntegrated}) ctx->destroyImage(*img);
     for (Image* img : {&voxAlbedo, &voxNormal, &voxEmission, &voxRadiance}) ctx->destroyImage(*img);
     for (auto v : voxRadianceMipViews) vkDestroyImageView(dev, v, nullptr);
     vkDestroySampler(dev, volumeSampler, nullptr);
@@ -698,7 +748,7 @@ void Renderer::bakeEnvironment(VkCommandBuffer cmd, const LightingInput& light, 
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
     bool hdri = textures->slot(light.hdriTexture) >= 0;
-    SkyPush sp{glm::normalize(light.sunDir), light.sunIntensity, light.sunColor, rs.proceduralSky ? 1u : 0u,
+    SkyPush sp{glm::normalize(light.sunDir), light.sunIntensity, light.sunColor, (rs.proceduralSky && (!light.fromBlender || rs.overrideBlenderWorld)) ? 1u : 0u,
                light.worldColor, kSkySize, rs.skyIntensity, light.hdriStrength, light.hdriRotation, hdri ? 1u : 0u};
     dispatch(cmd, skyPass,
              {{VK_NULL_HANDLE, skyStorageView, VK_IMAGE_LAYOUT_GENERAL},
@@ -928,7 +978,9 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         float extent = std::max(rs.giRange, 4.0f);
         float voxel = extent / (float)kVoxelRes;
         float snap = voxel * 8.0f;
-        glm::vec3 center = glm::floor(camPos / snap + 0.5f) * snap;
+        // Centre the volume ahead of the camera: what is behind you matters much less for GI.
+        glm::vec3 ahead = camPos + camFwd * (extent * 0.35f);
+        glm::vec3 center = glm::floor(ahead / snap + 0.5f) * snap;
         fd.voxelMin = center - glm::vec3(extent * 0.5f);
         fd.voxelExtent = extent;
         fd.voxelRes = (float)kVoxelRes;
@@ -938,6 +990,102 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         fd.hdriEnabled = textures->slot(light.hdriTexture) >= 0 ? 1u : 0u;
         fd.hdriStrength = light.hdriStrength;
         fd.hdriRotation = light.hdriRotation;
+    }
+
+    // ---- local lights (Blender units -> W/sr) and their shadow tiles
+    cpuLights.clear();
+    cpuShadowViews.clear();
+    uint32_t tilesUsed = 0;
+    std::vector<uint32_t> tileLight;  // which light each tile belongs to (for culling flags)
+    for (const LocalLight& ll : light.lights) {
+        if (cpuLights.size() >= kMaxLights) break;
+        GpuLight g{};
+        g.position = ll.position;
+        g.direction = glm::length(ll.direction) > 0.0f ? glm::normalize(ll.direction) : glm::vec3(0, 0, -1);
+        g.type = ll.type;
+        // Point & spot: power spread over the sphere (P / 4pi). Area: lambertian one-sided (P / pi).
+        g.intensity = ll.color * ll.power / (ll.type == LIGHT_AREA ? 3.14159265f : 12.5663706f);
+        float imax = std::max(g.intensity.r, std::max(g.intensity.g, g.intensity.b));
+        g.range = ll.cutoff > 0.0f ? ll.cutoff : std::clamp(std::sqrt(imax / 0.002f), 1.0f, 3000.0f);
+        g.radius = ll.radius;
+        float halfAngle = std::min(ll.spotSize * 0.5f, 3.1f);
+        g.spotCos = std::cos(halfAngle);
+        g.spotBlend = std::max((1.0f - g.spotCos) * ll.spotBlend, 1e-4f);
+        g.areaSize = ll.areaSize;
+        g.shadowIndex = -1;
+        uint32_t need = ll.type == LIGHT_POINT ? 6u : 1u;
+        if (rs.localShadows && ll.shadow && tilesUsed + need <= kShadowTiles && imax > 0.0f) {
+            g.shadowIndex = (int32_t)tilesUsed;
+            float nearZ = std::max(0.05f, std::min(ll.radius, 0.5f));
+            static const glm::vec3 cubeDirs[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+            for (uint32_t f = 0; f < need; f++) {
+                glm::vec3 dir = ll.type == LIGHT_POINT ? cubeDirs[f] : g.direction;
+                float fov = ll.type == LIGHT_POINT ? glm::radians(90.0f)
+                          : ll.type == LIGHT_SPOT  ? std::min(ll.spotSize * 1.05f + 0.02f, glm::radians(170.0f))
+                                                   : glm::radians(150.0f);
+                glm::vec3 up = std::fabs(dir.z) > 0.99f ? glm::vec3(0, 1, 0) : glm::vec3(0, 0, 1);
+                glm::mat4 P = glm::perspectiveRH_ZO(fov, 1.0f, nearZ, g.range);
+                P[1][1] *= -1.0f;
+                glm::mat4 M = P * glm::lookAt(ll.position, ll.position + dir, up);
+                uint32_t t = tilesUsed + f;
+                GpuShadowView sv;
+                sv.viewProj = M;
+                sv.rect = glm::vec4((float)(t % 4) * 0.25f, (float)(t / 4) * 0.25f, 0.25f,
+                                    2.0f * std::tan(fov * 0.5f) / (float)kShadowTileSize);
+                cpuShadowViews.push_back(sv);
+                GpuViewData& v = views[kViewTile0 + t];
+                v.viewProj = M;
+                extractFrustum(M, v.frustum, true);
+                v.camPos = ll.position;
+                v.flags = VIEW_SHADOW | (rs.shadowSingleSided ? VIEW_SINGLE_SIDED : 0u);
+                v.viewDir = dir;
+                v.resolution = {(float)kShadowTileSize, (float)kShadowTileSize};
+            }
+            tilesUsed += need;
+        }
+        cpuLights.push_back(g);
+    }
+    fd.lightCount = (uint32_t)cpuLights.size();
+    if (!cpuLights.empty()) memcpy(fs.lights.mapped, cpuLights.data(), cpuLights.size() * sizeof(GpuLight));
+    if (!cpuShadowViews.empty())
+        memcpy(fs.shadowViews.mapped, cpuShadowViews.data(), cpuShadowViews.size() * sizeof(GpuShadowView));
+    ctx->flush(fs.lights);
+    ctx->flush(fs.shadowViews);
+    // The atlas is only re-rendered when a shadowed light or the scene changes.
+    uint64_t atlasHash = 1469598103934665603ull ^ scene.version() ^ (rs.shadowSingleSided ? 0x9e37ull : 0ull);
+    for (const GpuShadowView& sv : cpuShadowViews) {
+        const uint32_t* w = (const uint32_t*)&sv;
+        for (size_t i = 0; i < sizeof(sv) / 4; i++) atlasHash = (atlasHash ^ w[i]) * 1099511628211ull;
+    }
+    bool renderAtlas = tilesUsed > 0 && atlasHash != atlasKey;
+    atlasKey = atlasHash;
+
+    // ---- volumetric fog parameters
+    std::vector<FogVolume> fogs = rs.fog ? light.fogs : std::vector<FogVolume>{};
+    if (rs.fog && rs.manualFog) {
+        FogVolume mf;
+        mf.min = camPos - glm::vec3(1e5f);
+        mf.max = camPos + glm::vec3(1e5f);
+        mf.density = rs.manualFogDensity;
+        mf.color = rs.manualFogColor;
+        fogs.push_back(mf);
+    }
+    fd.fogCount = 0;
+    for (const FogVolume& f : fogs) {
+        if (fd.fogCount >= 4) break;
+        fd.fogMin[fd.fogCount] = glm::vec4(f.min, f.density * rs.fogDensityScale);
+        fd.fogMax[fd.fogCount] = glm::vec4(f.max, std::clamp(f.anisotropy, -0.95f, 0.95f));
+        fd.fogColor[fd.fogCount] = glm::vec4(f.color, 0.0f);
+        fd.fogCount++;
+    }
+    fd.fogNear = std::max(0.3f, cam.nearZ);
+    fd.fogFar = std::max(rs.fogDistance, fd.fogNear * 4.0f);
+    fd.fogGrid = {(float)kFogW, (float)kFogH, (float)kFogD};
+    bool doFog = fd.fogCount > 0;
+    {
+        // Voxel views (continued from the GI volume setup above).
+        const float extent = fd.voxelExtent;
+        const float voxel = extent / (float)kVoxelRes;
         const glm::vec3 o = fd.voxelMin;
         const float E = extent;
         for (int axis = 0; axis < 3; axis++) {
@@ -1014,7 +1162,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 
-    glm::vec4 key[4] = {glm::vec4(light.sunDir, light.sunIntensity), glm::vec4(light.sunColor, rs.proceduralSky ? 1.0f : 0.0f),
+    glm::vec4 key[4] = {glm::vec4(light.sunDir, light.sunIntensity), glm::vec4(light.sunColor, (rs.proceduralSky && (!light.fromBlender || rs.overrideBlenderWorld)) ? 1.0f : 0.0f),
                         glm::vec4(light.worldColor, rs.skyIntensity),
                         glm::vec4((float)light.hdriTexture, light.hdriStrength, light.hdriRotation,
                                   (float)textures->generation(light.hdriTexture))};
@@ -1084,6 +1232,41 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             vkCmdEndRendering(cmd);
         }
         imageBarrier(cmd, shadowMap.image, VK_IMAGE_ASPECT_DEPTH_BIT, kDepthStages,
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (renderAtlas && sv.taskCount > 0) {
+        imageBarrier(cmd, shadowAtlas.image, VK_IMAGE_ASPECT_DEPTH_BIT, kFragCompute, 0, kDepthStages, kDepthRW,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+        const uint32_t atlasSize = kShadowTileSize * 4;
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = shadowAtlas.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {atlasSize, atlasSize}};
+        ri.layerCount = 1;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, localShadowPipeline);
+        pushHzb();
+        for (uint32_t t = 0; t < tilesUsed; t++) {
+            float x = (float)((t % 4) * kShadowTileSize), y = (float)((t / 4) * kShadowTileSize);
+            VkViewport vp{x, y, (float)kShadowTileSize, (float)kShadowTileSize, 0, 1};
+            VkRect2D sc{{(int32_t)x, (int32_t)y}, {kShadowTileSize, kShadowTileSize}};
+            vkCmdSetViewport(cmd, 0, 1, &vp);
+            vkCmdSetScissor(cmd, 0, 1, &sc);
+            vkCmdSetDepthBias(cmd, 0.0f, 0.0f, rs.shadowSlopeBias);
+            DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (kViewTile0 + t), sv.meshes,
+                          sv.instances, sv.tasks, stats.address, visibility.address};
+            vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(push), &push);
+            ctx->cmdDrawMeshTasks(cmd, groupsX, groupsY, 1);
+        }
+        vkCmdEndRendering(cmd);
+        imageBarrier(cmd, shadowAtlas.image, VK_IMAGE_ASPECT_DEPTH_BIT, kDepthStages,
                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1181,7 +1364,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
 
     const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, GEN = VK_IMAGE_LAYOUT_GENERAL;
     uint32_t gx = (ext.width + 7) / 8, gy = (ext.height + 7) / 8;
-    FramePush fp{fs.frameData.address};
+    FramePush fp{fs.frameData.address, fs.lights.address, fs.shadowViews.address, 0.0f, 0.0f};
 
     // ---- 2b. voxel GI: voxelize (coarse LOD) -> inject sun + emission -> 3D mips
     if (doGi && sv.taskCount > 0) {
@@ -1216,7 +1399,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                   {VK_NULL_HANDLE, voxNormal.view, GEN},
                   {VK_NULL_HANDLE, voxEmission.view, GEN},
                   {shadowSampler, shadowMap.view, RO},
-                  {VK_NULL_HANDLE, voxRadianceMipViews[0], GEN}},
+                  {VK_NULL_HANDLE, voxRadianceMipViews[0], GEN},
+                  {shadowSampler, shadowAtlas.view, RO}},
                  &fp, sizeof(fp), vg, vg, vg);
         computeToCompute(cmd);
         for (uint32_t m = 1; m < (uint32_t)voxRadianceMipViews.size(); m++) {
@@ -1231,6 +1415,31 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     stamp(5);
 
+    // ---- 2c. volumetric fog: inject (with temporal reprojection) -> integrate
+    if (doFog) {
+        FramePush fogPush = fp;
+        fogPush.historyWeight = fogValid ? 0.95f : 0.0f;
+        Image& cur = fogScatter[fogIndex];
+        Image& prev = fogScatter[fogIndex ^ 1];
+        dispatch(cmd, fogInjectPass,
+                 {{shadowSampler, shadowMap.view, RO},
+                  {shadowSampler, shadowAtlas.view, RO},
+                  {linearSampler, prev.view, GEN},
+                  {VK_NULL_HANDLE, cur.view, GEN},
+                  {cubeSampler, envIrr.view, GEN},
+                  {volumeSampler, voxRadiance.view, GEN}},
+                 &fogPush, sizeof(fogPush), (kFogW + 7) / 8, (kFogH + 7) / 8, kFogD);
+        computeToCompute(cmd);
+        dispatch(cmd, fogIntegratePass, {{pointSampler, cur.view, GEN}, {VK_NULL_HANDLE, fogIntegrated.view, GEN}}, &fp,
+                 sizeof(fp), (kFogW + 7) / 8, (kFogH + 7) / 8, 1);
+        computeToCompute(cmd);
+        fogIndex ^= 1;
+        fogValid = true;
+    } else {
+        fogValid = false;
+    }
+    stamp(6);
+
     // ---- 3. ambient occlusion
     if (rs.ao) {
         dispatch(cmd, aoPass, {{pointSampler, depth.view, RO}, {pointSampler, gNormal.view, RO}, {VK_NULL_HANDLE, aoRaw.view, GEN}},
@@ -1244,7 +1453,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                  &fp, sizeof(fp), gx, gy);
         computeToCompute(cmd);
     }
-    stamp(6);
+    stamp(7);
 
     // ---- 4. deferred lighting
     dispatch(cmd, lightingPass,
@@ -1261,10 +1470,12 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {volumeSampler, voxRadiance.view, GEN},
               {linearSampler, history[historyIndex].view, GEN},
               {pointSampler, velocity.view, RO},
-              {textures->sampler, textures->view(light.hdriTexture), RO}},
+              {textures->sampler, textures->view(light.hdriTexture), RO},
+              {shadowSampler, shadowAtlas.view, RO},
+              {linearSampler, fogIntegrated.view, GEN}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
-    stamp(7);
+    stamp(8);
 
     // ---- 5. TAA
     Image* finalImage = &hdr;
@@ -1286,7 +1497,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     } else {
         historyValid = false;
     }
-    stamp(8);
+    stamp(9);
 
     // ---- 6. bloom
     bool lit = rs.debugMode == DEBUG_LIT || rs.debugMode == DEBUG_LIGHTING || rs.debugMode == DEBUG_CASCADES;
@@ -1316,7 +1527,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    stamp(9);
+    stamp(10);
 
     // ---- 7. tonemap + UI into the swapchain
     VkImage swapImage = ctx->swapImages[imageIndex];
@@ -1376,7 +1587,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
-    stamp(10);
+    stamp(11);
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     // ---- submit + present

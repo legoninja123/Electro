@@ -10,9 +10,15 @@ layout(set = 0, binding = 1, r32ui) uniform readonly uimage3D uVoxNormal;
 layout(set = 0, binding = 2, r32ui) uniform readonly uimage3D uVoxEmission;
 layout(set = 0, binding = 3) uniform sampler2DArrayShadow uShadow;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D uRadiance;
-layout(push_constant, scalar) uniform Push { FrameRef frame; } pcs;
+layout(set = 0, binding = 5) uniform sampler2DShadow uShadowAtlas;
+layout(push_constant, scalar) uniform Push {
+    FrameRef frame;
+    LightRef lights;
+    ShadowViewRef shadowViews;
+} pcs;
 
 const float PI = 3.14159265359;
+#include "lights.glsl"
 
 float shadowAt(vec3 P) {
     if ((pcs.frame.f.flags & FRAME_SHADOWS) == 0u) return 1.0;
@@ -47,5 +53,15 @@ void main() {
     float NoL = abs(dot(N, L));
     vec3 Pl = P + L * voxelSize * 0.9 + N * sign(dot(N, L)) * voxelSize * 0.5;
     vec3 direct = albedo / PI * pcs.frame.f.sunColor * pcs.frame.f.sunIntensity * NoL * shadowAt(Pl);
+    for (uint i = 0u; i < pcs.frame.f.lightCount; i++) {
+        Light l = pcs.lights.l[i];
+        vec3 Ll;
+        float dist;
+        vec3 E = localLightIrradiance(l, P, Ll, dist);
+        if (max(E.r, max(E.g, E.b)) <= 0.0) continue;
+        float nl = abs(dot(N, Ll));
+        vec3 Pv = P + Ll * voxelSize * 0.9 + N * sign(dot(N, Ll)) * voxelSize * 0.5;
+        direct += albedo / PI * E * nl * localShadow(l, Pv, vec3(0.0), dist, 1);
+    }
     imageStore(uRadiance, v, vec4(direct + emission, 1.0));
 }

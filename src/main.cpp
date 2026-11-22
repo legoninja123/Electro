@@ -18,7 +18,11 @@ static constexpr float kDeg = 3.14159265f / 180.0f;
 
 // ------------------------------------------------------------------ App helpers
 LightingInput App::currentLighting() const {
-    if (bridge.connected() && blenderHasLighting && useBlenderLighting) return blenderLighting;
+    if (bridge.connected() && blenderHasLighting && useBlenderLighting) {
+        LightingInput l = blenderLighting;
+        l.fromBlender = true;
+        return l;
+    }
     LightingInput l;
     float az = sunAzimuth * kDeg, el = sunElevation * kDeg;
     glm::vec3 toSun(std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el));
@@ -125,6 +129,43 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 app.textures.upload(id, w, h, fmt, r.p, app.frameCounter);
                 app.scene.markDirty();  // materials now resolve to the new bindless slot
             }
+            break;
+        }
+        case MSG_LIGHTS: {
+            uint32_t n = r.get<uint32_t>();
+            std::vector<LocalLight> lights;
+            for (uint32_t i = 0; i < n && r.ok; i++) {
+                LocalLight l;
+                l.type = r.get<uint32_t>();
+                r.read(&l.position, 12);
+                r.read(&l.direction, 12);
+                r.read(&l.color, 12);
+                l.power = r.get<float>();
+                l.radius = r.get<float>();
+                l.spotSize = r.get<float>();
+                l.spotBlend = r.get<float>();
+                l.areaSize.x = r.get<float>();
+                l.areaSize.y = r.get<float>();
+                l.shadow = r.get<uint32_t>() != 0;
+                l.cutoff = r.get<float>();
+                lights.push_back(l);
+            }
+            if (r.ok) app.blenderLighting.lights = std::move(lights);
+            break;
+        }
+        case MSG_FOG: {
+            uint32_t n = r.get<uint32_t>();
+            std::vector<FogVolume> fogs;
+            for (uint32_t i = 0; i < n && r.ok; i++) {
+                FogVolume f;
+                r.read(&f.min, 12);
+                r.read(&f.max, 12);
+                f.density = r.get<float>();
+                r.read(&f.color, 12);
+                f.anisotropy = r.get<float>();
+                fogs.push_back(f);
+            }
+            if (r.ok) app.blenderLighting.fogs = std::move(fogs);
             break;
         }
         case MSG_REMOVE_TEXTURE:
@@ -416,6 +457,10 @@ int main(int argc, char** argv) {
         else if (k == "ssr") r.ssr = v != 0.0f;
         else if (k == "giint") r.giIntensity = v;
         else if (k == "girange") r.giRange = v;
+        else if (k == "fog") r.fog = v != 0.0f;
+        else if (k == "fogdensity") r.fogDensityScale = v;
+        else if (k == "manualfog") r.manualFog = v != 0.0f;
+        else if (k == "localshadows") r.localShadows = v != 0.0f;
     }
     app.showUi = app.opt.ui;
     app.testGrid = app.opt.grid;

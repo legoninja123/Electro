@@ -246,6 +246,12 @@ void propertiesPanel(App& app) {
         ImGui::SliderFloat("Sun Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
         ImGui::ColorEdit3("Sun Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
         ImGui::EndDisabled();
+        if (blenderLit && app.useBlenderLighting) {
+            ImGui::TextDisabled("%zu lights, %zu fog volumes from Blender", app.blenderLighting.lights.size(),
+                                app.blenderLighting.fogs.size());
+            ImGui::Checkbox("Override Blender world", &rs.overrideBlenderWorld);
+            helpMarker("Use the procedural sky instead of Blender's world colour / HDRI.");
+        }
         ImGui::Checkbox("Procedural sky", &rs.proceduralSky);
         helpMarker("Physically based atmosphere (Rayleigh + Mie). Off = Blender's world colour as a uniform environment.");
         if (rs.proceduralSky) ImGui::SliderFloat("Sky Strength", &rs.skyIntensity, 0.0f, 4.0f, "%.2f");
@@ -270,7 +276,22 @@ void propertiesPanel(App& app) {
         ImGui::EndDisabled();
     }
 
+    if (ImGui::CollapsingHeader("Volumetric Fog", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Enabled##fog", &rs.fog);
+        helpMarker("Froxel volumetric fog lit by the sun and all lights, with shadows (light beams). Uses Blender Principled Volume boxes, or the manual fog below.");
+        ImGui::BeginDisabled(!rs.fog);
+        ImGui::SliderFloat("Density scale", &rs.fogDensityScale, 0.0f, 5.0f, "%.2f");
+        ImGui::SliderFloat("Fog distance", &rs.fogDistance, 20.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::Checkbox("Manual fog", &rs.manualFog);
+        if (rs.manualFog) {
+            ImGui::SliderFloat("Fog density", &rs.manualFogDensity, 0.0001f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+            ImGui::ColorEdit3("Fog color", &rs.manualFogColor.x, ImGuiColorEditFlags_Float);
+        }
+        ImGui::EndDisabled();
+    }
+
     if (ImGui::CollapsingHeader("Shadows", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Light shadows (point/spot/area)", &rs.localShadows);
         ImGui::Checkbox("Sun shadows", &rs.shadows);
         ImGui::BeginDisabled(!rs.shadows);
         const char* res[] = {"1024", "2048", "4096"};

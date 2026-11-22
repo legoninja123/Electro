@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 enum DebugMode : uint32_t {
     DEBUG_LIT = 0,
@@ -54,6 +55,39 @@ struct RenderSettings {
     float giIntensity = 1.0f;
     float giRange = 64.0f;         // size of the GI volume around the camera (meters)
     float ssrMaxRoughness = 0.5f;
+    bool localShadows = true;          // shadows for point / spot / area lights
+    bool fog = true;                   // volumetric fog from Blender volumes (or manual fog)
+    float fogDensityScale = 1.0f;
+    float fogDistance = 400.0f;        // how far the froxel grid reaches (meters)
+    bool manualFog = false;            // uniform fog without a Blender volume
+    float manualFogDensity = 0.01f;
+    glm::vec3 manualFogColor{0.65f, 0.7f, 0.8f};
+    bool overrideBlenderWorld = false; // use the procedural sky even when Blender provides a world
+};
+
+enum LightType : uint32_t { LIGHT_POINT = 0, LIGHT_SPOT = 1, LIGHT_AREA = 2 };
+
+// A Blender point / spot / area light in Blender units (power in watts).
+struct LocalLight {
+    uint32_t type = LIGHT_POINT;
+    glm::vec3 position{0.0f};
+    glm::vec3 direction{0.0f, 0.0f, -1.0f};
+    glm::vec3 color{1.0f};
+    float power = 1000.0f;
+    float radius = 0.1f;
+    float spotSize = 0.785f;   // full cone angle (radians)
+    float spotBlend = 0.15f;
+    glm::vec2 areaSize{1.0f};
+    bool shadow = true;
+    float cutoff = 0.0f;       // custom distance, 0 = automatic
+};
+
+// Principled Volume box (world-space bounds).
+struct FogVolume {
+    glm::vec3 min{0.0f}, max{0.0f};
+    float density = 0.01f;
+    glm::vec3 color{1.0f};
+    float anisotropy = 0.0f;
 };
 
 struct CameraInput {
@@ -72,7 +106,31 @@ struct LightingInput {
     int32_t hdriTexture = -1;  // bridge texture id of the world's environment map
     float hdriStrength = 1.0f;
     float hdriRotation = 0.0f;
+    bool fromBlender = false;  // world comes from Blender (respect it instead of the procedural sky)
+    std::vector<LocalLight> lights;
+    std::vector<FogVolume> fogs;
 };
+
+// Matches Light / ShadowView in shaders/common.glsl.
+struct GpuLight {
+    glm::vec3 position;
+    float range;
+    glm::vec3 direction;
+    uint32_t type;
+    glm::vec3 intensity;
+    float radius;
+    float spotCos;
+    float spotBlend;
+    glm::vec2 areaSize;
+    int32_t shadowIndex;
+    uint32_t flags;
+    float pad0, pad1;
+};
+struct GpuShadowView {
+    glm::mat4 viewProj;
+    glm::vec4 rect;
+};
+static_assert(sizeof(GpuLight) == 80 && sizeof(GpuShadowView) == 80);
 
 // Matches FrameData in shaders/common.glsl (scalar layout).
 struct GpuFrameData {
@@ -116,6 +174,15 @@ struct GpuFrameData {
     float hdriRotation;
     uint32_t hdriEnabled;
     float pad2;
+    uint32_t lightCount;
+    uint32_t fogCount;
+    float fogNear;
+    float fogFar;
+    glm::vec4 fogMin[4];
+    glm::vec4 fogMax[4];
+    glm::vec4 fogColor[4];
+    glm::vec3 fogGrid;
+    float pad3;
 };
 
 // Matches ViewData in shaders/common.glsl.
@@ -139,10 +206,16 @@ class Renderer {
 public:
     static constexpr uint32_t kFrames = Scene::kSlots;
     static constexpr uint32_t kCascades = 4;
-    static constexpr uint32_t kViews = 2 + kCascades + 3;  // main early, main late, cascades, voxel X/Y/Z
+    static constexpr uint32_t kShadowTiles = 16;       // 4x4 tiles of 1024^2 in a 4096^2 atlas
+    static constexpr uint32_t kShadowTileSize = 1024;
+    static constexpr uint32_t kMaxLights = 256;
+    static constexpr uint32_t kViewVoxel0 = 2 + kCascades;
+    static constexpr uint32_t kViewTile0 = kViewVoxel0 + 3;
+    static constexpr uint32_t kViews = kViewTile0 + kShadowTiles;  // main early/late, cascades, voxel X/Y/Z, light tiles
     static constexpr uint32_t kVoxelRes = 128;
-    static constexpr uint32_t kTimers = 11;
-    static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "Voxel GI", "AO",
+    static constexpr uint32_t kFogW = 160, kFogH = 90, kFogD = 128;
+    static constexpr uint32_t kTimers = 12;
+    static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "Voxel GI", "Fog", "AO",
                                                               "Lighting", "TAA",            "Bloom", "Tonemap + UI"};
 
     void init(VkContext* ctx, TextureManager* textures);
@@ -170,6 +243,8 @@ private:
         VkSemaphore acquired = VK_NULL_HANDLE;
         Buffer frameData;
         Buffer viewData;  // main view + cascades
+        Buffer lights;
+        Buffer shadowViews;
         Buffer statsReadback;
         VkQueryPool queries = VK_NULL_HANDLE;
         bool submitted = false;
@@ -243,13 +318,22 @@ private:
     VkPipelineLayout drawLayout = VK_NULL_HANDLE, tonemapLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout tonemapSetLayout = VK_NULL_HANDLE;
     VkPipeline gbufferPipeline = VK_NULL_HANDLE, shadowPipeline = VK_NULL_HANDLE, tonemapPipeline = VK_NULL_HANDLE,
-               voxelPipeline = VK_NULL_HANDLE;
+               voxelPipeline = VK_NULL_HANDLE, localShadowPipeline = VK_NULL_HANDLE;
+    // local light shadows
+    Image shadowAtlas;
+    uint64_t atlasKey = 0;
+    // volumetric fog
+    Image fogScatter[2], fogIntegrated;
+    uint32_t fogIndex = 0;
+    bool fogValid = false;
+    std::vector<GpuLight> cpuLights;
+    std::vector<GpuShadowView> cpuShadowViews;
     // voxel GI
     Image voxAlbedo, voxNormal, voxEmission, voxRadiance;
     std::vector<VkImageView> voxRadianceMipViews;
     VkSampler volumeSampler = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
-    ComputePass voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+    ComputePass fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
         bloomUpPass;
 
     // Last rendered state of each cascade (far cascades are refreshed less often).

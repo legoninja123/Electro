@@ -23,6 +23,9 @@ MSG_LIGHTING = 6
 MSG_CLEAR = 7
 MSG_TEXTURE = 8
 MSG_REMOVE_TEXTURE = 9
+MSG_LIGHTS = 10
+MSG_FOG = 11
+LIGHT_TYPES = {"POINT": 0, "SPOT": 1, "AREA": 2}
 
 TEX_SRGB8 = 0
 TEX_UNORM8 = 1
@@ -78,6 +81,43 @@ class _Sender:
 
 
 # --------------------------------------------------------------------------- scene extraction
+def _output_links(mat):
+    """(surface source node, volume source node) of the active material output."""
+    if mat is None or not mat.node_tree:
+        return None, None
+    out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+    if out is None:
+        out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if out is None:
+        return None, None
+    surf, _ = _source(out.inputs["Surface"])
+    vol, _ = _source(out.inputs["Volume"])
+    return surf, vol
+
+
+def _volume_only(ob):
+    """True when every material of the object renders only a volume (no surface): e.g. a fog box."""
+    mats = [s.material for s in ob.material_slots if s.material is not None]
+    if not mats:
+        return False
+    for m in mats:
+        surf, vol = _output_links(m)
+        if surf is not None or vol is None:
+            return False
+    return True
+
+
+def _volume_params(ob):
+    for s in ob.material_slots:
+        _, vol = _output_links(s.material)
+        if vol is not None and vol.type in ("PRINCIPLED_VOLUME", "VOLUME_SCATTER"):
+            density = vol.inputs["Density"].default_value
+            color = tuple(vol.inputs["Color"].default_value[:3])
+            aniso = vol.inputs["Anisotropy"].default_value if "Anisotropy" in vol.inputs else 0.0
+            return density, color, aniso
+    return None
+
+
 def _principled(mat):
     if mat is None or not mat.node_tree:
         return None
@@ -135,6 +175,19 @@ def _material_params(mat):
         return m
     m.flags = 0 if mat.use_backface_culling else MAT_DOUBLE_SIDED
     node = _principled(mat)
+    surf, _ = _output_links(mat)
+    if surf is not None and surf.type == "EMISSION":
+        # Pure Emission shader: a light-emitting surface.
+        c = surf.inputs["Color"].default_value
+        st = surf.inputs["Strength"].default_value
+        m.base = (0.0, 0.0, 0.0, 1.0)
+        m.roughness = 1.0
+        m.emission = (c[0] * st, c[1] * st, c[2] * st)
+        img, _ = _image_of(surf.inputs["Color"])
+        if img is not None:
+            m.tex["emission"] = img
+            m.emission = (st, st, st)
+        return m
     if node is None:
         m.base = tuple(mat.diffuse_color)
         m.metallic, m.roughness = mat.metallic, mat.roughness
@@ -383,6 +436,8 @@ class Bridge:
                 continue
             if not inst.is_instance and not inst.show_self:
                 continue
+            if _volume_only(ob.original if hasattr(ob, "original") else ob):
+                continue  # rendered as volumetric fog, not as a surface
             data_name = ob.data.name if ob.data is not None else ""
             key = ob.name + "\x00" + data_name
             if key not in seen:
@@ -474,11 +529,42 @@ class Bridge:
 
     def send_lighting(self, scene):
         sun_dir, sun_col, strength, has_sun = (0.0, 0.0, -1.0), (1.0, 1.0, 1.0), 0.0, 0
+        lights = []
+        fogs = []
         for ob in scene.objects:
-            if ob.type == "LIGHT" and ob.data.type == "SUN" and ob.visible_get():
-                d = (ob.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
-                sun_dir, sun_col, strength, has_sun = tuple(d), tuple(ob.data.color), ob.data.energy, 1
-                break
+            if not ob.visible_get():
+                continue
+            if ob.type == "LIGHT":
+                d = ob.data
+                mw = ob.matrix_world
+                direction = (mw.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+                if d.type == "SUN":
+                    if d.energy > strength:  # the strongest sun drives the sun light + cascaded shadows
+                        sun_dir, sun_col, strength, has_sun = tuple(direction), tuple(d.color), d.energy, 1
+                    continue
+                ltype = LIGHT_TYPES.get(d.type)
+                if ltype is None:
+                    continue
+                size_x = size_y = 0.0
+                if d.type == "AREA":
+                    size_x = d.size
+                    size_y = d.size_y if d.shape in ("RECTANGLE", "ELLIPSE") else d.size
+                cutoff = d.cutoff_distance if getattr(d, "use_custom_distance", False) else 0.0
+                lights.append(struct.pack(
+                    "<I3f3f3fffffffIf", ltype, *mw.translation, *direction, *d.color, d.energy,
+                    getattr(d, "shadow_soft_size", 0.0), getattr(d, "spot_size", 0.785), getattr(d, "spot_blend", 0.15),
+                    size_x, size_y, 1 if d.use_shadow else 0, cutoff))
+            elif ob.type in MESH_TYPES and _volume_only(ob):
+                vp = _volume_params(ob)
+                if vp is None:
+                    continue
+                corners = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
+                lo = [min(c[i] for c in corners) for i in range(3)]
+                hi = [max(c[i] for c in corners) for i in range(3)]
+                density, color, aniso = vp
+                fogs.append(struct.pack("<3f3ff3ff", *lo, *hi, density, *color, aniso))
+        self.sender.send(MSG_LIGHTS, struct.pack("<I", len(lights)), *lights)
+        self.sender.send(MSG_FOG, struct.pack("<I", len(fogs)), *fogs)
         ambient = (0.05, 0.05, 0.05)
         world = scene.world
         if world is not None:
@@ -498,9 +584,8 @@ class Bridge:
             hdri_strength, hdri_rot = hdri[1], hdri[2]
         payload = struct.pack("<3f3ff3ffIiff", *sun_dir, *sun_col, strength, *ambient, exposure, has_sun,
                               hdri_id, hdri_strength, hdri_rot)
-        if payload != self.last_lighting:
-            self.last_lighting = payload
-            self.sender.send(MSG_LIGHTING, payload)
+        self.last_lighting = payload
+        self.sender.send(MSG_LIGHTING, payload)
 
 
 _bridge = Bridge()
@@ -513,6 +598,9 @@ def _on_depsgraph_update(scene, depsgraph):
     for update in depsgraph.updates:
         idb = update.id
         if isinstance(idb, bpy.types.Object):
+            if idb.type == "LIGHT" or _volume_only(idb):
+                _bridge.need_lighting = True
+                continue
             if update.is_updated_geometry:
                 _bridge.dirty_objects.add(idb.name)
             _bridge.need_sync = True
