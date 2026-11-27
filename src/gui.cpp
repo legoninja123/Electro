@@ -1,6 +1,7 @@
 #include "gui.h"
 
 #include "app.h"
+#include "settings.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -12,6 +13,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace {
 
@@ -180,207 +183,427 @@ void drawGizmo(App& app, ImVec2 center, float radius) {
 }
 
 // ------------------------------------------------------------------ panels
+std::string icon(uint32_t cp) {  // UTF-8 for a Segoe Fluent Icons / MDL2 code point
+    char b[4] = {(char)(0xE0 | (cp >> 12)), (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F)), 0};
+    return b;
+}
+
+enum Category { CAT_RENDER, CAT_CAMERA, CAT_LIGHT, CAT_GI, CAT_SHADOWS, CAT_FOG, CAT_EFFECTS, CAT_COLOR, CAT_GEOMETRY,
+                CAT_SCENE, CAT_PERF, CAT_COUNT };
+struct CategoryInfo {
+    uint32_t icon;
+    const char* name;
+};
+const CategoryInfo kCategories[CAT_COUNT] = {
+    {0xE7F4, "Render"},  {0xE722, "Camera"},  {0xE706, "Light"},    {0xE82F, "Global Illumination"},
+    {0xE708, "Shadows"}, {0xE753, "Fog"},     {0xE9E9, "Effects"},  {0xE790, "Color"},
+    {0xE81E, "Geometry"}, {0xE80F, "Scene"},  {0xE9D9, "Performance"}};
+int g_category = CAT_RENDER;
+
+void segmented(const char* const* labels, int count, int* value) {
+    float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * (count - 1)) / count;
+    for (int i = 0; i < count; i++) {
+        if (i) ImGui::SameLine();
+        bool on = *value == i;
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.42f, 0.80f, 1.0f));
+        if (ImGui::Button(labels[i], ImVec2(w, 0))) *value = i;
+        if (on) ImGui::PopStyleColor();
+    }
+}
+
+void renderPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Quality preset");
+    const char* presets[] = {"Low", "Medium", "High", "Epic"};
+    static int preset = PRESET_HIGH;
+    int before = preset;
+    segmented(presets, 4, &preset);
+    if (preset != before) {
+        applyQualityPreset(app, preset);
+        app.toast(std::string("Quality: ") + presets[preset]);
+    }
+    sectionLabel("View");
+    const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only",
+                           "Shadow Cascades", "LOD Levels", "Indirect Light (GI)", "GI Voxels"};
+    int mode = (int)rs.debugMode;
+    if (ImGui::Combo("Debug view", &mode, modes, IM_ARRAYSIZE(modes))) {
+        rs.debugMode = (uint32_t)mode;
+        app.renderer.resetHistory();
+    }
+    sectionLabel("Anti-aliasing");
+    ImGui::Checkbox("Temporal anti-aliasing", &rs.taa);
+    ImGui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f");
+    sectionLabel("Settings");
+    if (ImGui::Button("Save settings")) {
+        saveSettings(app, "blender_rt_settings.ini");
+        app.toast("Settings saved");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset to defaults")) {
+        resetSettings(app);
+        preset = PRESET_HIGH;
+        app.toast("Settings reset");
+    }
+    ImGui::TextDisabled("Settings are also saved automatically on exit.");
+}
+
+void cameraPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Projection");
+    bool persp = !app.camera.ortho;
+    if (ImGui::RadioButton("Perspective", persp)) app.camera.ortho = false;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Orthographic", !persp)) app.camera.ortho = true;
+    sliderDeg("Field of View", &app.camera.fovY, 10.0f, 120.0f);
+    sectionLabel("Navigation");
+    if (ImGui::Checkbox("Follow Blender camera", &app.followBlender)) app.renderer.resetHistory();
+    helpMarker("Mirror Blender's 3D viewport (or scene camera). Navigating here turns it off; Numpad 0 turns it back on.");
+    ImGui::Checkbox("Auto perspective", &app.camera.autoPerspective);
+    helpMarker("Like Blender: axis views switch to orthographic, orbiting switches back.");
+    ImGui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
+    helpMarker("Alt + Left mouse = orbit (Shift = pan, Ctrl = zoom). For laptops/trackpads.");
+    ImGui::Checkbox("Emulate numpad", &app.emulateNumpad);
+    helpMarker("Top-row number keys act as the numpad (1/3/7 views, 5 ortho, 0 camera...).");
+    if (ImGui::Button("Frame All")) app.frameAll();
+    ImGui::SameLine();
+    if (ImGui::Button("Front")) app.camera.axisView(1, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Right")) app.camera.axisView(3, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Top")) app.camera.axisView(7, false);
+
+    sectionLabel("Depth of field");
+    bool blenderDof = rs.dofFromBlender && app.followBlender && app.hasBlenderCamera && app.blenderHasDof;
+    ImGui::Checkbox("Enabled##dof", &rs.dof);
+    ImGui::Checkbox("Use Blender camera DOF", &rs.dofFromBlender);
+    helpMarker("When you look through a Blender camera that has Depth of Field enabled, its focus distance, f-stop and lens are used.");
+    if (blenderDof) ImGui::TextColored(kAccent, "Blender camera: f/%.1f, focus %.2f m", app.blenderDof[1], app.blenderDof[0]);
+    ImGui::BeginDisabled(blenderDof);
+    ImGui::Checkbox("Auto focus (screen centre)", &rs.dofAutoFocus);
+    ImGui::BeginDisabled(rs.dofAutoFocus);
+    ImGui::SliderFloat("Focus distance", &rs.dofFocusDistance, 0.1f, 500.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    ImGui::SliderFloat("F-stop", &rs.dofFStop, 0.7f, 22.0f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    ImGui::SliderFloat("Max blur radius", &rs.dofMaxRadius, 4.0f, 48.0f, "%.0f px");
+
+    sectionLabel("Motion blur");
+    ImGui::Checkbox("Enabled##mb", &rs.motionBlur);
+    ImGui::BeginDisabled(!rs.motionBlur);
+    ImGui::SliderFloat("Shutter", &rs.motionBlurShutter, 0.05f, 1.0f, "%.2f frames");
+    helpMarker("0.5 = 180 degree shutter (film look).");
+    ImGui::EndDisabled();
+}
+
+void lightPage(App& app) {
+    RenderSettings& rs = app.settings;
+    bool blenderLit = app.bridge.connected() && app.blenderHasLighting;
+    sectionLabel("Sun");
+    if (blenderLit) ImGui::Checkbox("Use Blender sun, lights & world", &app.useBlenderLighting);
+    bool manual = !(blenderLit && app.useBlenderLighting);
+    ImGui::BeginDisabled(!manual);
+    ImGui::SliderFloat("Azimuth", &app.sunAzimuth, -180.0f, 180.0f, "%.0f°");
+    ImGui::SliderFloat("Elevation", &app.sunElevation, -10.0f, 90.0f, "%.1f°");
+    ImGui::SliderFloat("Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
+    ImGui::ColorEdit3("Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
+    ImGui::EndDisabled();
+    if (blenderLit && app.useBlenderLighting)
+        ImGui::TextDisabled("%zu lights, %zu fog volumes from Blender", app.blenderLighting.lights.size(),
+                            app.blenderLighting.fogs.size());
+    sectionLabel("Sky & world");
+    if (blenderLit && app.useBlenderLighting) {
+        ImGui::Checkbox("Override Blender world", &rs.overrideBlenderWorld);
+        helpMarker("Use the procedural sky instead of Blender's world colour / HDRI.");
+    }
+    ImGui::Checkbox("Procedural sky", &rs.proceduralSky);
+    helpMarker("Physically based atmosphere (Rayleigh + Mie).");
+    if (rs.proceduralSky) ImGui::SliderFloat("Sky strength", &rs.skyIntensity, 0.0f, 4.0f, "%.2f");
+    else if (manual) ImGui::ColorEdit3("World color", &app.worldColor.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+    ImGui::SliderFloat("Environment light", &rs.iblIntensity, 0.0f, 4.0f, "%.2f");
+    if (app.currentLighting().hdriTexture >= 0) ImGui::TextColored(kAccent, "World: Blender HDRI");
+}
+
+void giPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Global illumination");
+    ImGui::Checkbox("Bounce light (voxel GI)", &rs.gi);
+    helpMarker("Light bounces between surfaces (colour bleeding) and enclosed areas get darker. No noise, no flicker.");
+    ImGui::Checkbox("Scene reflections (glossy)", &rs.giSpecular);
+    ImGui::Checkbox("Screen-space reflections", &rs.ssr);
+    helpMarker("Sharp reflections of what is on screen. Needs temporal anti-aliasing.");
+    ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
+    ImGui::SliderFloat("Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
+    ImGui::SliderFloat("Range", &rs.giRange, 8.0f, 512.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    helpMarker("Size of the voxel volume (placed ahead of the camera). Smaller = finer detail.");
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!rs.ssr);
+    ImGui::SliderFloat("SSR max roughness", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
+    ImGui::EndDisabled();
+    sectionLabel("Ambient occlusion");
+    ImGui::Checkbox("Enabled##ao", &rs.ao);
+    ImGui::BeginDisabled(!rs.ao);
+    ImGui::SliderFloat("Radius", &rs.aoRadius, 0.05f, 5.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("Strength", &rs.aoStrength, 0.0f, 3.0f, "%.2f");
+    ImGui::EndDisabled();
+}
+
+void shadowsPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Lights");
+    ImGui::Checkbox("Point / spot / area shadows", &rs.localShadows);
+    sectionLabel("Sun");
+    ImGui::Checkbox("Sun shadows", &rs.shadows);
+    ImGui::BeginDisabled(!rs.shadows);
+    const char* res[] = {"1024", "2048", "4096"};
+    int ri = rs.shadowResolution >= 4096 ? 2 : rs.shadowResolution >= 2048 ? 1 : 0;
+    segmented(res, 3, &ri);
+    rs.shadowResolution = 1024u << ri;
+    ImGui::SliderFloat("Distance", &rs.shadowDistance, 10.0f, 1000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("Softness", &rs.shadowSoftness, 0.5f, 4.0f, "%.2f");
+    ImGui::SliderFloat("Cascade split", &rs.cascadeLambda, 0.0f, 1.0f, "%.2f");
+    ImGui::EndDisabled();
+    sectionLabel("Bias & optimisation");
+    ImGui::SliderFloat("Normal bias", &rs.shadowBias, 0.0f, 4.0f, "%.2f");
+    ImGui::SliderFloat("Slope bias", &rs.shadowSlopeBias, 0.0f, 6.0f, "%.2f");
+    ImGui::Checkbox("Cull caster backfaces", &rs.shadowSingleSided);
+    helpMarker("Faster. Correct for closed meshes; turn off if thin open surfaces let light through.");
+    ImGui::Checkbox("Cache far cascades", &rs.shadowCache);
+}
+
+void fogPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Volumetric fog");
+    ImGui::Checkbox("Enabled##fog", &rs.fog);
+    helpMarker("Froxel fog lit by the sun, all lights and GI, with shadows (light beams). Uses Blender Principled Volume boxes or the manual fog.");
+    ImGui::BeginDisabled(!rs.fog);
+    ImGui::SliderFloat("Density scale", &rs.fogDensityScale, 0.0f, 5.0f, "%.2f");
+    ImGui::SliderFloat("Distance", &rs.fogDistance, 20.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    ImGui::Checkbox("Manual fog", &rs.manualFog);
+    ImGui::BeginDisabled(!rs.manualFog);
+    ImGui::SliderFloat("Density", &rs.manualFogDensity, 0.0001f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+    ImGui::ColorEdit3("Color##fog", &rs.manualFogColor.x, ImGuiColorEditFlags_Float);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+}
+
+void effectsPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Exposure");
+    ImGui::Checkbox("Auto exposure (eye adaptation)", &rs.autoExposure);
+    if (rs.autoExposure) {
+        ImGui::SliderFloat("Compensation", &rs.exposureCompensation, -5.0f, 5.0f, "%+.2f EV");
+        ImGui::SliderFloat("Min EV", &rs.aeMinEV, -12.0f, 0.0f, "%.1f");
+        ImGui::SliderFloat("Max EV", &rs.aeMaxEV, 0.0f, 16.0f, "%.1f");
+        ImGui::SliderFloat("Adapt to bright", &rs.aeSpeedUp, 0.2f, 10.0f, "%.1f");
+        ImGui::SliderFloat("Adapt to dark", &rs.aeSpeedDown, 0.2f, 10.0f, "%.1f");
+        ImGui::TextDisabled("Current exposure: %+.2f EV", app.renderer.currentEV);
+    }
+    ImGui::BeginDisabled(rs.useBlenderColor && app.blenderHasView && app.bridge.connected());
+    ImGui::SliderFloat("Exposure", &rs.exposure, -10.0f, 10.0f, "%+.2f EV");
+    ImGui::EndDisabled();
+    sectionLabel("Bloom");
+    ImGui::Checkbox("Enabled##bloom", &rs.bloom);
+    ImGui::BeginDisabled(!rs.bloom);
+    ImGui::SliderFloat("Intensity", &rs.bloomIntensity, 0.0f, 0.4f, "%.3f");
+    ImGui::ColorEdit3("Tint", &rs.bloomTint.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+    ImGui::SliderFloat("Lens dirt", &rs.lensDirt, 0.0f, 4.0f, "%.2f");
+    ImGui::EndDisabled();
+    sectionLabel("Lens");
+    ImGui::SliderFloat("Vignette", &rs.vignette, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("Chromatic aberration", &rs.chromaticAberration, 0.0f, 2.0f, "%.2f");
+    ImGui::SliderFloat("Film grain", &rs.filmGrain, 0.0f, 1.0f, "%.2f");
+    helpMarker("Animated grain is intentional noise; leave at 0 for a perfectly stable image.");
+}
+
+void colorPage(App& app) {
+    RenderSettings& rs = app.settings;
+    bool blender = app.blenderHasView && app.bridge.connected();
+    sectionLabel("Color management");
+    if (blender) ImGui::Checkbox("Use Blender color management", &rs.useBlenderColor);
+    ImGui::BeginDisabled(blender && rs.useBlenderColor);
+    const char* vts[] = {"AgX", "Filmic", "Standard", "Khronos PBR Neutral"};
+    int vt = (int)rs.viewTransform;
+    if (ImGui::Combo("View transform", &vt, vts, 4)) rs.viewTransform = (uint32_t)vt;
+    const char* looks[] = {"None", "Punchy", "Golden", "Greyscale", "Very High Contrast", "High Contrast",
+                           "Medium High Contrast", "Medium Low Contrast", "Low Contrast", "Very Low Contrast"};
+    int lk = (int)rs.look;
+    ImGui::BeginDisabled(rs.viewTransform != 0);
+    if (ImGui::Combo("Look", &lk, looks, IM_ARRAYSIZE(looks))) rs.look = (uint32_t)lk;
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    sectionLabel("White balance");
+    ImGui::SliderFloat("Temperature", &rs.temperature, -100.0f, 100.0f, "%.0f");
+    ImGui::SliderFloat("Tint", &rs.tint, -100.0f, 100.0f, "%.0f");
+    sectionLabel("Grading");
+    ImGui::SliderFloat("Contrast", &rs.contrast, 0.5f, 2.0f, "%.2f");
+    ImGui::SliderFloat("Saturation", &rs.saturation, 0.0f, 2.0f, "%.2f");
+    ImGui::ColorEdit3("Lift", &rs.lift.x, ImGuiColorEditFlags_Float);
+    ImGui::SliderFloat("Lift amount", &rs.lift.w, -0.2f, 0.2f, "%.3f");
+    ImGui::ColorEdit3("Gamma", &rs.gammaGrade.x, ImGuiColorEditFlags_Float);
+    ImGui::SliderFloat("Gamma amount", &rs.gammaGrade.w, 0.5f, 2.0f, "%.2f");
+    ImGui::ColorEdit3("Gain", &rs.gain.x, ImGuiColorEditFlags_Float);
+    ImGui::SliderFloat("Gain amount", &rs.gain.w, 0.5f, 2.0f, "%.2f");
+    if (ImGui::Button("Reset grading")) {
+        RenderSettings d;
+        rs.temperature = d.temperature; rs.tint = d.tint; rs.contrast = d.contrast; rs.saturation = d.saturation;
+        rs.lift = d.lift; rs.gammaGrade = d.gammaGrade; rs.gain = d.gain;
+    }
+}
+
+void geometryPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Nanite-style geometry");
+    ImGui::Checkbox("Cluster LOD", &rs.lod);
+    helpMarker("Far geometry automatically uses coarser clusters with the error kept under the pixel threshold.");
+    ImGui::BeginDisabled(!rs.lod);
+    ImGui::SliderFloat("Max error", &rs.lodPixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Occlusion culling (Hi-Z)", &rs.occlusionCulling);
+    ImGui::Text("%.2f M clusters, %.2f M triangles", app.scene.totalClusters() / 1e6, app.scene.totalTriangles() / 1e6);
+}
+
+void scenePage(App& app) {
+    bool conn = app.bridge.connected();
+    sectionLabel("Blender");
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float r = ImGui::GetFontSize() * 0.28f;
+    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r + 2, p.y + ImGui::GetFontSize() * 0.55f), r,
+                                                conn ? IM_COL32(80, 220, 120, 255) : IM_COL32(120, 125, 135, 255));
+    ImGui::Dummy(ImVec2(r * 2 + 6, 0));
+    ImGui::SameLine();
+    if (conn) ImGui::Text("Connected  (%.1f MB received)", app.bridge.bytesReceived() / 1e6);
+    else ImGui::Text("Waiting for Blender on port %u", app.opt.port);
+    if (conn && app.addonProtocol < kBridgeProtocol) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.3f, 1.0f));
+        ImGui::TextWrapped("Blender is running an outdated Blender RT add-on (protocol %u, need %u). Install the latest "
+                           "add-on and RESTART Blender.", app.addonProtocol, kBridgeProtocol);
+        ImGui::PopStyleColor();
+    }
+    sectionLabel("Content");
+    ImGui::Text("%zu meshes   %zu instances", app.scene.meshCount(), app.scene.instanceCount());
+    ImGui::Text("%.2f M triangles", app.scene.totalTriangles() / 1e6);
+    ImGui::Text("%zu textures   %.0f MB", app.textures.count(), app.textures.bytes() / 1048576.0);
+    if (app.scene.pendingBuilds() > 0) ImGui::TextColored(kAccent, "Building %d meshes...", app.scene.pendingBuilds());
+    sectionLabel("Test scene");
+    ImGui::SliderInt("Grid", &app.testGrid, 1, 64);
+    if (ImGui::Button("Load test scene")) app.requestTestScene = true;
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) app.requestClearScene = true;
+}
+
+void perfPage(App& app) {
+    RenderSettings& rs = app.settings;
+    sectionLabel("Presentation");
+    const char* pm[] = {"Mailbox", "V-Sync", "Uncapped"};
+    int cur = app.opt.present == VK_PRESENT_MODE_FIFO_KHR ? 1 : app.opt.present == VK_PRESENT_MODE_IMMEDIATE_KHR ? 2 : 0;
+    int before = cur;
+    segmented(pm, 3, &cur);
+    if (cur != before) {
+        const VkPresentModeKHR modes[] = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+        app.opt.present = modes[cur];
+        app.swapchainDirty = true;
+    }
+    ImGui::Checkbox("Freeze culling", &rs.freezeCulling);
+    helpMarker("Keeps the current culling result; fly around to see what is not drawn.");
+    sectionLabel("GPU time per pass");
+    ImGui::Text("%.2f ms total   (%.0f fps)", app.renderer.gpuMs, app.fps);
+    if (ImGui::BeginTable("timings", 2, ImGuiTableFlags_SizingStretchProp)) {
+        for (uint32_t i = 0; i < Renderer::kTimers - 1; i++) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(Renderer::kTimerNames[i]);
+            ImGui::TableNextColumn();
+            float ms = app.renderer.passMs[i];
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%.2f ms", ms);
+            ImGui::ProgressBar(std::min(ms / std::max(app.renderer.gpuMs, 0.01f), 1.0f), ImVec2(-1, 0), buf);
+        }
+        ImGui::EndTable();
+    }
+}
+
 void propertiesPanel(App& app) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
-    float width = 360.0f * ImGui::GetStyle().FontScaleDpi;
+    float scale = ImGui::GetStyle().FontScaleDpi;
+    float width = 400.0f * scale;
     float top = ImGui::GetFrameHeight();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - width - 10, vp->WorkPos.y + 10), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(width, vp->WorkSize.y - 20 - top), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Properties", &app.showProperties)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    bool open = ImGui::Begin("Properties", &app.showProperties, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar();
+    if (!open) {
         ImGui::End();
         return;
     }
-    RenderSettings& rs = app.settings;
-    ImGui::PushItemWidth(-ImGui::GetFontSize() * 9.5f);
-
-    if (ImGui::CollapsingHeader("Viewport", ImGuiTreeNodeFlags_DefaultOpen)) {
-        const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only", "Shadow Cascades", "LOD Levels", "Indirect Light (GI)", "GI Voxels"};
-        int mode = (int)rs.debugMode;
-        if (ImGui::Combo("View", &mode, modes, IM_ARRAYSIZE(modes))) {
-            rs.debugMode = (uint32_t)mode;
-            app.renderer.resetHistory();
-        }
-        ImGui::SliderFloat("Exposure", &rs.exposure, -6.0f, 6.0f, "%.2f EV");
-        bool persp = !app.camera.ortho;
-        if (ImGui::RadioButton("Perspective", persp)) app.camera.ortho = false;
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Orthographic", !persp)) app.camera.ortho = true;
-        sliderDeg("Field of View", &app.camera.fovY, 10.0f, 120.0f);
-        if (ImGui::Checkbox("Follow Blender camera", &app.followBlender)) app.renderer.resetHistory();
-        helpMarker("Mirror Blender's 3D viewport (or scene camera). Navigating here turns it off; Numpad 0 turns it back on.");
-        ImGui::Checkbox("Auto perspective", &app.camera.autoPerspective);
-        helpMarker("Like Blender: axis views switch to orthographic, orbiting switches back.");
-        ImGui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
-        helpMarker("Alt + Left mouse = orbit (Shift = pan, Ctrl = zoom). For laptops/trackpads.");
-        ImGui::Checkbox("Emulate numpad", &app.emulateNumpad);
-        helpMarker("Top-row number keys act as the numpad (1/3/7 views, 5 ortho, 0 camera...).");
-        if (ImGui::Button("Frame All  (Home)")) app.frameAll();
-        ImGui::SameLine();
-        if (ImGui::Button("Front")) app.camera.axisView(1, false);
-        ImGui::SameLine();
-        if (ImGui::Button("Right")) app.camera.axisView(3, false);
-        ImGui::SameLine();
-        if (ImGui::Button("Top")) app.camera.axisView(7, false);
+    // ---- vertical icon tab strip (like Blender's Properties editor)
+    float tabW = ImGui::GetFontSize() * 2.6f;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.065f, 0.08f, 1.0f));
+    ImGui::BeginChild("##tabs", ImVec2(tabW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImGui::Dummy(ImVec2(0, 6));
+    for (int i = 0; i < CAT_COUNT; i++) {
+        bool active = g_category == i;
+        ImVec2 cp = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorPosX(4);
+        ImGui::PushID(i);
+        ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.22f, 0.42f, 0.80f, 1.0f) : ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, active ? ImVec4(1, 1, 1, 1) : ImVec4(0.65f, 0.68f, 0.75f, 1));
+        std::string label = icon(kCategories[i].icon);
+        if (ImGui::Button(label.c_str(), ImVec2(tabW - 8, tabW - 8))) g_category = i;
+        ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kCategories[i].name);
+        ImGui::PopID();
+        (void)cp;
     }
-
-    if (ImGui::CollapsingHeader("Geometry", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Checkbox("Cluster LOD (Nanite-style)", &rs.lod);
-        helpMarker("Each mesh is a hierarchy of clusters. Far geometry automatically uses coarser clusters, with the error kept under the pixel threshold, so the switch is invisible.");
-        ImGui::BeginDisabled(!rs.lod);
-        ImGui::SliderFloat("Max error", &rs.lodPixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
-        ImGui::EndDisabled();
-        ImGui::Checkbox("Occlusion culling (Hi-Z)", &rs.occlusionCulling);
-        helpMarker("Two-pass: draw what was visible last frame, build a depth pyramid, then draw only what became visible. Hidden clusters cost almost nothing.");
-        ImGui::Text("%.1f M clusters in scene", app.scene.totalClusters() / 1e6);
-    }
-
-    if (ImGui::CollapsingHeader("Sun & Sky", ImGuiTreeNodeFlags_DefaultOpen)) {
-        bool blenderLit = app.bridge.connected() && app.blenderHasLighting;
-        if (blenderLit) {
-            ImGui::Checkbox("Use Blender sun & world", &app.useBlenderLighting);
-        }
-        bool manual = !(blenderLit && app.useBlenderLighting);
-        ImGui::BeginDisabled(!manual);
-        ImGui::SliderFloat("Sun Azimuth", &app.sunAzimuth, -180.0f, 180.0f, "%.0f°");
-        ImGui::SliderFloat("Sun Elevation", &app.sunElevation, -10.0f, 90.0f, "%.1f°");
-        ImGui::SliderFloat("Sun Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
-        ImGui::ColorEdit3("Sun Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
-        ImGui::EndDisabled();
-        if (blenderLit && app.useBlenderLighting) {
-            ImGui::TextDisabled("%zu lights, %zu fog volumes from Blender", app.blenderLighting.lights.size(),
-                                app.blenderLighting.fogs.size());
-            ImGui::Checkbox("Override Blender world", &rs.overrideBlenderWorld);
-            helpMarker("Use the procedural sky instead of Blender's world colour / HDRI.");
-        }
-        ImGui::Checkbox("Procedural sky", &rs.proceduralSky);
-        helpMarker("Physically based atmosphere (Rayleigh + Mie). Off = Blender's world colour as a uniform environment.");
-        if (rs.proceduralSky) ImGui::SliderFloat("Sky Strength", &rs.skyIntensity, 0.0f, 4.0f, "%.2f");
-        else if (manual) ImGui::ColorEdit3("World Color", &app.worldColor.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
-        ImGui::SliderFloat("Environment Light", &rs.iblIntensity, 0.0f, 4.0f, "%.2f");
-    }
-
-    if (ImGui::CollapsingHeader("Global Illumination", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Checkbox("Bounce light (voxel GI)", &rs.gi);
-        helpMarker("Light bounces between surfaces (colour bleeding) and enclosed areas get darker, from cone tracing a voxelized copy of the scene around the camera. No noise, no flicker.");
-        ImGui::Checkbox("Scene reflections (glossy)", &rs.giSpecular);
-        helpMarker("Reflections of other objects from the voxel volume, blurred by roughness. Falls back to the sky.");
-        ImGui::Checkbox("Screen-space reflections", &rs.ssr);
-        helpMarker("Sharp reflections of what is on screen. Needs temporal anti-aliasing.");
-        ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
-        ImGui::SliderFloat("GI Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
-        ImGui::SliderFloat("GI Range", &rs.giRange, 8.0f, 256.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-        helpMarker("Size of the voxel volume around the camera. Smaller = finer detail.");
-        ImGui::EndDisabled();
-        ImGui::BeginDisabled(!rs.ssr);
-        ImGui::SliderFloat("SSR max roughness", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
-        ImGui::EndDisabled();
-    }
-
-    if (ImGui::CollapsingHeader("Volumetric Fog", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Checkbox("Enabled##fog", &rs.fog);
-        helpMarker("Froxel volumetric fog lit by the sun and all lights, with shadows (light beams). Uses Blender Principled Volume boxes, or the manual fog below.");
-        ImGui::BeginDisabled(!rs.fog);
-        ImGui::SliderFloat("Density scale", &rs.fogDensityScale, 0.0f, 5.0f, "%.2f");
-        ImGui::SliderFloat("Fog distance", &rs.fogDistance, 20.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-        ImGui::Checkbox("Manual fog", &rs.manualFog);
-        if (rs.manualFog) {
-            ImGui::SliderFloat("Fog density", &rs.manualFogDensity, 0.0001f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
-            ImGui::ColorEdit3("Fog color", &rs.manualFogColor.x, ImGuiColorEditFlags_Float);
-        }
-        ImGui::EndDisabled();
-    }
-
-    if (ImGui::CollapsingHeader("Shadows", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Checkbox("Light shadows (point/spot/area)", &rs.localShadows);
-        ImGui::Checkbox("Sun shadows", &rs.shadows);
-        ImGui::BeginDisabled(!rs.shadows);
-        const char* res[] = {"1024", "2048", "4096"};
-        int ri = rs.shadowResolution >= 4096 ? 2 : rs.shadowResolution >= 2048 ? 1 : 0;
-        if (ImGui::Combo("Resolution", &ri, res, 3)) rs.shadowResolution = 1024u << ri;
-        ImGui::SliderFloat("Distance", &rs.shadowDistance, 10.0f, 1000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Softness", &rs.shadowSoftness, 0.5f, 4.0f, "%.2f");
-        ImGui::SliderFloat("Normal Bias", &rs.shadowBias, 0.0f, 4.0f, "%.2f");
-        ImGui::SliderFloat("Slope Bias", &rs.shadowSlopeBias, 0.0f, 6.0f, "%.2f");
-        ImGui::Checkbox("Cull caster backfaces", &rs.shadowSingleSided);
-        helpMarker("Faster. Correct for closed meshes; turn off if thin open surfaces (single planes) let light through.");
-        ImGui::Checkbox("Cache far cascades", &rs.shadowCache);
-        helpMarker("Far cascades refresh every 2nd / 4th frame. Big speed-up, invisible for static lighting.");
-        ImGui::SliderFloat("Cascade Split", &rs.cascadeLambda, 0.0f, 1.0f, "%.2f");
-        helpMarker("0 = even splits, 1 = logarithmic (more detail near the camera).");
-        ImGui::EndDisabled();
-    }
-
-    if (ImGui::CollapsingHeader("Ambient Occlusion", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Checkbox("Enabled##ao", &rs.ao);
-        ImGui::BeginDisabled(!rs.ao);
-        ImGui::SliderFloat("Radius", &rs.aoRadius, 0.05f, 5.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Strength", &rs.aoStrength, 0.0f, 3.0f, "%.2f");
-        ImGui::EndDisabled();
-    }
-
-    if (ImGui::CollapsingHeader("Post Processing", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Checkbox("Temporal anti-aliasing", &rs.taa);
-        ImGui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f");
-        ImGui::Checkbox("Bloom", &rs.bloom);
-        ImGui::BeginDisabled(!rs.bloom);
-        ImGui::SliderFloat("Bloom Intensity", &rs.bloomIntensity, 0.0f, 0.3f, "%.3f");
-        ImGui::EndDisabled();
-    }
-
-    if (ImGui::CollapsingHeader("Performance")) {
-        const char* pm[] = {"Mailbox (no tearing)", "V-Sync", "Uncapped"};
-        int cur = app.opt.present == VK_PRESENT_MODE_FIFO_KHR ? 1 : app.opt.present == VK_PRESENT_MODE_IMMEDIATE_KHR ? 2 : 0;
-        if (ImGui::Combo("Present", &cur, pm, 3)) {
-            const VkPresentModeKHR modes[] = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
-            app.opt.present = modes[cur];
-            app.swapchainDirty = true;
-        }
-        ImGui::Checkbox("Freeze culling", &rs.freezeCulling);
-        helpMarker("Keeps the current culling result; fly around to see what is not drawn.");
-        if (ImGui::BeginTable("timings", 2, ImGuiTableFlags_SizingStretchProp)) {
-            for (uint32_t i = 0; i < Renderer::kTimers - 1; i++) {
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(Renderer::kTimerNames[i]);
-                ImGui::TableNextColumn();
-                float ms = app.renderer.passMs[i];
-                char buf[32];
-                snprintf(buf, sizeof(buf), "%.2f ms", ms);
-                ImGui::ProgressBar(std::min(ms / std::max(app.renderer.gpuMs, 0.01f), 1.0f), ImVec2(-1, 0), buf);
-            }
-            ImGui::EndTable();
-        }
-    }
-
-    if (ImGui::CollapsingHeader("Scene", ImGuiTreeNodeFlags_DefaultOpen)) {
-        bool conn = app.bridge.connected();
-        ImVec2 p = ImGui::GetCursorScreenPos();
-        float r = ImGui::GetFontSize() * 0.28f;
-        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r + 2, p.y + ImGui::GetFontSize() * 0.55f), r,
-                                                    conn ? IM_COL32(80, 220, 120, 255) : IM_COL32(120, 125, 135, 255));
-        ImGui::Dummy(ImVec2(r * 2 + 6, 0));
-        ImGui::SameLine();
-        if (conn) ImGui::Text("Blender connected  (%.1f MB received)", app.bridge.bytesReceived() / 1e6);
-        if (conn && app.addonProtocol < kBridgeProtocol) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.3f, 1.0f));
-            ImGui::TextWrapped("Blender is running an outdated Blender RT add-on (protocol %u, need %u). "
-                               "Install the latest add-on and RESTART Blender: lights, fog and emission need it.",
-                               app.addonProtocol, kBridgeProtocol);
-            ImGui::PopStyleColor();
-        }
-        else ImGui::Text("Waiting for Blender on port %u", app.opt.port);
-        ImGui::Text("%zu meshes   %zu instances   %.2f M triangles", app.scene.meshCount(), app.scene.instanceCount(),
-                    app.scene.totalTriangles() / 1e6);
-        ImGui::Text("%zu textures   %.0f MB", app.textures.count(), app.textures.bytes() / 1048576.0);
-        if (app.currentLighting().hdriTexture >= 0) ImGui::TextColored(kAccent, "World: Blender HDRI");
-        if (app.scene.pendingBuilds() > 0) ImGui::TextColored(kAccent, "Building %d meshes...", app.scene.pendingBuilds());
-        ImGui::SliderInt("Test grid", &app.testGrid, 1, 64);
-        if (ImGui::Button("Load test scene")) app.requestTestScene = true;
-        ImGui::SameLine();
-        if (ImGui::Button("Clear")) app.requestClearScene = true;
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::SameLine(0, 0);
+    // ---- page content
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
+    ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.25f);
+    ImGui::TextUnformatted(kCategories[g_category].name);
+    ImGui::PopFont();
+    ImGui::PushItemWidth(-ImGui::GetFontSize() * 8.5f);
+    switch (g_category) {
+        case CAT_RENDER: renderPage(app); break;
+        case CAT_CAMERA: cameraPage(app); break;
+        case CAT_LIGHT: lightPage(app); break;
+        case CAT_GI: giPage(app); break;
+        case CAT_SHADOWS: shadowsPage(app); break;
+        case CAT_FOG: fogPage(app); break;
+        case CAT_EFFECTS: effectsPage(app); break;
+        case CAT_COLOR: colorPage(app); break;
+        case CAT_GEOMETRY: geometryPage(app); break;
+        case CAT_SCENE: scenePage(app); break;
+        case CAT_PERF: perfPage(app); break;
+        default: break;
     }
     ImGui::PopItemWidth();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
     ImGui::End();
+}
+
+void toasts(App& app) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    float now = (float)ImGui::GetTime();
+    float y = vp->WorkPos.y + vp->WorkSize.y - ImGui::GetFrameHeight() * 2.2f;
+    for (int i = (int)app.toasts.size() - 1; i >= 0; i--) {
+        float age = now - app.toasts[i].second;
+        if (age > 3.0f) continue;
+        float alpha = std::clamp(std::min(age * 6.0f, (3.0f - age) * 2.0f), 0.0f, 1.0f);
+        ImVec2 ts = ImGui::CalcTextSize(app.toasts[i].first.c_str());
+        ImVec2 pad(14, 8);
+        ImVec2 p1(vp->WorkPos.x + vp->WorkSize.x * 0.5f - ts.x * 0.5f - pad.x, y - ts.y - pad.y * 2);
+        ImVec2 p2(p1.x + ts.x + pad.x * 2, y);
+        ImDrawList* dl = ImGui::GetForegroundDrawList();
+        dl->AddRectFilled(p1, p2, IM_COL32(25, 28, 36, (int)(235 * alpha)), 8.0f);
+        dl->AddRect(p1, p2, IM_COL32(75, 143, 255, (int)(200 * alpha)), 8.0f, 0, 1.5f);
+        dl->AddText(ImVec2(p1.x + pad.x, p1.y + pad.y), IM_COL32(235, 238, 245, (int)(255 * alpha)), app.toasts[i].first.c_str());
+        y = p1.y - 6;
+    }
+    while (!app.toasts.empty() && now - app.toasts.front().second > 3.0f) app.toasts.erase(app.toasts.begin());
 }
 
 void statsOverlay(App& app, ImVec2 pos) {
@@ -429,6 +652,7 @@ void helpWindow(App& app) {
         row("N", "Toggle properties");
         row("Ctrl + Space", "Hide / show the whole UI");
         row("F11", "Fullscreen");
+        row("F12 / Shift+F12", "Screenshot (PNG) / with UI");
         ImGui::EndTable();
     }
     ImGui::End();
@@ -450,10 +674,18 @@ void init(App& app) {
     float scale = std::max(1.0f, xs);
     ImFont* font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
     if (!font) io.Fonts->AddFontDefault();
+    // Windows 11 / 10 icon fonts for the properties tabs (merged into the UI font).
+    ImFontConfig iconCfg;
+    iconCfg.MergeMode = true;
+    iconCfg.GlyphOffset = ImVec2(0, 3);
+    const char* iconFonts[] = {"C:/Windows/Fonts/SegoeIcons.ttf", "C:/Windows/Fonts/segmdl2.ttf"};
+    for (const char* f : iconFonts)
+        if (io.Fonts->AddFontFromFileTTF(f, 18.0f, &iconCfg)) break;
     ImGuiStyle& style = ImGui::GetStyle();
     style.FontSizeBase = 17.0f;
     style.FontScaleDpi = scale;
     applyTheme(scale);
+    if (const char* pg = getenv("BLENDER_RT_PAGE")) g_category = std::clamp(atoi(pg), 0, (int)CAT_COUNT - 1);  // for UI captures
 
     ImGui_ImplGlfw_InitForVulkan(app.window, true);
     g_swapFormat = app.ctx.swapFormat;
@@ -493,6 +725,22 @@ void build(App& app) {
         if (ImGui::BeginMainMenuBar()) {
             ImGui::TextColored(kAccent, "Blender RT");
             ImGui::Separator();
+            if (ImGui::BeginMenu("File")) {
+                if (ImGui::MenuItem("Screenshot", "F12")) app.screenshotRequest = 1;
+                if (ImGui::MenuItem("Screenshot with UI", "Shift+F12")) app.screenshotRequest = 2;
+                ImGui::Separator();
+                if (ImGui::MenuItem("Save settings")) { saveSettings(app, "blender_rt_settings.ini"); app.toast("Settings saved"); }
+                if (ImGui::MenuItem("Reset settings")) { resetSettings(app); app.toast("Settings reset"); }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Quit", "Ctrl+Q")) glfwSetWindowShouldClose(app.window, 1);
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Quality")) {
+                const char* names[] = {"Low", "Medium", "High", "Epic"};
+                for (int q = 0; q < 4; q++)
+                    if (ImGui::MenuItem(names[q])) { applyQualityPreset(app, q); app.toast(std::string("Quality: ") + names[q]); }
+                ImGui::EndMenu();
+            }
             if (ImGui::BeginMenu("View")) {
                 ImGui::MenuItem("Properties", "N", &app.showProperties);
                 ImGui::MenuItem("Statistics", nullptr, &app.showStats);
@@ -551,6 +799,7 @@ void build(App& app) {
 
         if (app.showProperties) propertiesPanel(app);
         if (app.showHelp) helpWindow(app);
+        toasts(app);
         float menuH = ImGui::GetFrameHeight();
         if (app.showStats) statsOverlay(app, ImVec2(vp->WorkPos.x + 12, vp->WorkPos.y + 12));
         if (app.showGizmo) {

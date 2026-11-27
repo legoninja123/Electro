@@ -1,5 +1,6 @@
 #include "app.h"
 #include "gui.h"
+#include "settings.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -7,6 +8,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
+#include <filesystem>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -41,6 +44,11 @@ CameraInput App::currentCamera() const {
         c.fovY = blenderOrtho ? camera.fovY : blenderFov;
         c.orthoHalfHeight = blenderFov;  // for ortho views Blender sends the half height here
         c.nearZ = std::max(blenderNear, 0.001f);
+        c.hasDof = blenderHasDof;
+        c.dofFocusDistance = blenderDof[0];
+        c.dofFStop = blenderDof[1];
+        c.lensMM = blenderDof[2];
+        c.sensorMM = blenderDof[3];
     } else {
         c.view = camera.view();
         c.fovY = camera.fovY;
@@ -50,6 +58,8 @@ CameraInput App::currentCamera() const {
     }
     return c;
 }
+
+void App::toast(const std::string& text) { toasts.push_back({text, (float)glfwGetTime()}); }
 
 void App::frameAll() {
     glm::vec3 c;
@@ -137,6 +147,17 @@ static void handleMessage(App& app, BridgeMessage& m) {
             }
             break;
         }
+        case MSG_VIEW: {
+            uint32_t vt = r.get<uint32_t>(), look = r.get<uint32_t>();
+            float exposure = r.get<float>();
+            if (r.ok) {
+                app.blenderHasView = true;
+                app.blenderViewTransform = vt;
+                app.blenderLook = look;
+                app.blenderExposure = exposure;
+            }
+            break;
+        }
         case MSG_LIGHTS: {
             uint32_t n = r.get<uint32_t>();
             std::vector<LocalLight> lights;
@@ -216,6 +237,10 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 r.read(&app.blenderPivot, 12);
                 app.blenderDistance = r.get<float>();
             }
+            if (r.left >= 20) {  // protocol 5: camera depth of field
+                app.blenderHasDof = r.get<uint32_t>() != 0;
+                r.read(app.blenderDof, 16);
+            }
             app.hasBlenderCamera = true;
             if (app.followBlender) {
                 app.camera.setFromView(view, app.blenderPivot, app.blenderDistance, app.blenderOrtho);
@@ -243,7 +268,7 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 app.blenderLighting.hdriStrength = r.get<float>();
                 app.blenderLighting.hdriRotation = r.get<float>();
             }
-            app.settings.exposure = exposure;
+            if (!app.blenderHasView) app.settings.exposure = exposure;
             app.blenderHasLighting = true;
             break;
         }
@@ -307,6 +332,7 @@ static void keyCallback(GLFWwindow* w, int key, int, int action, int mods) {
     }
     if (key == GLFW_KEY_SPACE && ctrl) { a.showUi = !a.showUi; return; }
     if (key == GLFW_KEY_F11) { toggleFullscreen(a); return; }
+    if (key == GLFW_KEY_F12) { a.screenshotRequest = shift ? 2 : 1; return; }
     if (gui::wantKeyboard()) return;
 
     if (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_9) { numpad(a, key - GLFW_KEY_KP_0, ctrl); return; }
@@ -435,38 +461,14 @@ static Options parseArgs(int argc, char** argv) {
 int main(int argc, char** argv) {
     App app;
     app.opt = parseArgs(argc, argv);
-    app.settings.taa = app.opt.taa;
+    // Saved settings from the last session (not for automated captures, which must start from defaults).
+    if (app.opt.capture.empty()) loadSettings(app, "blender_rt_settings.ini");
+    if (!app.opt.taa) app.settings.taa = false;
     app.settings.debugMode = (uint32_t)app.opt.debugMode;
-    for (const std::string& kv : app.opt.sets) {  // --set name=value (testing / scripting)
+    for (const std::string& kv : app.opt.sets) {  // --set name=value[,value...] (testing / scripting)
         size_t eq = kv.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = kv.substr(0, eq);
-        float v = (float)atof(kv.c_str() + eq + 1);
-        RenderSettings& r = app.settings;
-        if (k == "sharpen") r.sharpen = v;
-        else if (k == "bloom") r.bloom = v != 0.0f;
-        else if (k == "ao") r.ao = v != 0.0f;
-        else if (k == "shadows") r.shadows = v != 0.0f;
-        else if (k == "taa") r.taa = v != 0.0f;
-        else if (k == "exposure") r.exposure = v;
-        else if (k == "sky") r.skyIntensity = v;
-        else if (k == "ibl") r.iblIntensity = v;
-        else if (k == "sun") app.sunStrength = v;
-        else if (k == "elevation") app.sunElevation = v;
-        else if (k == "azimuth") app.sunAzimuth = v;
-        else if (k == "lod") r.lod = v != 0.0f;
-        else if (k == "lodpx") r.lodPixels = v;
-        else if (k == "occlusion") r.occlusionCulling = v != 0.0f;
-        else if (k == "shadowcache") r.shadowCache = v != 0.0f;
-        else if (k == "gi") r.gi = v != 0.0f;
-        else if (k == "gispec") r.giSpecular = v != 0.0f;
-        else if (k == "ssr") r.ssr = v != 0.0f;
-        else if (k == "giint") r.giIntensity = v;
-        else if (k == "girange") r.giRange = v;
-        else if (k == "fog") r.fog = v != 0.0f;
-        else if (k == "fogdensity") r.fogDensityScale = v;
-        else if (k == "manualfog") r.manualFog = v != 0.0f;
-        else if (k == "localshadows") r.localShadows = v != 0.0f;
+        if (eq == std::string::npos || !applySetting(app, kv.substr(0, eq), kv.substr(eq + 1)))
+            fprintf(stderr, "Unknown setting: %s\n", kv.c_str());
     }
     app.showUi = app.opt.ui;
     app.testGrid = app.opt.grid;
@@ -552,10 +554,28 @@ int main(int argc, char** argv) {
             framedTestScene = true;
         }
 
+        if (app.settings.useBlenderColor && app.blenderHasView && app.bridge.connected()) {
+            app.settings.viewTransform = app.blenderViewTransform;
+            app.settings.look = app.blenderLook;
+            app.settings.exposure = app.blenderExposure;
+        }
+        app.renderer.frameDt = dt;
+        if (app.screenshotRequest) {
+            std::filesystem::create_directories("screenshots");
+            char name[128];
+            time_t now = time(nullptr);
+            strftime(name, sizeof(name), "screenshots/BlenderRT_%Y%m%d_%H%M%S.png", localtime(&now));
+            app.renderer.requestScreenshot(name, app.screenshotRequest == 2);
+            app.screenshotRequest = 0;
+        }
         CameraInput cam = app.currentCamera();
         LightingInput light = app.currentLighting();
         bool ok = app.renderer.drawFrame(app.scene, cam, light, app.settings,
                                          [&](VkCommandBuffer cmd) { gui::render(cmd); });
+        {
+            std::string shot = app.renderer.takeScreenshotResult();
+            if (!shot.empty()) app.toast("Saved " + shot);
+        }
         cpuAccum += std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - cpuStart).count();
         frameIndex++;
         if (!ok) app.swapchainDirty = true;
@@ -596,6 +616,7 @@ int main(int argc, char** argv) {
     }
 
     vkDeviceWaitIdle(app.ctx.device);
+    if (app.opt.capture.empty()) saveSettings(app, "blender_rt_settings.ini");
     app.bridge.stop();
     gui::shutdown();
     app.scene.destroy();

@@ -44,11 +44,30 @@ struct TaaPush {
     float pad;
 };
 struct TonemapPush {
-    float exposure;
-    float sharpen;
-    float bloomIntensity;
-    uint32_t raw;
+    VkDeviceAddress post, exposure;
 };
+struct HistogramPush {
+    VkDeviceAddress post, exposure, histogram;
+};
+struct PostPassPush {
+    VkDeviceAddress frame, post;
+    uint32_t mode;
+    uint32_t pad;
+};
+
+// Unity-style white balance: temperature / tint (-100..100) -> LMS channel gains.
+static glm::vec3 whiteBalance(float temperature, float tint) {
+    float t1 = temperature / 65.0f, t2 = tint / 65.0f;
+    float x = 0.31271f - t1 * (t1 < 0.0f ? 0.1f : 0.05f);
+    float y = 2.87f * x - 3.0f * x * x - 0.27509507f + t2 * 0.05f;
+    auto xyToLMS = [](float x, float y) {
+        float X = x / y, Y = 1.0f, Z = (1.0f - x - y) / y;
+        return glm::vec3(0.7328f * X + 0.4296f * Y - 0.1624f * Z, -0.7036f * X + 1.6975f * Y + 0.0061f * Z,
+                         0.0030f * X + 0.0136f * Y + 0.9834f * Z);
+    };
+    glm::vec3 w1(0.949237f, 1.03542f, 1.08728f);
+    return w1 / xyToLMS(x, y);
+}
 struct SkyPush {
     glm::vec3 sunDir;
     float sunIntensity;
@@ -211,7 +230,7 @@ void Renderer::dispatch(VkCommandBuffer cmd, ComputePass& p, std::initializer_li
         i++;
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-    ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, i, writes);
+    if (i > 0) ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, i, writes);
     if (pushSize) vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, push);
     vkCmdDispatch(cmd, x, y, z);
 }
@@ -261,12 +280,22 @@ void Renderer::init(VkContext* c, TextureManager* t) {
         s.statsReadback = ctx->createBuffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemType::Readback);
         s.lights = ctx->createBuffer(sizeof(GpuLight) * kMaxLights, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
         s.shadowViews = ctx->createBuffer(sizeof(GpuShadowView) * kShadowTiles, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
+        s.postData = ctx->createBuffer(sizeof(GpuPostData), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
         VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qci.queryCount = kTimers;
         VK_CHECK(vkCreateQueryPool(dev, &qci, nullptr, &s.queries));
         vkResetQueryPool(dev, s.queries, 0, kTimers);
     }
+    exposureBuf = ctx->createBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemType::GpuOnly);
+    histogramBuf = ctx->createBuffer(256 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     MemType::GpuOnly);
+    exposureReadback = ctx->createBuffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemType::Readback);
+    ctx->immediateSubmit([&](VkCommandBuffer cmd) {
+        vkCmdFillBuffer(cmd, exposureBuf.buffer, 0, VK_WHOLE_SIZE, 0);
+        vkCmdFillBuffer(cmd, histogramBuf.buffer, 0, VK_WHOLE_SIZE, 0);
+    });
     stats = ctx->createBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                               MemType::GpuOnly);
@@ -510,6 +539,10 @@ void Renderer::createPipelines() {
     aoPass = makeCompute("ao.comp.spv", {S, S, I}, sizeof(FramePush));
     aoBlurPass = makeCompute("ao_blur.comp.spv", {S, S, S, I}, sizeof(FramePush));
     taaPass = makeCompute("taa.comp.spv", {S, S, S, S, I}, sizeof(TaaPush));
+    histogramPass = makeCompute("exposure_histogram.comp.spv", {S}, sizeof(HistogramPush));
+    adaptPass = makeCompute("exposure_adapt.comp.spv", {}, sizeof(HistogramPush));
+    dofPass = makeCompute("dof.comp.spv", {S, S, S, I}, sizeof(PostPassPush));
+    motionBlurPass = makeCompute("motion_blur.comp.spv", {S, S, S, I}, sizeof(PostPassPush));
     skyPass = makeCompute("sky.comp.spv", {I, S}, sizeof(SkyPush));
     prefilterPass = makeCompute("prefilter.comp.spv", {S, I}, sizeof(PrefilterPush));
     irradiancePass = makeCompute("irradiance.comp.spv", {S, I}, sizeof(IrradiancePush));
@@ -590,6 +623,9 @@ void Renderer::createTargets() {
     depth = ctx->createImage(kDepthFormat, e, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                              VK_IMAGE_ASPECT_DEPTH_BIT);
     hdr = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    for (auto& pi : post) pi = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    for (auto& d : dofHalf)
+        d = ctx->createImage(kHdrFormat, {std::max(1u, e.width / 2), std::max(1u, e.height / 2)}, st, VK_IMAGE_ASPECT_COLOR_BIT);
     auto prevPow2 = [](uint32_t v) { uint32_t r = 1; while (r * 2 <= v) r *= 2; return r; };
     hzbSize = {prevPow2(e.width), prevPow2(e.height)};
     uint32_t hzbMips = 1;
@@ -613,7 +649,8 @@ void Renderer::createTargets() {
 
     // Compute-written images live in GENERAL for their whole life.
     ctx->immediateSubmit([&](VkCommandBuffer cmd) {
-        for (VkImage img : {hdr.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image})
+        for (VkImage img : {hdr.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
+                            post[0].image, post[1].image, dofHalf[0].image, dofHalf[1].image})
             imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
@@ -628,7 +665,8 @@ void Renderer::createTargets() {
 }
 
 void Renderer::destroyTargets() {
-    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb})
+    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
+                       &post[0], &post[1], &dofHalf[0], &dofHalf[1]})
         ctx->destroyImage(*img);
     for (auto v : hzbMipViews) vkDestroyImageView(ctx->device, v, nullptr);
     hzbMipViews.clear();
@@ -720,12 +758,16 @@ void Renderer::destroy() {
         ctx->destroyBuffer(s.statsReadback);
         ctx->destroyBuffer(s.lights);
         ctx->destroyBuffer(s.shadowViews);
+        ctx->destroyBuffer(s.postData);
     }
     for (auto s : renderDone) vkDestroySemaphore(dev, s, nullptr);
     ctx->destroyBuffer(stats);
+    ctx->destroyBuffer(exposureBuf);
+    ctx->destroyBuffer(histogramBuf);
+    ctx->destroyBuffer(exposureReadback);
     ctx->destroyBuffer(visibility);
     vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
-    for (ComputePass* p : {&fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    for (ComputePass* p : {&histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
@@ -881,6 +923,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             gpuMs = (float)((ts[kTimers - 1] - ts[0]) * period);
             for (uint32_t i = 0; i + 1 < kTimers; i++) passMs[i] = (float)((ts[i + 1] - ts[i]) * period);
         }
+        ctx->invalidate(exposureReadback);
+        currentEV = *(const float*)exposureReadback.mapped;
         ctx->invalidate(fs.statsReadback);
         const uint32_t* s = (const uint32_t*)fs.statsReadback.mapped;
         visibleMeshlets = s[0];
@@ -1499,9 +1543,104 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     stamp(9);
 
-    // ---- 6. bloom
     bool lit = rs.debugMode == DEBUG_LIT || rs.debugMode == DEBUG_LIGHTING || rs.debugMode == DEBUG_CASCADES;
+    // ---- post data for this frame
+    GpuPostData pd{};
+    {
+        bool useCamDof = rs.dofFromBlender && cam.hasDof;
+        float sensor = useCamDof ? cam.sensorMM : 36.0f;
+        float aspect = w / h;
+        float focal = useCamDof ? cam.lensMM / 1000.0f
+                                : (sensor / 1000.0f) * 0.5f / std::tan(std::atan(std::tan(cam.fovY * 0.5f) * aspect));
+        pd.exposureMul = fd.exposure;
+        pd.autoExposure = rs.autoExposure ? 1u : 0u;
+        pd.exposureComp = rs.exposure + rs.exposureCompensation;
+        pd.sharpen = lit ? rs.sharpen : 0.0f;
+        pd.bloomIntensity = (rs.bloom && lit) ? rs.bloomIntensity : 0.0f;
+        pd.lensDirt = rs.lensDirt;
+        pd.viewTransform = rs.viewTransform;
+        pd.look = rs.look;
+        pd.bloomTint = rs.bloomTint;
+        pd.contrast = rs.contrast;
+        pd.saturation = rs.saturation;
+        pd.vignette = rs.vignette;
+        pd.chromatic = rs.chromaticAberration;
+        pd.grain = rs.filmGrain;
+        pd.wbCoeffs = whiteBalance(rs.temperature, rs.tint);
+        pd.frameIndex = (uint32_t)frameIndex;
+        pd.lift = glm::vec4(glm::vec3(rs.lift), rs.lift.w);
+        pd.gammaG = rs.gammaGrade;
+        pd.gain = rs.gain;
+        pd.aeMinEV = rs.aeMinEV;
+        pd.aeMaxEV = rs.aeMaxEV;
+        pd.aeSpeedUp = rs.aeSpeedUp;
+        pd.aeSpeedDown = rs.aeSpeedDown;
+        pd.aeLowPct = 0.1f;
+        pd.aeHighPct = 0.9f;
+        pd.dt = std::clamp(frameDt, 0.0f, 0.25f);
+        pd.raw = (!lit && rs.debugMode != DEBUG_MESHLETS) ? 1u : 0u;
+        pd.focusDistance = useCamDof ? cam.dofFocusDistance : rs.dofFocusDistance;
+        pd.fstop = useCamDof ? cam.dofFStop : rs.dofFStop;
+        pd.focalLength = std::max(focal, 0.001f);
+        pd.sensorWidth = sensor;
+        pd.maxCoc = rs.dofMaxRadius * (h / 1080.0f);
+        pd.dof = (rs.dof || useCamDof) && lit && !cam.ortho ? 1u : 0u;
+        pd.autoFocus = rs.dofAutoFocus ? 1u : 0u;
+        pd.znear = cam.nearZ;
+        pd.shutter = rs.motionBlurShutter;
+        pd.motionBlur = rs.motionBlur && lit ? 1u : 0u;
+        pd.resolution = {w, h};
+        memcpy(fs.postData.mapped, &pd, sizeof(pd));
+        ctx->flush(fs.postData);
+    }
+    uint32_t postIndex = 0;
+    if (pd.dof) {
+        PostPassPush pp{fs.frameData.address, fs.postData.address, 0u, 0u};
+        uint32_t hw = dofHalf[0].extent.width, hh = dofHalf[0].extent.height;
+        dispatch(cmd, dofPass, {{pointSampler, finalImage->view, GEN}, {pointSampler, depth.view, RO},
+                                {linearSampler, dofHalf[1].view, GEN}, {VK_NULL_HANDLE, dofHalf[0].view, GEN}},
+                 &pp, sizeof(pp), (hw + 7) / 8, (hh + 7) / 8);
+        computeToCompute(cmd);
+        pp.mode = 1u;
+        dispatch(cmd, dofPass, {{pointSampler, finalImage->view, GEN}, {pointSampler, depth.view, RO},
+                                {pointSampler, dofHalf[0].view, GEN}, {VK_NULL_HANDLE, dofHalf[1].view, GEN}},
+                 &pp, sizeof(pp), (hw + 7) / 8, (hh + 7) / 8);
+        computeToCompute(cmd);
+        pp.mode = 2u;
+        dispatch(cmd, dofPass, {{pointSampler, finalImage->view, GEN}, {pointSampler, depth.view, RO},
+                                {linearSampler, dofHalf[1].view, GEN}, {VK_NULL_HANDLE, post[postIndex].view, GEN}},
+                 &pp, sizeof(pp), gx, gy);
+        computeToCompute(cmd);
+        finalImage = &post[postIndex];
+        postIndex ^= 1;
+    }
+    if (pd.motionBlur) {
+        PostPassPush pp{fs.frameData.address, fs.postData.address, 0u, 0u};
+        dispatch(cmd, motionBlurPass, {{pointSampler, finalImage->view, GEN}, {pointSampler, velocity.view, RO},
+                                       {pointSampler, depth.view, RO}, {VK_NULL_HANDLE, post[postIndex].view, GEN}},
+                 &pp, sizeof(pp), gx, gy);
+        computeToCompute(cmd);
+        finalImage = &post[postIndex];
+        postIndex ^= 1;
+    }
+    stamp(10);
+
+    // ---- 6. bloom
     bool doBloom = rs.bloom && lit;
+    // ---- eye adaptation: histogram of the final HDR image, then smooth adaptation
+    if (rs.autoExposure && lit) {
+        HistogramPush hp{fs.postData.address, exposureBuf.address, histogramBuf.address};
+        dispatch(cmd, histogramPass, {{pointSampler, finalImage->view, GEN}}, &hp, sizeof(hp), (ext.width / 2 + 15) / 16,
+                 (ext.height / 2 + 15) / 16);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        dispatch(cmd, adaptPass, {}, &hp, sizeof(hp), 1, 1);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferCopy ec{0, 0, 16};
+        vkCmdCopyBuffer(cmd, exposureBuf.buffer, exposureReadback.buffer, 1, &ec);
+    }
     if (doBloom) {
         uint32_t mips = (uint32_t)bloomMipViews.size();
         for (uint32_t m = 0; m < mips; m++) {
@@ -1527,7 +1666,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    stamp(10);
+    stamp(11);
 
     // ---- 7. tonemap + UI into the swapchain
     VkImage swapImage = ctx->swapImages[imageIndex];
@@ -1561,15 +1700,16 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             wr[i].pImageInfo = &ii[i];
         }
         ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemapLayout, 0, 2, wr);
-        bool raw = !lit && rs.debugMode != DEBUG_MESHLETS;
-        TonemapPush tp{fd.exposure, lit ? rs.sharpen : 0.0f, doBloom ? rs.bloomIntensity : 0.0f, raw ? 1u : 0u};
+        TonemapPush tp{fs.postData.address, exposureBuf.address};
         vkCmdPushConstants(cmd, tonemapLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(tp), &tp);
         vkCmdDraw(cmd, 3, 1, 0, 0);
-        if (drawUi) drawUi(cmd);
+        bool shotWithoutUi = !screenshotPath.empty() && !screenshotUi;
+        if (drawUi && !shotWithoutUi) drawUi(cmd);
         vkCmdEndRendering(cmd);
     }
 
-    bool capturing = !capturePath.empty() && !captured;
+    bool screenshot = !screenshotPath.empty();
+    bool capturing = (!capturePath.empty() && !captured) || screenshot;
     if (capturing) {
         imageBarrier(cmd, swapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -1587,7 +1727,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
-    stamp(11);
+    stamp(12);
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     // ---- submit + present
@@ -1619,7 +1759,13 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
 
     if (capturing) {
         VK_CHECK(vkWaitForFences(dev, 1, &fs.fence, VK_TRUE, UINT64_MAX));
-        writeCapture(ext.width, ext.height);
+        if (screenshot) {
+            writeImage(screenshotPath, ext.width, ext.height);
+            screenshotResult = screenshotPath;
+            screenshotPath.clear();
+        } else {
+            writeCapture(ext.width, ext.height);
+        }
     }
 
     prevViewProj = viewProj;
@@ -1628,6 +1774,79 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) return false;
     if (pr != VK_SUCCESS) VK_CHECK(pr);
     return true;
+}
+
+// Minimal PNG writer (stored deflate blocks; no external dependency).
+static uint32_t crc32Of(const uint8_t* d, size_t n, uint32_t c = 0xFFFFFFFFu) {
+    static uint32_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; k++) v = (v & 1) ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+            table[i] = v;
+        }
+        init = true;
+    }
+    for (size_t i = 0; i < n; i++) c = table[(c ^ d[i]) & 0xFF] ^ (c >> 8);
+    return c;
+}
+static void writePng(const std::string& path, const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h) {
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t)(w * 3 + 1) * h);
+    for (uint32_t y = 0; y < h; y++) {
+        raw.push_back(0);
+        raw.insert(raw.end(), rgb.begin() + (size_t)y * w * 3, rgb.begin() + (size_t)(y + 1) * w * 3);
+    }
+    std::vector<uint8_t> z = {0x78, 0x01};
+    for (size_t off = 0; off < raw.size(); off += 65535) {
+        size_t n = std::min<size_t>(65535, raw.size() - off);
+        z.push_back(off + n == raw.size() ? 1 : 0);
+        z.push_back(n & 0xFF); z.push_back(n >> 8); z.push_back(~n & 0xFF); z.push_back((~n >> 8) & 0xFF);
+        z.insert(z.end(), raw.begin() + off, raw.begin() + off + n);
+    }
+    uint32_t a = 1, b = 0;
+    for (uint8_t v : raw) { a = (a + v) % 65521; b = (b + a) % 65521; }
+    uint32_t adler = (b << 16) | a;
+    for (int i = 3; i >= 0; i--) z.push_back((adler >> (i * 8)) & 0xFF);
+    std::ofstream f(path, std::ios::binary);
+    auto be32 = [&](uint32_t v) { uint8_t q[4] = {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)}; f.write((char*)q, 4); };
+    auto chunk = [&](const char* type, const std::vector<uint8_t>& data) {
+        be32((uint32_t)data.size());
+        std::vector<uint8_t> td(type, type + 4);
+        td.insert(td.end(), data.begin(), data.end());
+        f.write((const char*)td.data(), td.size());
+        be32(crc32Of(td.data(), td.size()) ^ 0xFFFFFFFFu);
+    };
+    const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    f.write((const char*)sig, 8);
+    std::vector<uint8_t> ihdr = {uint8_t(w >> 24), uint8_t(w >> 16), uint8_t(w >> 8), uint8_t(w),
+                                 uint8_t(h >> 24), uint8_t(h >> 16), uint8_t(h >> 8), uint8_t(h), 8, 2, 0, 0, 0};
+    chunk("IHDR", ihdr);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+}
+
+void Renderer::writeImage(const std::string& path, uint32_t width, uint32_t height) {
+    if (path.size() > 4 && path.substr(path.size() - 4) == ".bmp") {
+        std::string keep = capturePath;
+        capturePath = path;
+        bool wasCaptured = captured;
+        writeCapture(width, height);
+        captured = wasCaptured;
+        capturePath = keep;
+        return;
+    }
+    ctx->invalidate(captureBuffer);
+    const uint8_t* src = (const uint8_t*)captureBuffer.mapped;
+    bool rgba = ctx->swapFormat == VK_FORMAT_R8G8B8A8_SRGB || ctx->swapFormat == VK_FORMAT_R8G8B8A8_UNORM;
+    std::vector<uint8_t> rgb((size_t)width * height * 3);
+    for (size_t i = 0; i < (size_t)width * height; i++) {
+        rgb[i * 3 + 0] = rgba ? src[i * 4 + 0] : src[i * 4 + 2];
+        rgb[i * 3 + 1] = src[i * 4 + 1];
+        rgb[i * 3 + 2] = rgba ? src[i * 4 + 2] : src[i * 4 + 0];
+    }
+    writePng(path, rgb, width, height);
 }
 
 void Renderer::writeCapture(uint32_t width, uint32_t height) {

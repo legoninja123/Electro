@@ -66,6 +66,11 @@ struct App {
     glm::vec3 blenderPivot{0.0f};
     float blenderDistance = 10.0f;
     bool bridgeHasScene = false;
+    bool blenderHasDof = false;
+    float blenderDof[4] = {10.0f, 2.8f, 50.0f, 36.0f};  // focus distance, f-stop, lens mm, sensor mm
+    bool blenderHasView = false;
+    uint32_t blenderViewTransform = 0, blenderLook = 0;
+    float blenderExposure = 0.0f;
     uint32_t addonProtocol = 0;  // 0 = add-on too old to announce itself
 
     // Input
@@ -88,6 +93,9 @@ struct App {
     bool requestTestScene = false;
     bool requestClearScene = false;
     bool swapchainDirty = false;
+    int screenshotRequest = 0;  // 1 = without UI, 2 = with UI
+    std::vector<std::pair<std::string, float>> toasts;
+    void toast(const std::string& text);
     uint64_t frameCounter = 0;
 
     LightingInput currentLighting() const;

@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "post.glsl"
+
+// Eye adaptation: average log luminance between two percentiles of the histogram, then move the
+// exposure towards it smoothly (faster when it gets brighter, slower when it gets darker).
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform Push { PostRef post; ExposureRef exposure; HistogramRef hist; } pcs;
+
+shared uint sBins[256];
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    sBins[i] = i == 0u ? 0u : pcs.hist.bins[i];
+    pcs.hist.bins[i] = 0u;  // ready for the next frame
+    barrier();
+    if (i != 0u) return;
+    PostData p = pcs.post.p;
+    uint total = 0u;
+    for (uint b = 1u; b < 256u; b++) total += sBins[b];
+    if (total == 0u) return;
+    float lo = float(total) * p.aeLowPct, hi = float(total) * p.aeHighPct;
+    float acc = 0.0, sum = 0.0, weight = 0.0;
+    for (uint b = 1u; b < 256u; b++) {
+        float c = float(sBins[b]);
+        float take = clamp(min(acc + c, hi) - max(acc, lo), 0.0, c);
+        float logL = kHistMinLog + (float(b) - 0.5) / 254.0 * (kHistMaxLog - kHistMinLog);
+        sum += take * logL;
+        weight += take;
+        acc += c;
+    }
+    float avgLog = weight > 0.0 ? sum / weight : -3.0;
+    float target = clamp(log2(0.18) - avgLog, p.aeMinEV, p.aeMaxEV);  // map the average to mid grey
+    ExposureState s = pcs.exposure.s;
+    if (s.initialized == 0u) {
+        s.ev = target;
+        s.initialized = 1u;
+    } else {
+        float speed = target > s.ev ? p.aeSpeedDown : p.aeSpeedUp;  // raising exposure = scene got darker
+        s.ev += (target - s.ev) * (1.0 - exp(-p.dt * speed));
+    }
+    s.avgLum = exp2(avgLog);
+    pcs.exposure.s = s;
+}

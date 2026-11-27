@@ -15,7 +15,9 @@ import numpy as np
 from mathutils import Vector
 
 MAGIC = 0x31545242  # "BRT1"
-PROTOCOL_VERSION = 4  # bump whenever the renderer needs a newer add-on
+PROTOCOL_VERSION = 5  # bump whenever the renderer needs a newer add-on
+MSG_VIEW = 12
+VIEW_TRANSFORMS = {"AgX": 0, "Filmic": 1, "Standard": 2, "Khronos PBR Neutral": 3}
 MSG_HELLO = 1
 MSG_MESH = 2
 MSG_REMOVE_MESH = 3
@@ -334,8 +336,24 @@ def _view_camera(context_wm):
         fov_or_half = 1.0 / wm[1][1] if wm[1][1] != 0 else 10.0  # orthographic half height
     else:
         fov_or_half = 2.0 * math.atan(1.0 / wm[1][1]) if wm[1][1] != 0 else 0.8
+    dof = (0, 10.0, 2.8, 50.0, 36.0)
+    scene = bpy.context.scene
+    if r3d.view_perspective == "CAMERA" and scene.camera is not None and scene.camera.type == "CAMERA":
+        dof = _camera_dof(scene.camera)  # Blender only shows camera DOF when looking through the camera
     return (r3d.view_matrix.copy(), fov_or_half, space.clip_start, ortho,
-            tuple(r3d.view_location), r3d.view_distance)
+            tuple(r3d.view_location), r3d.view_distance, dof)
+
+
+def _camera_dof(cam_ob):
+    """(enabled, focus distance m, f-stop, lens mm, sensor width mm) of a camera object."""
+    cam = cam_ob.data
+    d = cam.dof
+    focus = d.focus_distance
+    if d.focus_object is not None:
+        fwd = (cam_ob.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        focus = max((d.focus_object.matrix_world.translation - cam_ob.matrix_world.translation).dot(fwd), 0.01)
+    sensor = cam.sensor_width if cam.sensor_fit != "VERTICAL" else cam.sensor_height
+    return (1 if d.use_dof else 0, focus, d.aperture_fstop, cam.lens, sensor)
 
 
 def _object_camera(scene, cam_ob):
@@ -359,7 +377,7 @@ def _object_camera(scene, cam_ob):
     mw = cam_ob.matrix_world
     forward = -(mw.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
     pivot = tuple(mw.translation + forward * 10.0)
-    return mw.inverted(), fov_or_half, cam.clip_start, ortho, pivot, 10.0
+    return mw.inverted(), fov_or_half, cam.clip_start, ortho, pivot, 10.0, _camera_dof(cam_ob)
 
 
 def _matrix_bytes(m):
@@ -522,10 +540,11 @@ class Bridge:
         self.object_parts[key] = new_parts
 
     # ---- camera + lighting
-    def send_camera(self, view, fov_or_half, clip_start, ortho, pivot=(0.0, 0.0, 0.0), distance=10.0):
+    def send_camera(self, view, fov_or_half, clip_start, ortho, pivot=(0.0, 0.0, 0.0), distance=10.0,
+                    dof=(0, 10.0, 2.8, 50.0, 36.0)):
         # fov_or_half: vertical FOV in radians, or the orthographic half height when ortho.
         payload = _matrix_bytes(view) + struct.pack(
-            "<ffI3ff", fov_or_half, clip_start, 1 if ortho else 0, *pivot, distance)
+            "<ffI3ffIffff", fov_or_half, clip_start, 1 if ortho else 0, *pivot, distance, *dof)
         if payload != self.last_camera:
             self.last_camera = payload
             self.sender.send(MSG_CAMERA, payload)
@@ -566,6 +585,16 @@ class Bridge:
                 hi = [max(c[i] for c in corners) for i in range(3)]
                 density, color, aniso = vp
                 fogs.append(struct.pack("<3f3ff3ff", *lo, *hi, density, *color, aniso))
+        vs = scene.view_settings
+        look = vs.look.lower()
+        look_id = 0
+        for key, value in (("punchy", 1), ("golden", 2), ("greyscale", 3), ("very high", 4), ("medium high", 6),
+                           ("high", 5), ("medium low", 7), ("very low", 9), ("low", 8)):
+            if key in look:
+                look_id = value
+                break
+        self.sender.send(MSG_VIEW, struct.pack("<IIff", VIEW_TRANSFORMS.get(vs.view_transform, 0), look_id,
+                                               vs.exposure, vs.gamma))
         self.sender.send(MSG_LIGHTS, struct.pack("<I", len(lights)), *lights)
         self.sender.send(MSG_FOG, struct.pack("<I", len(fogs)), *fogs)
         ambient = (0.05, 0.05, 0.05)

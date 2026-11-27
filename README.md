@@ -21,9 +21,10 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | HDRI worlds | Blender Environment Texture (+ strength, Mapping Z rotation) baked into IBL and GI, sharp equirect background |
 | Sky & reflections | Physically based Rayleigh/Mie atmosphere baked to a cubemap, GGX-prefiltered specular IBL + irradiance, horizon & specular occlusion, sun disk |
 | Ambient occlusion | Horizon-based AO with interleaved pattern + matching depth/normal-aware blur (stable, no temporal noise) |
-| Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up), AgX view transform, halo-free sharpening, dither |
+| Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up) with tint and lens dirt, histogram auto exposure (eye adaptation), depth of field (half-res bokeh gather, Blender camera DOF sync or auto focus), camera motion blur, halo-free sharpening, dither |
+| Color | AgX (+ Blender looks), Filmic, Standard, Khronos PBR Neutral; synced from Blender's color management; white balance, contrast, saturation, lift/gamma/gain, vignette, chromatic aberration, film grain |
 | Viewport | Blender navigation (MMB orbit, Shift pan, Ctrl/wheel zoom, numpad views, auto perspective, smooth view, walk mode), clickable axis gizmo |
-| UI | Dear ImGui with custom dark theme, docking, properties panel, frame-time graph, per-pass GPU timings, debug views |
+| UI | Dear ImGui dark theme, Blender-style properties editor with icon tabs (Render, Camera, Light, GI, Shadows, Fog, Effects, Color, Geometry, Scene, Performance), Low/Medium/High/Epic presets, settings saved to `blender_rt_settings.ini`, PNG screenshots, toasts, frame-time graph, per-pass GPU timings, debug views |
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
 Roadmap: GI clipmaps (fine near, coarse far) + multi-bounce, half-resolution GI with bilateral upsample, cluster hierarchy (BVH) traversal,
@@ -78,13 +79,14 @@ Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--n
 | N | Properties panel |
 | Ctrl + Space | Hide/show UI |
 | F11 | Fullscreen |
+| F12 / Shift + F12 | Screenshot to `screenshots/` (PNG) / including the UI |
 
-Laptop options in the Viewport panel: Emulate 3 button mouse (Alt + LMB), Emulate numpad (top-row digits).
+Laptop options in the Camera tab: Emulate 3 button mouse (Alt + LMB), Emulate numpad (top-row digits).
 
 ## Blender add-on (Blender 4.2+, tested on 5.2)
 
 1. `blender --command extension build --source-dir blender_addon/blender_rt_bridge --output-dir dist`
-2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.4.0.zip`
+2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.5.0.zip` (then **restart Blender**, add-on code is not reloaded)
 3. 3D View sidebar (N) > **Blender RT** > **Launch Renderer** (or start the exe and press **Connect**).
 
 Supported materials: Emission shader, Principled Volume (as fog), Principled BSDF with constant values or Image Texture nodes (directly, through

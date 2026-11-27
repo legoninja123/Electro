@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+#include "post.glsl"
+
+// Depth of field, three modes in one shader (push constant `mode`):
+//   0 prepare  (half res): colour + signed CoC
+//   1 gather   (half res): golden-angle disc gather with foreground/background separation
+//   2 composite(full res): blend the blurred image over the sharp one by CoC
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uColor;   // full-res sharp image (prepare, composite)
+layout(set = 0, binding = 1) uniform sampler2D uDepth;
+layout(set = 0, binding = 2) uniform sampler2D uHalf;    // half-res input (gather: prepared, composite: blurred)
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant, scalar) uniform Push { FrameRef frame; PostRef post; uint mode; } pcs;
+
+float viewDepth(ivec2 q) {
+    float d = texelFetch(uDepth, q, 0).r;
+    if (d <= 0.0) return 1e6;  // sky: infinitely far
+    vec2 uv = (vec2(q) + 0.5) / vec2(textureSize(uDepth, 0));
+    vec4 h = pcs.frame.f.invViewProj * vec4(uv * 2.0 - 1.0, d, 1.0);
+    return dot(h.xyz / h.w - pcs.frame.f.camPos, pcs.frame.f.camForward);
+}
+
+PostData focusParams() {
+    PostData p = pcs.post.p;
+    if (p.autoFocus != 0u) {
+        ivec2 c = textureSize(uDepth, 0) / 2;
+        float fd = viewDepth(c);
+        p.focusDistance = fd < 1e5 ? fd : p.focusDistance;
+    }
+    return p;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(uOut);
+    if (any(greaterThanEqual(p, outSize))) return;
+    PostData pd = focusParams();
+
+    if (pcs.mode == 0u) {
+        // 2x2 downsample; keep the CoC of the nearest sample so foreground edges stay intact.
+        ivec2 q = p * 2;
+        vec3 c = vec3(0.0);
+        float nearest = 1e9;
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 2; x++) {
+                ivec2 s = min(q + ivec2(x, y), textureSize(uColor, 0) - 1);
+                c += texelFetch(uColor, s, 0).rgb;
+                nearest = min(nearest, viewDepth(s));
+            }
+        imageStore(uOut, p, vec4(c * 0.25, circleOfConfusion(nearest, pd) * 0.5));  // CoC in half-res pixels
+        return;
+    }
+
+    if (pcs.mode == 1u) {
+        vec4 center = texelFetch(uHalf, p, 0);
+        float cocC = center.a;
+        float maxR = pd.maxCoc * 0.5;
+        const int N = 48;
+        const float GOLDEN = 2.39996323;
+        vec3 sum = center.rgb;
+        float wsum = 1.0;
+        for (int i = 1; i < N; i++) {
+            float r = sqrt(float(i) / float(N)) * maxR;
+            float a = float(i) * GOLDEN;
+            ivec2 q = clamp(p + ivec2(round(vec2(cos(a), sin(a)) * r)), ivec2(0), outSize - 1);
+            vec4 s = texelFetch(uHalf, q, 0);
+            // A sample contributes if its own blur disc reaches the centre. Background samples can't
+            // spread over a sharper foreground (use the smaller CoC), foreground samples can.
+            float cocS = abs(s.a);
+            float relevant = s.a < cocC ? cocS : min(cocS, abs(cocC));
+            float w = clamp(relevant - r + 1.0, 0.0, 1.0);
+            sum += s.rgb * w;
+            wsum += w;
+        }
+        imageStore(uOut, p, vec4(sum / wsum, cocC));
+        return;
+    }
+
+    // composite
+    vec3 sharp = texelFetch(uColor, p, 0).rgb;
+    vec2 uv = (vec2(p) + 0.5) / vec2(outSize);
+    vec4 blurred = textureLod(uHalf, uv, 0.0);
+    float coc = abs(circleOfConfusion(viewDepth(p), pd));
+    float t = smoothstep(0.5, 2.0, max(coc, abs(blurred.a) * 2.0 * step(blurred.a, 0.0)));
+    imageStore(uOut, p, vec4(mix(sharp, blurred.rgb, t), 1.0));
+}

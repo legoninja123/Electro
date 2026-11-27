@@ -63,6 +63,42 @@ struct RenderSettings {
     float manualFogDensity = 0.01f;
     glm::vec3 manualFogColor{0.65f, 0.7f, 0.8f};
     bool overrideBlenderWorld = false; // use the procedural sky even when Blender provides a world
+
+    // ---- post processing
+    bool autoExposure = false;         // eye adaptation
+    float exposureCompensation = 0.0f; // EV added on top of auto exposure
+    float aeMinEV = -8.0f, aeMaxEV = 10.0f;
+    float aeSpeedUp = 3.0f, aeSpeedDown = 1.5f;
+    glm::vec3 bloomTint{1.0f};
+    float lensDirt = 0.0f;
+    uint32_t viewTransform = 0;        // 0 AgX, 1 Filmic, 2 Standard, 3 Khronos PBR Neutral
+    uint32_t look = 0;                 // AgX looks: 0 None, 1 Punchy, 2 Golden, 3 Greyscale, 4..9 contrast
+    bool useBlenderColor = true;       // follow Blender's view transform / look / exposure
+    float contrast = 1.0f, saturation = 1.0f;
+    float temperature = 0.0f, tint = 0.0f;  // -100..100 (white balance)
+    glm::vec4 lift{1.0f, 1.0f, 1.0f, 0.0f}, gammaGrade{1.0f}, gain{1.0f};
+    float vignette = 0.0f, chromaticAberration = 0.0f, filmGrain = 0.0f;
+    bool dof = false;
+    bool dofFromBlender = true;        // use the Blender camera's depth of field when it has one
+    bool dofAutoFocus = false;         // focus on whatever is at the centre of the screen
+    float dofFocusDistance = 10.0f, dofFStop = 2.8f, dofMaxRadius = 24.0f;
+    bool motionBlur = false;
+    float motionBlurShutter = 0.5f;    // fraction of a frame (0.5 = 180 degree shutter)
+};
+
+// Matches PostData in shaders/post.glsl.
+struct GpuPostData {
+    float exposureMul; uint32_t autoExposure; float exposureComp; float sharpen;
+    float bloomIntensity; float lensDirt; uint32_t viewTransform; uint32_t look;
+    glm::vec3 bloomTint; float contrast;
+    float saturation; float vignette; float chromatic; float grain;
+    glm::vec3 wbCoeffs; uint32_t frameIndex;
+    glm::vec4 lift, gammaG, gain;
+    float aeMinEV, aeMaxEV, aeSpeedUp, aeSpeedDown;
+    float aeLowPct, aeHighPct, dt; uint32_t raw;
+    float focusDistance, fstop, focalLength, sensorWidth;
+    float maxCoc; uint32_t dof; uint32_t autoFocus; float znear;
+    float shutter; uint32_t motionBlur; glm::vec2 resolution;
 };
 
 enum LightType : uint32_t { LIGHT_POINT = 0, LIGHT_SPOT = 1, LIGHT_AREA = 2 };
@@ -96,6 +132,9 @@ struct CameraInput {
     float nearZ = 0.05f;
     bool ortho = false;
     float orthoHalfHeight = 10.0f;
+    // Blender camera depth of field (only used when hasDof)
+    bool hasDof = false;
+    float dofFocusDistance = 10.0f, dofFStop = 2.8f, lensMM = 50.0f, sensorMM = 36.0f;
 };
 
 struct LightingInput {
@@ -214,9 +253,9 @@ public:
     static constexpr uint32_t kViews = kViewTile0 + kShadowTiles;  // main early/late, cascades, voxel X/Y/Z, light tiles
     static constexpr uint32_t kVoxelRes = 128;
     static constexpr uint32_t kFogW = 160, kFogH = 90, kFogD = 128;
-    static constexpr uint32_t kTimers = 12;
+    static constexpr uint32_t kTimers = 13;
     static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "Voxel GI", "Fog", "AO",
-                                                              "Lighting", "TAA",            "Bloom", "Tonemap + UI"};
+                                                              "Lighting", "TAA",            "DOF + Motion blur", "Bloom + Exposure", "Tonemap + UI"};
 
     void init(VkContext* ctx, TextureManager* textures);
     void destroy();
@@ -224,6 +263,11 @@ public:
     void resetHistory() { historyValid = false; }
     void requestCapture(const std::string& path) { capturePath = path; }
     bool captureDone() const { return captured; }
+    // Screenshot of the next frame (PNG or BMP by extension); includeUi = keep the overlay.
+    void requestScreenshot(const std::string& path, bool includeUi) { screenshotPath = path; screenshotUi = includeUi; }
+    std::string takeScreenshotResult() { std::string r = screenshotResult; screenshotResult.clear(); return r; }
+    float frameDt = 1.0f / 60.0f;  // set by the app each frame (eye adaptation speed)
+    float currentEV = 0.0f;        // read back for the UI
 
     // Returns false if the swapchain is out of date and must be recreated.
     // `drawUi` is called inside the final swapchain render pass.
@@ -245,6 +289,7 @@ private:
         Buffer viewData;  // main view + cascades
         Buffer lights;
         Buffer shadowViews;
+        Buffer postData;
         Buffer statsReadback;
         VkQueryPool queries = VK_NULL_HANDLE;
         bool submitted = false;
@@ -312,6 +357,13 @@ private:
     Buffer captureBuffer;
     std::string capturePath;
     bool captured = false;
+    std::string screenshotPath, screenshotResult;
+    bool screenshotUi = false;
+    void writeImage(const std::string& path, uint32_t width, uint32_t height);
+    // post processing
+    Image post[2], dofHalf[2];
+    Buffer exposureBuf, histogramBuf, exposureReadback;
+    ComputePass histogramPass, adaptPass, dofPass, motionBlurPass;
 
     VkSampler linearSampler = VK_NULL_HANDLE, pointSampler = VK_NULL_HANDLE, shadowSampler = VK_NULL_HANDLE,
               cubeSampler = VK_NULL_HANDLE;

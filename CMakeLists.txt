@@ -72,7 +72,11 @@ set(SHADERS
   "voxel_inject.comp|voxel_inject.comp.spv|"
   "voxel_mip.comp|voxel_mip.comp.spv|"
   "fog_inject.comp|fog_inject.comp.spv|"
-  "fog_integrate.comp|fog_integrate.comp.spv|")
+  "fog_integrate.comp|fog_integrate.comp.spv|"
+  "exposure_histogram.comp|exposure_histogram.comp.spv|"
+  "exposure_adapt.comp|exposure_adapt.comp.spv|"
+  "dof.comp|dof.comp.spv|"
+  "motion_blur.comp|motion_blur.comp.spv|")
 set(SPV_FILES "")
 foreach(entry ${SHADERS})
   string(REPLACE "|" ";" parts "${entry}")
@@ -87,7 +91,7 @@ foreach(entry ${SHADERS})
     OUTPUT ${SHADER_OUT}/${out}
     COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -I${SHADER_SRC} ${defs}
             ${SHADER_SRC}/${src} -o ${SHADER_OUT}/${out}
-    DEPENDS ${SHADER_SRC}/${src} ${SHADER_SRC}/common.glsl ${SHADER_SRC}/sky.glsl ${SHADER_SRC}/lights.glsl
+    DEPENDS ${SHADER_SRC}/${src} ${SHADER_SRC}/common.glsl ${SHADER_SRC}/sky.glsl ${SHADER_SRC}/lights.glsl ${SHADER_SRC}/post.glsl
     COMMENT "Compiling shader ${out}"
     VERBATIM)
   list(APPEND SPV_FILES ${SHADER_OUT}/${out})
@@ -104,6 +108,7 @@ add_executable(blender_rt
   src/bridge.cpp
   src/camera.cpp
   src/textures.cpp
+  src/settings.cpp
   src/clusterlod_impl.cpp
   src/gui.cpp
   src/vma_impl.cpp)
