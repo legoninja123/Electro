@@ -66,6 +66,7 @@ struct App {
     glm::vec3 blenderPivot{0.0f};
     float blenderDistance = 10.0f;
     bool bridgeHasScene = false;
+    uint32_t addonProtocol = 0;  // 0 = add-on too old to announce itself
 
     // Input
     NavMode nav = NavMode::None;

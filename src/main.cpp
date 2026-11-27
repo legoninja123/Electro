@@ -85,6 +85,12 @@ struct Reader {
 static void handleMessage(App& app, BridgeMessage& m) {
     Reader r{m.data.data(), m.data.size()};
     switch (m.type) {
+        case MSG_HELLO:
+            app.addonProtocol = r.get<uint32_t>();
+            break;
+        case MSG_CONNECTED:
+            app.addonProtocol = 0;
+            break;
         case MSG_DISCONNECTED:
             app.hasBlenderCamera = false;
             app.blenderHasLighting = false;

@@ -361,6 +361,13 @@ void propertiesPanel(App& app) {
         ImGui::Dummy(ImVec2(r * 2 + 6, 0));
         ImGui::SameLine();
         if (conn) ImGui::Text("Blender connected  (%.1f MB received)", app.bridge.bytesReceived() / 1e6);
+        if (conn && app.addonProtocol < kBridgeProtocol) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.3f, 1.0f));
+            ImGui::TextWrapped("Blender is running an outdated Blender RT add-on (protocol %u, need %u). "
+                               "Install the latest add-on and RESTART Blender: lights, fog and emission need it.",
+                               app.addonProtocol, kBridgeProtocol);
+            ImGui::PopStyleColor();
+        }
         else ImGui::Text("Waiting for Blender on port %u", app.opt.port);
         ImGui::Text("%zu meshes   %zu instances   %.2f M triangles", app.scene.meshCount(), app.scene.instanceCount(),
                     app.scene.totalTriangles() / 1e6);
@@ -516,7 +523,9 @@ void build(App& app) {
             snprintf(status, sizeof(status), "%s   %.0f fps", app.bridge.connected() ? "● Blender" : "○ Blender", app.fps);
             float w = ImGui::CalcTextSize(status).x;
             ImGui::SameLine(ImGui::GetWindowWidth() - w - ImGui::GetStyle().WindowPadding.x * 2);
-            if (app.bridge.connected()) ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.55f, 1), "%s", status);
+            if (app.bridge.connected() && app.addonProtocol < kBridgeProtocol)
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1), "%s  (update add-on + restart Blender)", status);
+            else if (app.bridge.connected()) ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.55f, 1), "%s", status);
             else ImGui::TextDisabled("%s", status);
             ImGui::EndMainMenuBar();
         }

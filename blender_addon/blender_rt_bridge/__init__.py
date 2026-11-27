@@ -15,6 +15,8 @@ import numpy as np
 from mathutils import Vector
 
 MAGIC = 0x31545242  # "BRT1"
+PROTOCOL_VERSION = 4  # bump whenever the renderer needs a newer add-on
+MSG_HELLO = 1
 MSG_MESH = 2
 MSG_REMOVE_MESH = 3
 MSG_INSTANCES = 4
@@ -396,6 +398,7 @@ class Bridge:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
         self.sock = sock
         self.sender = _Sender(sock)
+        self.sender.send(MSG_HELLO, struct.pack("<I", PROTOCOL_VERSION))
 
     def disconnect(self):
         if self.sender:
