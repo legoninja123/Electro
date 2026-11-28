@@ -49,12 +49,13 @@ void main() {
     vec2 uv = materialUV(inst, vUV);
     if (inst.alphaCutoff > 0.0) {  // alpha clip (leaves, fences, decals)
         float alpha = inst.baseColor.a;
-        if ((inst.flags & INST_ALPHA_TEX) != 0u && inst.texBase >= 0) alpha *= sampleTex(inst.texBase, uv).a;
+        if (inst.texAlpha >= 0) alpha *= sampleTex(inst.texAlpha, uv)[inst.alphaChannel];
         if (alpha < inst.alphaCutoff) discard;
     }
     float nlen = length(vNormal);
     vec3 N = nlen > 1e-8 ? vNormal / nlen : vec3(0.0, 0.0, 1.0);
     if (!gl_FrontFacing) N = -N;
+    vec3 Ngeo = N;  // interpolated surface normal, before normal mapping
     float toksvigVariance = 0.0;
     if (inst.texNormal >= 0) {
         vec3 tn = sampleTex(inst.texNormal, uv).xyz * 2.0 - 1.0;
@@ -62,7 +63,7 @@ void main() {
         // Toksvig: filtered (mip-averaged) normals get shorter where the bumps are below pixel size.
         // Convert that lost length into roughness so sub-pixel bumps can't sparkle.
         float len = clamp(length(tn), 1e-3, 1.0);
-        toksvigVariance = (1.0 - len) / len * inst.normalStrength;
+        toksvigVariance = (1.0 - len) / len * min(inst.normalStrength, 2.0);
         tn.xy *= inst.normalStrength;
         N = perturbNormal(N, vWorldPos, uv, normalize(tn));
     }
@@ -70,9 +71,10 @@ void main() {
     float roughness = inst.roughness;
     if (inst.texRough >= 0) roughness = remapRoughness(inst, sampleTex(inst.texRough, uv)[inst.texChannels & 3u]);
     roughness = clamp(roughness, 0.045, 1.0);
-    // Geometric specular anti-aliasing (Kaplanyan/Tokuyoshi): widen the lobe where the
-    // normal changes faster than a pixel can resolve -> no sparkling highlights.
-    vec3 dndx = dFdx(N), dndy = dFdy(N);
+    // Geometric specular anti-aliasing (Kaplanyan/Tokuyoshi): widen the lobe where the surface curves faster
+    // than a pixel can resolve -> no sparkling highlights. Measured on the geometric normal: normal-map detail
+    // is already accounted for by Toksvig, counting it twice made every bumpy surface look too rough.
+    vec3 dndx = dFdx(Ngeo), dndy = dFdy(Ngeo);
     float variance = 0.25 * (dot(dndx, dndx) + dot(dndy, dndy));
     float a = roughness * roughness;
     float a2 = clamp(a * a + min(2.0 * variance, 0.18) + min(toksvigVariance, 0.5), 0.0, 1.0);

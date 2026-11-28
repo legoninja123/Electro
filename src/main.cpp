@@ -138,6 +138,13 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 r.read(&mat.uvTransform, 16);
                 mat.normalFlipY = r.get<uint32_t>() != 0;
             }
+            if (app.addonProtocol >= 8) {  // alpha from any image / channel
+                mat.texAlpha = r.get<int32_t>();
+                mat.alphaChannel = r.get<uint32_t>();
+            } else if (mat.alphaFromTexture) {
+                mat.texAlpha = mat.texBase;
+                mat.alphaChannel = 3;
+            }
             uint32_t n = r.get<uint32_t>();
             std::vector<float> pos((size_t)n * 3), nrm((size_t)n * 3), uv;
             r.read(pos.data(), pos.size() * 4);

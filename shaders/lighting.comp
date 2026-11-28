@@ -22,6 +22,8 @@ layout(set = 0, binding = 11) uniform sampler2D uPrevColor;  // last frame's res
 layout(set = 0, binding = 12) uniform sampler2D uVelocity;
 layout(set = 0, binding = 13) uniform sampler2D uHdri;       // Blender HDRI world (sharp background)
 layout(set = 0, binding = 14) uniform sampler2DShadow uShadowAtlas;  // spot / point / area light shadows
+layout(set = 0, binding = 18) uniform sampler2D uReflection;  // traced reflections (refl_resolve): rgb, a = depth (0: none)
+layout(set = 0, binding = 19) uniform sampler2D uBrdfLut;     // split-sum specular BRDF (UE EnvBRDF)
 layout(set = 0, binding = 17) uniform sampler3D uVoxNormal;  // voxel surface orientation (directional GI)
 layout(set = 0, binding = 16) uniform sampler2D uGiHalf;     // half-resolution diffuse GI (gi_diffuse.comp)
 layout(set = 0, binding = 15) uniform sampler3D uFog;        // integrated volumetric fog (rgb = in-scatter, a = transmittance)
@@ -58,12 +60,9 @@ float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
     return 0.5 / max(gv + gl, 1e-5);
 }
 vec3 F_Schlick(vec3 f0, float VoH) { return f0 + (1.0 - f0) * pow(1.0 - VoH, 5.0); }
+// Pre-integrated split-sum BRDF (scale, bias) for F0, from the look-up table (like Unreal's EnvBRDF).
 vec2 envBRDFApprox(float NoV, float roughness) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = roughness * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
-    return vec2(-1.04, 1.04) * a004 + r.zw;
+    return textureLod(uBrdfLut, vec2(clamp(NoV, 0.0, 1.0), clamp(roughness, 0.0, 1.0)), 0.0).rg;
 }
 
 vec3 reconstruct(vec2 uv, float depth) {
@@ -120,77 +119,6 @@ float viewDepthAt(vec2 uv, float d) {
     // Reverse-Z infinite perspective: view depth is simply near / depth (no matrix needed).
     if ((pcs.frame.f.flags & FRAME_ORTHO) == 0u) return pcs.frame.f.znear / max(d, 1e-9);
     return dot(reconstruct(uv, d) - pcs.frame.f.camPos, pcs.frame.f.camForward);
-}
-
-// Returns reflected radiance (rgb) and confidence (a).
-vec4 screenSpaceReflection(vec3 P, vec3 N, vec3 R, float roughness) {
-    float maxRough = pcs.frame.f.ssrMaxRoughness;
-    if (roughness > maxRough) return vec4(0.0);
-    vec2 res = pcs.frame.f.resolution;
-    mat4 vp = pcs.frame.f.viewProj;
-    vec3 fwd = pcs.frame.f.camForward, cam = pcs.frame.f.camPos;
-    float startDepth = dot(P - cam, fwd);
-    vec3 origin = P + N * (0.01 + startDepth * 0.002);
-    // Fine, growing steps + crossing detection + refinement (no dither: nothing can shimmer).
-    float stepLen = 0.04 + startDepth * 0.006;
-    float t = stepLen, prevT = 0.0, prevDiff = -1.0;
-    vec2 hitUV = vec2(-1.0);
-    for (int i = 0; i < 64; i++) {
-        vec3 X = origin + R * t;
-        vec4 c = vp * vec4(X, 1.0);
-        if (c.w <= 1e-4) break;
-        vec2 uv = c.xy / c.w * 0.5 + 0.5;
-        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
-        float sd = texelFetch(uDepth, ivec2(uv * res), 0).r;
-        float rayDepth = dot(X - cam, fwd);
-        float diff = sd > 0.0 ? rayDepth - viewDepthAt(uv, sd) : -1.0;
-        float thickness = 0.25 + t * 0.06;
-        // Hit when the ray is just behind the surface, or when it crossed the surface since the last
-        // step (large steps at grazing angles would otherwise alternate hit/miss = staircase bands).
-        bool crossed = diff > 0.0 && prevDiff < 0.0;
-        if (sd > 0.0 && diff > 0.0 && (diff < thickness || crossed)) {
-            {
-                // Binary refinement between the last miss and this hit.
-                float lo = prevT, hi = t;
-                for (int k = 0; k < 6; k++) {
-                    float mid = 0.5 * (lo + hi);
-                    vec3 Xm = origin + R * mid;
-                    vec4 cm = vp * vec4(Xm, 1.0);
-                    vec2 um = cm.xy / cm.w * 0.5 + 0.5;
-                    float dm = texelFetch(uDepth, ivec2(clamp(um, 0.0, 1.0) * res), 0).r;
-                    if (dm > 0.0 && dot(Xm - cam, fwd) > viewDepthAt(um, dm)) hi = mid; else lo = mid;
-                }
-                vec3 Xh = origin + R * hi;
-                vec4 ch = vp * vec4(Xh, 1.0);
-                vec2 uh = ch.xy / ch.w * 0.5 + 0.5;
-                float dh = texelFetch(uDepth, ivec2(clamp(uh, 0.0, 1.0) * res), 0).r;
-                // Validate the refined hit (rejects rays that passed behind thin objects).
-                if (dh > 0.0 && abs(dot(Xh - cam, fwd) - viewDepthAt(uh, dh)) < thickness) {
-                    hitUV = uh;
-                    break;
-                }
-            }
-        }
-        prevDiff = diff;
-        prevT = t;
-        stepLen *= 1.08;
-        t += stepLen;
-    }
-    if (hitUV.x < 0.0) return vec4(0.0);
-    vec2 vel = texelFetch(uVelocity, ivec2(clamp(hitUV, 0.0, 1.0) * res), 0).xy;
-    vec2 prevUV = hitUV - vel;
-    if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThan(prevUV, vec2(1.0)))) return vec4(0.0);
-    // Filtered footprint (1.5 px, wider for rougher surfaces): reflections of fine texture detail
-    // would otherwise alias with the TAA jitter and shimmer.
-    vec2 texel = (1.5 + roughness * 6.0) / res;
-    vec3 col = 0.25 * (textureLod(uPrevColor, prevUV + vec2(-texel.x, -texel.y) * 0.5, 0.0).rgb +
-                       textureLod(uPrevColor, prevUV + vec2(texel.x, -texel.y) * 0.5, 0.0).rgb +
-                       textureLod(uPrevColor, prevUV + vec2(-texel.x, texel.y) * 0.5, 0.0).rgb +
-                       textureLod(uPrevColor, prevUV + vec2(texel.x, texel.y) * 0.5, 0.0).rgb);
-    if (any(isnan(col)) || any(isinf(col))) return vec4(0.0);
-    vec2 e = smoothstep(vec2(0.0), vec2(0.08), hitUV) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - hitUV);
-    float conf = e.x * e.y * (1.0 - smoothstep(maxRough * 0.6, maxRough, roughness));
-    return vec4(col, conf);
 }
 
 void main() {
@@ -307,7 +235,10 @@ void main() {
     // ---- Indirect light: screen traces -> voxel cone traces -> sky (Lumen-style fallback chain)
     uint giFlags = pcs.frame.f.giFlags;
     float ibl = pcs.frame.f.iblIntensity;
-    vec3 R = reflect(-V, N);
+    // Rough lobes lean towards the normal (Frostbite's dominant direction): use it for every reflection lookup.
+    vec3 Rm = reflect(-V, N);
+    float lean = (1.0 - roughness) * (sqrt(1.0 - roughness) + roughness);
+    vec3 R = normalize(mix(N, Rm, lean));
     float mip = roughness * (pcs.frame.f.envMips - 1.0);
     vec3 prefiltered = textureLod(uEnvSpec, R, mip).rgb * ibl;
     // Fade reflections that point into the surface (horizon occlusion).
@@ -346,27 +277,27 @@ void main() {
     }
     // How much the normal changes between neighbouring pixels (bumpy, sub-pixel detail).
     ivec2 pr = min(p + ivec2(1, 0), ivec2(res) - 1), pd = min(p + ivec2(0, 1), ivec2(res) - 1);
-    float nVar = 1.0 - min(dot(N, normalize(texelFetch(uNormal, pr, 0).xyz)), dot(N, normalize(texelFetch(uNormal, pd, 0).xyz)));
-    // Screen-space reflections first: where they are fully confident the voxel cone is not needed.
-    vec4 ssr = vec4(0.0);
-    if ((giFlags & GI_SSR) != 0u) {
-        // Where normals change direction from pixel to pixel (bumpy mirrors), reflected rays scatter
-        // randomly with every sub-pixel jitter and would sparkle. Hand those over to the stable cone trace.
-        float ssrWeight = 1.0 - smoothstep(0.004, 0.03, nVar);
-        if (ssrWeight > 0.0) {
-            ssr = screenSpaceReflection(P, N, R, roughness);
-            ssr.a *= ssrWeight;
-        }
-    }
-    if ((giFlags & GI_SPECULAR) != 0u && wVol > 0.0 && ssr.a < 0.995) {
-        // Incoherent normals would point the narrow cone somewhere else every frame: widen it.
-        float aperture = clamp(a * 0.9 + smoothstep(0.004, 0.06, nVar) * 0.45, 0.035, 0.6);
+    // (Neighbours on the sky have no normal: count them as the same normal, never divide by zero.)
+    vec3 nr = texelFetch(uNormal, pr, 0).xyz, nd = texelFetch(uNormal, pd, 0).xyz;
+    nr = dot(nr, nr) > 1e-6 ? normalize(nr) : N;
+    nd = dot(nd, nd) > 1e-6 ? normalize(nd) : N;
+    float nVar = clamp(1.0 - min(dot(N, nr), dot(N, nd)), 0.0, 2.0);
+    // Reflections, like Lumen: surfaces smoother than "max roughness to trace" use the traced reflection rays
+    // (GGX-sampled, shared between pixels and accumulated over frames); rougher ones a wide voxel cone along the
+    // lobe -- the equivalent of Lumen's cheap rough-specular fallback -- then the sky.
+    float maxTrace = pcs.frame.f.ssrMaxRoughness;
+    float wTrace = (giFlags & GI_SSR) != 0u ? 1.0 - smoothstep(maxTrace * 0.7, maxTrace, roughness) : 0.0;
+    if (wTrace > 0.0 && texelFetch(uReflection, p, 0).a <= 0.0) wTrace = 0.0;
+    if ((giFlags & GI_SPECULAR) != 0u && wVol > 0.0 && wTrace < 0.999) {
+        // Lobe width: GGX half angle, widened where the normal changes within a pixel (sub-pixel bumps).
+        float spread = clamp(1.2 * a + smoothstep(0.004, 0.08, nVar) * 0.35, 0.035, 0.6);
         int k = max(voxLevelAt(P, 0.0, 0), 0);
         float vs = voxelSizeW() * exp2(float(k));
-        vec4 c = voxConeTrace(uRadiance, uVoxNormal, P + N * vs, P, N, R, aperture, vs, VOX_LV(VOX_COUNT - 1).w * 0.25, 40, 0.75, 0.0, false);
+        vec4 c = voxConeTrace(uRadiance, uVoxNormal, P + N * vs, P, N, R, spread, vs, VOX_LV(VOX_COUNT - 1).w * 0.25,
+                              40, 0.75, 0.0, false);
         specular = mix(specular, c.rgb * pcs.frame.f.giIntensity + (1.0 - c.a) * prefiltered, wVol);
     }
-    specular = mix(specular, ssr.rgb, ssr.a);
+    if (wTrace > 0.0) specular = mix(specular, texelFetch(uReflection, p, 0).rgb, wTrace);
     float specOcc = clamp(pow(NoV + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao, 0.0, 1.0);
     vec3 indirect = diffuseColor * irradiance * ao + specular * specColor * energyComp * specOcc;
 

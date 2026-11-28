@@ -149,6 +149,8 @@ struct Instance {
     float alphaCutoff;  // alpha clip threshold (0 = none)
     vec4 roughRemap;    // roughness texture through a Color Ramp: pos0, pos1, value0, value1
     vec4 uvTransform;   // Mapping node: uv * xy + zw
+    int texAlpha;       // alpha texture (-1: constant baseColor.a)
+    uint alphaChannel;
 };
 // Blender material helpers
 vec2 materialUV(Instance inst, vec2 uv) { return uv * inst.uvTransform.xy + inst.uvTransform.zw; }

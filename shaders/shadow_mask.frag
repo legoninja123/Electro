@@ -15,7 +15,7 @@ layout(set = 1, binding = 0) uniform sampler2D uTextures[];
 void main() {
     Instance inst = pc.instances.i[vInstance];
     float alpha = inst.baseColor.a;
-    if ((inst.flags & INST_ALPHA_TEX) != 0u && inst.texBase >= 0) alpha *= texture(uTextures[nonuniformEXT(inst.texBase)], materialUV(inst, vUV)).a;
+    if (inst.texAlpha >= 0) alpha *= texture(uTextures[nonuniformEXT(inst.texAlpha)], materialUV(inst, vUV))[inst.alphaChannel];
     if (inst.alphaCutoff > 0.0) {
         if (alpha < inst.alphaCutoff) discard;
         return;

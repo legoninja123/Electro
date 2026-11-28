@@ -60,11 +60,13 @@ struct GpuInstance {
     float alphaCutoff;       // alpha clip threshold (0 = no clipping); alpha = baseColor.a (x texture alpha)
     glm::vec4 roughRemap;    // roughness texture through a Color Ramp: pos0, pos1, value0, value1
     glm::vec4 uvTransform;   // Mapping node: uv * xy + zw
+    int32_t texAlpha;        // alpha texture slot (-1 = constant baseColor.a)
+    uint32_t alphaChannel;   // its channel
 };
 static_assert(sizeof(GpuVertex) == 32);
 static_assert(sizeof(GpuMeshlet) == 96);
 static_assert(sizeof(GpuMesh) == 40);
-static_assert(sizeof(GpuInstance) == 300);
+static_assert(sizeof(GpuInstance) == 308);
 
 enum : uint32_t { MAT_DOUBLE_SIDED = 1u };
 enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u, INST_TRANSPARENT = 8u, INST_ALPHA_TEX = 16u, INST_ALPHA_CLIP = 32u, INST_NORMAL_FLIP_Y = 64u };
@@ -87,6 +89,8 @@ struct Material {
     glm::vec4 roughRemap{0.0f, 1.0f, 0.0f, 1.0f};
     glm::vec4 uvTransform{1.0f, 1.0f, 0.0f, 0.0f};
     bool normalFlipY = false;
+    int32_t texAlpha = -1;
+    uint32_t alphaChannel = 3;
     bool transparent() const { return transmission > 0.001f || alphaMode == ALPHA_BLEND; }
 };
 

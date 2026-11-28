@@ -338,8 +338,9 @@ void giPage(App& app) {
     ImGui::Checkbox("Bounce light (voxel GI)", &rs.gi);
     helpMarker("Light bounces between surfaces (colour bleeding) and enclosed areas get darker. No noise, no flicker.");
     ImGui::Checkbox("Scene reflections (glossy)", &rs.giSpecular);
-    ImGui::Checkbox("Screen-space reflections", &rs.ssr);
-    helpMarker("Sharp reflections of what is on screen. Needs temporal anti-aliasing.");
+    ImGui::Checkbox("Traced reflections", &rs.ssr);
+    helpMarker("Lumen-style reflections: rays sampled from each surface's roughness (GGX), traced on screen, then in "
+               "the voxel scene, then the sky; shared between pixels and accumulated over frames. Needs TAA.");
     ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
     ImGui::SliderFloat("Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
     ImGui::Checkbox("Multi-bounce", &rs.giMultiBounce);
@@ -350,7 +351,8 @@ void giPage(App& app) {
     ImGui::TextDisabled("Finest voxel: %.0f cm", rs.giRange / 8.0f / 128.0f * 100.0f);
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!rs.ssr);
-    ImGui::SliderFloat("SSR max roughness", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
+    ImGui::SliderFloat("Max roughness to trace", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
+    helpMarker("Surfaces rougher than this use a cheaper blurred voxel reflection (Unreal Lumen default: 0.4).");
     ImGui::EndDisabled();
     sectionLabel("Ambient occlusion");
     ImGui::Checkbox("Enabled##ao", &rs.ao);

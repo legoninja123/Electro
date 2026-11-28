@@ -56,7 +56,7 @@ struct RenderSettings {
     float giIntensity = 1.0f;
     float giRange = 256.0f;        // GI clipmap coverage: size of the coarsest level (meters); finest = 1/8 of it
     bool giMultiBounce = true;     // voxels are lit by the previous GI too (infinite bounces over time)
-    float ssrMaxRoughness = 0.5f;
+    float ssrMaxRoughness = 0.4f;   // max roughness to trace reflection rays (Lumen default 0.4)
     bool localShadows = true;          // shadows for point / spot / area lights
     bool fog = true;                   // volumetric fog from Blender volumes (or manual fog)
     float fogDensityScale = 1.0f;
@@ -349,6 +349,11 @@ private:
     Image giHalf;  // half-resolution diffuse GI
     // glass / transparency
     Image sceneColor, opaqueDepth, backDepth, backNormal;
+    // Lumen-style traced reflections: half-res rays, full-res resolved history (double buffered)
+    Image reflRay, reflRayDir, reflHist[2];
+    uint32_t reflIndex = 0;
+    bool reflValid = false;
+    Image brdfLut;  // split-sum specular BRDF (64x64, computed at start-up)
     std::vector<VkImageView> sceneColorMipViews;
     VkDescriptorSetLayout transSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout transLayout = VK_NULL_HANDLE;
@@ -416,7 +421,7 @@ private:
     uint32_t voxRound = 0;
     VkSampler volumeSampler = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
-    ComputePass scenePyramidPass, giDiffusePass, fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+    ComputePass reflTracePass, reflResolvePass, brdfLutPass, scenePyramidPass, giDiffusePass, fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
         bloomUpPass;
 
     // Last rendered state of each cascade (far cascades are refreshed less often).

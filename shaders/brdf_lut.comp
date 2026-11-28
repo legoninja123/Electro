@@ -1,0 +1,49 @@
+#version 460
+// Pre-integrated specular BRDF (Karis split sum, as Unreal Engine's EnvBRDF texture): for each (N.V, roughness)
+// the scale (r) and bias (g) to apply to F0 so that pre-filtered reflections carry exactly the energy of the
+// GGX lobe with height-correlated Smith visibility. Computed once at start-up.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rg16f) uniform writeonly image2D uLut;
+
+const float PI = 3.14159265359;
+
+float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
+    float a2 = a * a;
+    float gv = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+    float gl = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-7);
+}
+vec2 hammersley(uint i, uint n) {
+    uint b = bitfieldReverse(i);
+    return vec2(float(i) / float(n), float(b) * 2.3283064365386963e-10);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uLut);
+    if (any(greaterThanEqual(p, size))) return;
+    float NoV = max((float(p.x) + 0.5) / float(size.x), 1e-3);
+    float roughness = (float(p.y) + 0.5) / float(size.y);
+    float a = roughness * roughness;
+    vec3 V = vec3(sqrt(1.0 - NoV * NoV), 0.0, NoV);
+    float A = 0.0, B = 0.0;
+    const uint n = 1024u;
+    for (uint i = 0u; i < n; i++) {
+        vec2 u = hammersley(i, n);
+        // GGX importance sample of the half vector
+        float phi = 2.0 * PI * u.x;
+        float cosT = sqrt((1.0 - u.y) / (1.0 + (a * a - 1.0) * u.y));
+        float sinT = sqrt(1.0 - cosT * cosT);
+        vec3 H = vec3(sinT * cos(phi), sinT * sin(phi), cosT);
+        vec3 L = 2.0 * dot(V, H) * H - V;
+        float NoL = max(L.z, 0.0), NoH = max(H.z, 0.0), VoH = max(dot(V, H), 0.0);
+        if (NoL > 0.0) {
+            // pdf = D * NoH / (4 VoH)  ->  weight = Vis * 4 * NoL * VoH / NoH
+            float g = V_SmithGGXCorrelated(NoV, NoL, a) * 4.0 * NoL * VoH / max(NoH, 1e-6);
+            float fc = pow(1.0 - VoH, 5.0);
+            A += (1.0 - fc) * g;
+            B += fc * g;
+        }
+    }
+    imageStore(uLut, p, vec4(A / float(n), B / float(n), 0.0, 0.0));
+}

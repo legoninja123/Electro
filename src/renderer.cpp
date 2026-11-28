@@ -311,6 +311,17 @@ void Renderer::init(VkContext* c, TextureManager* t) {
                               MemType::GpuOnly);
     createPipelines();
     createEnvironment();
+    {
+        // Split-sum specular BRDF table (like Unreal's EnvBRDF), integrated once on the GPU.
+        brdfLut = ctx->createImage(VK_FORMAT_R16G16_SFLOAT, {64, 64}, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT);
+        ctx->immediateSubmit([&](VkCommandBuffer cmd) {
+            imageBarrier(cmd, brdfLut.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_GENERAL);
+            dispatch(cmd, brdfLutPass, {{VK_NULL_HANDLE, brdfLut.view, VK_IMAGE_LAYOUT_GENERAL}}, nullptr, 0, 8, 8);
+        });
+    }
     createShadowMap(2048);
     {
         const uint32_t atlas = kShadowTileSize * 4;
@@ -669,7 +680,10 @@ void Renderer::createPipelines() {
 
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S, S, S}, sizeof(FramePush));
+    reflTracePass = makeCompute("refl_trace.comp.spv", {S, S, S, S, S, S, S, S, I, I}, sizeof(FramePush));
+    reflResolvePass = makeCompute("refl_resolve.comp.spv", {S, S, S, S, S, S, S, I}, sizeof(FramePush));
+    brdfLutPass = makeCompute("brdf_lut.comp.spv", {I}, 0);
     giDiffusePass = makeCompute("gi_diffuse.comp.spv", {S, S, S, S, I, S}, sizeof(FramePush));
     scenePyramidPass = makeCompute("scene_pyramid.comp.spv", {S, I, S, I}, sizeof(int32_t));
     voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I, S, S, S, I, S}, sizeof(FramePush));
@@ -794,6 +808,13 @@ void Renderer::createTargets() {
     giHalf = ctx->createImage(kHdrFormat, {(r.width + 1) / 2, (r.height + 1) / 2}, st, VK_IMAGE_ASPECT_COLOR_BIT);
     ao = ctx->createImage(kAoFormat, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& h : history) h = ctx->createImage(kHdrFormat, e, st | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    {
+        VkExtent2D rh{std::max(1u, (r.width + 1) / 2), std::max(1u, (r.height + 1) / 2)};
+        reflRay = ctx->createImage(kHdrFormat, rh, st, VK_IMAGE_ASPECT_COLOR_BIT);
+        reflRayDir = ctx->createImage(kHdrFormat, rh, st, VK_IMAGE_ASPECT_COLOR_BIT);
+        for (auto& h : reflHist) h = ctx->createImage(kHdrFormat, r, st | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        reflValid = false;
+    }
 
     uint32_t bw = std::max(1u, e.width / 2), bh = std::max(1u, e.height / 2);
     uint32_t mips = 1;
@@ -805,7 +826,7 @@ void Renderer::createTargets() {
 
     // Compute-written images live in GENERAL for their whole life.
     ctx->immediateSubmit([&](VkCommandBuffer cmd) {
-        for (VkImage img : {hdr.image, sceneColor.image, opaqueDepth.image, giHalf.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
+        for (VkImage img : {hdr.image, reflRay.image, reflRayDir.image, reflHist[0].image, reflHist[1].image, sceneColor.image, opaqueDepth.image, giHalf.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
                             post[0].image, post[1].image, dofHalf[0].image, dofHalf[1].image})
             imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -814,6 +835,8 @@ void Renderer::createTargets() {
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         for (VkImage img : {history[0].image, history[1].image})
             vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        for (VkImage img : {reflHist[0].image, reflHist[1].image})
+            vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     });
     captureBuffer = ctx->createBuffer((VkDeviceSize)e.width * e.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                       MemType::Readback);
@@ -821,7 +844,7 @@ void Renderer::createTargets() {
 }
 
 void Renderer::destroyTargets() {
-    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &sceneColor, &opaqueDepth, &backDepth, &backNormal, &giHalf, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
+    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &reflRay, &reflRayDir, &reflHist[0], &reflHist[1], &sceneColor, &opaqueDepth, &backDepth, &backNormal, &giHalf, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
                        &post[0], &post[1], &dofHalf[0], &dofHalf[1]})
         ctx->destroyImage(*img);
     for (auto v : hzbMipViews) vkDestroyImageView(ctx->device, v, nullptr);
@@ -830,6 +853,7 @@ void Renderer::destroyTargets() {
     bloomMipViews.clear();
     for (auto v : sceneColorMipViews) vkDestroyImageView(ctx->device, v, nullptr);
     sceneColorMipViews.clear();
+
     ctx->destroyBuffer(captureBuffer);
 }
 
@@ -925,7 +949,7 @@ void Renderer::destroy() {
     ctx->destroyBuffer(exposureReadback);
     ctx->destroyBuffer(visibility);
     vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
-    for (ComputePass* p : {&scenePyramidPass, &giDiffusePass, &histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    for (ComputePass* p : {&reflTracePass, &reflResolvePass, &brdfLutPass, &scenePyramidPass, &giDiffusePass, &histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
@@ -937,7 +961,7 @@ void Renderer::destroy() {
     vkDestroyPipeline(dev, shadowPipeline, nullptr);
     vkDestroyPipeline(dev, voxelPipeline, nullptr);
     vkDestroyPipeline(dev, localShadowPipeline, nullptr);
-    for (Image* img : {&shadowAtlas, &fogScatter[0], &fogScatter[1], &fogIntegrated}) ctx->destroyImage(*img);
+    for (Image* img : {&shadowAtlas, &fogScatter[0], &fogScatter[1], &fogIntegrated, &brdfLut}) ctx->destroyImage(*img);
     for (Image* img : {&voxAlbedo, &voxNormal, &voxEmission, &voxRadiance, &voxNormalVol}) ctx->destroyImage(*img);
     for (auto v : voxNormalMipViews) vkDestroyImageView(dev, v, nullptr);
     vkDestroyImageView(dev, voxNormalUpper, nullptr);
@@ -1742,6 +1766,41 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     stamp(7);
 
+    // ---- 3b. Lumen-style reflections: GGX rays (half res) -> spatial reuse + temporal accumulation
+    if (rs.ssr && rs.taa) {
+        FramePush rp = fp;
+        rp.historyWeight = rs.ssrMaxRoughness;
+        rp.pad = (reflValid && historyValid) ? 0.0f : 1.0f;
+        dispatch(cmd, reflTracePass,
+                 {{pointSampler, depth.view, RO},
+                  {pointSampler, gNormal.view, RO},
+                  {pointSampler, gBase.view, RO},
+                  {linearSampler, history[historyIndex].view, GEN},
+                  {pointSampler, velocity.view, RO},
+                  {cubeSampler, envSpec.view, GEN},
+                  {volumeSampler, voxRadiance.view, GEN},
+                  {volumeSampler, voxNormalVol.view, GEN},
+                  {VK_NULL_HANDLE, reflRay.view, GEN},
+                  {VK_NULL_HANDLE, reflRayDir.view, GEN}},
+                 &rp, sizeof(rp), (reflRay.extent.width + 7) / 8, (reflRay.extent.height + 7) / 8);
+        computeToCompute(cmd);
+        reflIndex ^= 1;
+        dispatch(cmd, reflResolvePass,
+                 {{pointSampler, depth.view, RO},
+                  {pointSampler, gNormal.view, RO},
+                  {pointSampler, gBase.view, RO},
+                  {pointSampler, reflRay.view, GEN},
+                  {pointSampler, reflRayDir.view, GEN},
+                  {linearSampler, reflHist[reflIndex ^ 1].view, GEN},
+                  {pointSampler, velocity.view, RO},
+                  {VK_NULL_HANDLE, reflHist[reflIndex].view, GEN}},
+                 &rp, sizeof(rp), gx, gy);
+        computeToCompute(cmd);
+        reflValid = true;
+    } else {
+        reflValid = false;
+    }
+
     // ---- 4. deferred lighting (diffuse GI traced at half resolution first)
     if (rs.gi) {
         dispatch(cmd, giDiffusePass,
@@ -1772,7 +1831,9 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {shadowSampler, shadowAtlas.view, RO},
               {linearSampler, fogIntegrated.view, GEN},
               {pointSampler, giHalf.view, GEN},
-              {volumeSampler, voxNormalVol.view, GEN}},
+              {volumeSampler, voxNormalVol.view, GEN},
+              {pointSampler, reflHist[reflIndex].view, GEN},
+              {linearSampler, brdfLut.view, GEN}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
     stamp(8);

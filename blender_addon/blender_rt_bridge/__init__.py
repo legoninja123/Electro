@@ -15,7 +15,7 @@ import numpy as np
 from mathutils import Vector
 
 MAGIC = 0x31545242  # "BRT1"
-PROTOCOL_VERSION = 7  # bump whenever the renderer needs a newer add-on
+PROTOCOL_VERSION = 8  # bump whenever the renderer needs a newer add-on
 MSG_VIEW = 12
 VIEW_TRANSFORMS = {"AgX": 0, "Filmic": 1, "Standard": 2, "Khronos PBR Neutral": 3}
 MSG_HELLO = 1
@@ -274,21 +274,22 @@ def _blended(mat):
 
 class _Material:
     __slots__ = ("base", "metallic", "roughness", "emission", "flags", "tex", "channels", "normal_strength",
-                 "transmission", "ior", "alpha", "alpha_mode", "alpha_from_tex", "rough_remap", "normal_flip_y", "uv")
+                 "transmission", "ior", "alpha", "alpha_mode", "alpha_from_tex", "rough_remap", "normal_flip_y", "uv", "alpha_channel")
 
     def __init__(self):
         self.base = (0.8, 0.8, 0.8, 1.0)
         self.metallic, self.roughness = 0.0, 0.5
         self.emission = (0.0, 0.0, 0.0)
         self.flags = MAT_DOUBLE_SIDED
-        self.tex = {"base": None, "metal": None, "rough": None, "normal": None, "emission": None}
+        self.tex = {"base": None, "metal": None, "rough": None, "normal": None, "emission": None, "alpha": None}
         self.channels = 0
         self.normal_strength = 1.0
         self.transmission = 0.0   # 1 = glass
         self.ior = 1.45
         self.alpha = 1.0
         self.alpha_mode = ALPHA_OPAQUE
-        self.alpha_from_tex = False  # alpha = base colour texture's alpha channel
+        self.alpha_from_tex = False  # alpha from a texture (tex["alpha"], channel alpha_channel)
+        self.alpha_channel = 3
         self.rough_remap = (0.0, 1.0, 0.0, 1.0)  # Color Ramp on the roughness texture: pos0, pos1, value0, value1
         self.normal_flip_y = False
         self.uv = (1.0, 1.0, 0.0, 0.0)  # Mapping node: uv * scale + offset
@@ -376,8 +377,9 @@ def _material_params(mat):
     if alpha_in is not None:
         if alpha_in.is_linked:
             img, ch = _image_of(alpha_in)
-            if img is not None and img == m.tex["base"] and ch == 3:
-                # The usual leaves / decals setup: Image Texture Alpha -> Principled Alpha.
+            if img is not None:
+                # Image Texture Alpha (or a grey channel of any image) -> Principled Alpha: leaves, grates, decals.
+                m.tex["alpha"], m.alpha_channel = img, ch
                 m.alpha_from_tex = True
                 m.alpha_mode = ALPHA_BLEND if _blended(mat) else ALPHA_CLIP
         else:
@@ -694,12 +696,13 @@ class Bridge:
                 mesh_id = self.next_mesh_id
                 self.next_mesh_id += 1
             tex = [self._texture(mat.tex[k]) for k in ("base", "metal", "rough", "normal", "emission")]
+            tex_alpha = self._texture(mat.tex["alpha"])
             flags = mat.flags | (MESH_HAS_UV if uv is not None else 0)
             base = (*mat.base[:3], mat.alpha)
-            header = struct.pack("<I4f2f3fI5iIf2fII4f4fII", mesh_id, *base, mat.metallic, mat.roughness, *mat.emission,
+            header = struct.pack("<I4f2f3fI5iIf2fII4f4fIiII", mesh_id, *base, mat.metallic, mat.roughness, *mat.emission,
                                  flags, *tex, mat.channels, mat.normal_strength, mat.transmission, mat.ior,
                                  mat.alpha_mode, 1 if mat.alpha_from_tex else 0, *mat.rough_remap, *mat.uv,
-                                 1 if mat.normal_flip_y else 0, corners)
+                                 1 if mat.normal_flip_y else 0, tex_alpha, mat.alpha_channel, corners)
             chunks = [header, pos.tobytes(), nrm.tobytes()]
             if uv is not None:
                 chunks.append(uv.tobytes())

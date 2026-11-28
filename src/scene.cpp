@@ -345,6 +345,8 @@ void Scene::rebuildCpuArrays() {
         if (m.mat.normalFlipY) g.flags |= INST_NORMAL_FLIP_Y;
         g.roughRemap = m.mat.roughRemap;
         g.uvTransform = m.mat.uvTransform;
+        g.texAlpha = m.mat.alphaFromTexture ? textures->slot(m.mat.texAlpha) : -1;
+        g.alphaChannel = std::min(m.mat.alphaChannel, 3u);
         if (m.mat.transparent()) g.flags |= INST_TRANSPARENT;
         g.meshIndex = ti->second;
         g.boundsSphere = glm::vec4(glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f)), m.sphere.w * smax);

@@ -1,0 +1,132 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Lumen-style reflections (pass 2 of 2): spatial reuse + temporal accumulation, at full (render) resolution.
+//  - Spatial: every pixel reuses the rays of nearby blocks, weighting each by how likely its own GGX lobe was to
+//    send a ray that way (BRDF x cos / pdf of the ray that was actually traced: Frostbite's ratio estimator).
+//    A mirror only accepts rays close to its mirror direction, a rough surface averages many: correct shapes.
+//  - Temporal: the history is reprojected along the reflection's virtual position (where the reflected object
+//    appears behind the mirror) for smooth surfaces, along the surface for rough ones, and clamped to the
+//    spread of this frame's samples, so it converges without ghosting.
+// Output: rgb = pre-filtered reflected radiance (multiplied by the split-sum BRDF term in lighting),
+//         a = view depth of the pixel (0 = no traced reflection here).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uDepth;
+layout(set = 0, binding = 1) uniform sampler2D uNormal;
+layout(set = 0, binding = 2) uniform sampler2D uBase;
+layout(set = 0, binding = 3) uniform sampler2D uRay;      // half resolution: radiance, pdf
+layout(set = 0, binding = 4) uniform sampler2D uRayDir;   // half resolution: direction, hit distance
+layout(set = 0, binding = 5) uniform sampler2D uHistory;  // last frame's result
+layout(set = 0, binding = 6) uniform sampler2D uVelocity;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant, scalar) uniform Push {
+    FrameRef frame;
+    LightRef lights;
+    ShadowViewRef shadowViews;
+    float maxRoughness;
+    float reset;  // 1: no valid history
+} pcs;
+
+const float PI = 3.14159265359;
+const float MISS = 60000.0;
+#include "refl_common.glsl"
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 res = ivec2(pcs.frame.f.resolution);
+    if (any(greaterThanEqual(p, res))) return;
+    float depth = texelFetch(uDepth, p, 0).r;
+    float roughness = texelFetch(uBase, p, 0).a;
+    if (depth <= 0.0 || roughness > pcs.maxRoughness) { imageStore(uOut, p, vec4(0.0)); return; }
+    vec2 uv = (vec2(p) + 0.5) / vec2(res);
+    vec3 P = reconstructWS(uv, depth);
+    float D = viewDepthOf(uv, depth);
+    vec3 N = normalize(texelFetch(uNormal, p, 0).xyz);
+    vec3 V = viewVector(P);
+    if (dot(N, V) < 0.02) N = normalize(N + V * (0.02 - dot(N, V)));
+    float NoV = max(dot(N, V), 1e-4);
+    float a = max(roughness * roughness, 0.0016);
+    uint frame = pcs.frame.f.frameIndex;
+    ivec2 half_ = textureSize(uRay, 0);
+    ivec2 q0 = p / 2;
+
+    // ---- spatial reuse: own block + rotated ring of neighbours (wider for rougher surfaces)
+    const int K = 9;
+    const vec2 ring[8] = vec2[](vec2(1, 0), vec2(0.707, 0.707), vec2(0, 1), vec2(-0.707, 0.707), vec2(-1, 0),
+                                vec2(-0.707, -0.707), vec2(0, -1), vec2(0.707, -0.707));
+    float radius = mix(1.0, 3.0, clamp(roughness / 0.4, 0.0, 1.0));
+    float rot = hash12(vec2(p) + float(frame % 16u) * 7.31) * 6.2831853;
+    mat2 Rm = mat2(cos(rot), sin(rot), -sin(rot), cos(rot));
+    vec3 sum = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0);
+    float wsum = 0.0, cnt = 0.0, hitSum = 0.0, hitW = 0.0;
+    for (int i = 0; i < K; i++) {
+        ivec2 q = i == 0 ? q0 : q0 + ivec2(round(Rm * ring[i - 1] * radius * (i % 2 == 0 ? 1.0 : 0.6)));
+        q = clamp(q, ivec2(0), half_ - 1);
+        vec4 ray = texelFetch(uRay, q, 0);
+        if (ray.a <= 0.0) continue;
+        vec4 rd = texelFetch(uRayDir, q, 0);
+        // The ray's origin pixel and surface: reuse only rays from the same surface (plane + normal).
+        ivec2 op = min(rayOriginPixel(q, frame), res - 1);
+        float od = texelFetch(uDepth, op, 0).r;
+        if (od <= 0.0) continue;
+        vec3 Po = reconstructWS((vec2(op) + 0.5) / vec2(res), od);
+        vec3 No = normalize(texelFetch(uNormal, op, 0).xyz);
+        float planeDist = abs(dot(Po - P, N)) / max(D, 1e-3);
+        if (planeDist > 0.01 || dot(N, No) < 0.9) continue;
+        // Direction from THIS pixel to that ray's hit point (or the same direction for a miss).
+        vec3 L = rd.w < MISS * 0.5 ? normalize(Po + rd.xyz * rd.w - P) : rd.xyz;
+        float NoL = dot(N, L);
+        if (NoL <= 0.0) continue;
+        vec3 H = normalize(V + L);
+        float brdf = D_GGX(max(dot(N, H), 0.0), a) * V_SmithGGXCorrelated(NoV, NoL, a) * NoL;
+        float w = brdf / ray.a;
+        // Fireflies: average in a compressed range (luminance-weighted), like the TAA.
+        w /= 1.0 + luma(ray.rgb);
+        sum += ray.rgb * w;
+        wsum += w;
+        m1 += ray.rgb;
+        m2 += ray.rgb * ray.rgb;
+        cnt += 1.0;
+        if (rd.w < MISS * 0.5) { hitSum += rd.w * w; hitW += w; }
+    }
+    if (wsum <= 1e-8) { imageStore(uOut, p, vec4(0.0)); return; }
+    vec3 cur = sum / wsum;  // weighted by w / (1 + luminance): a slightly biased but firefly-free average
+    m1 /= max(cnt, 1.0);
+    m2 /= max(cnt, 1.0);
+    vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+
+    // ---- temporal accumulation
+    vec3 result = cur;
+    if (pcs.reset < 0.5) {
+        vec2 vel = texelFetch(uVelocity, p, 0).xy;
+        vec2 prevUV = uv - vel;
+        // Smooth reflections move with the reflected object's virtual image behind the surface.
+        float hitDist = hitW > 0.0 ? hitSum / hitW : 0.0;
+        if (hitDist > 0.0 && roughness < 0.25) {
+            vec3 Pv = P - V * hitDist;
+            vec4 pc = pcs.frame.f.prevViewProjNoJitter * vec4(Pv, 1.0);
+            vec4 cc = pcs.frame.f.viewProjNoJitter * vec4(Pv, 1.0);
+            if (pc.w > 1e-4 && cc.w > 1e-4) {
+                vec2 v2 = (cc.xy / cc.w - pc.xy / pc.w) * 0.5;
+                prevUV = mix(uv - v2, prevUV, smoothstep(0.1, 0.25, roughness));
+            }
+        }
+        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)))) {
+            vec4 hist = textureLod(uHistory, prevUV, 0.0);
+            // Disocclusion: the history belongs to a surface at another depth.
+            bool valid = hist.a > 0.0 && abs(hist.a - D) < 0.05 * D + 0.05;
+            if (valid) {
+                float speed = length(vel * pcs.frame.f.resolution);
+                float k = mix(1.25, 2.5, clamp(cnt / float(K), 0.0, 1.0));
+                vec3 h = clamp(hist.rgb, m1 - k * sigma - 0.02, m1 + k * sigma + 0.02);
+                float alpha = clamp(0.08 + speed * 0.02, 0.08, 0.35);
+                result = mix(h, cur, alpha);
+            }
+        }
+    }
+    imageStore(uOut, p, vec4(max(result, vec3(0.0)), D));
+}

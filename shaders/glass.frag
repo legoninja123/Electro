@@ -229,7 +229,7 @@ void main() {
 
     vec4 baseTex = inst.texBase >= 0 ? sampleTex(inst.texBase, uv) : vec4(1.0);
     vec3 base = inst.baseColor.rgb * baseTex.rgb;
-    float alpha = inst.baseColor.a * ((inst.flags & INST_ALPHA_TEX) != 0u ? baseTex.a : 1.0);
+    float alpha = inst.baseColor.a * (inst.texAlpha >= 0 ? sampleTex(inst.texAlpha, uv)[inst.alphaChannel] : 1.0);
     float roughness = inst.roughness;
     if (inst.texRough >= 0) roughness = remapRoughness(inst, sampleTex(inst.texRough, uv)[inst.texChannels & 3u]);
     roughness = clamp(roughness, 0.02, 1.0);

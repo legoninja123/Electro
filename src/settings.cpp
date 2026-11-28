@@ -25,7 +25,7 @@ std::vector<SettingRef> settingRegistry(App& a) {
         {"overrideworld", T::Bool, &r.overrideBlenderWorld},
         {"lod", T::Bool, &r.lod}, {"lodpx", T::Float, &r.lodPixels}, {"occlusion", T::Bool, &r.occlusionCulling},
         {"gi", T::Bool, &r.gi}, {"gispec", T::Bool, &r.giSpecular}, {"ssr", T::Bool, &r.ssr},
-        {"giint", T::Float, &r.giIntensity}, {"gicoverage", T::Float, &r.giRange}, {"gibounce", T::Bool, &r.giMultiBounce}, {"ssrrough", T::Float, &r.ssrMaxRoughness},
+        {"giint", T::Float, &r.giIntensity}, {"gicoverage", T::Float, &r.giRange}, {"gibounce", T::Bool, &r.giMultiBounce}, {"reflmaxrough", T::Float, &r.ssrMaxRoughness},
         {"fog", T::Bool, &r.fog}, {"fogdensity", T::Float, &r.fogDensityScale}, {"fogdistance", T::Float, &r.fogDistance},
         {"manualfog", T::Bool, &r.manualFog}, {"manualfogdensity", T::Float, &r.manualFogDensity},
         {"manualfogcolor", T::Vec3, &r.manualFogColor},
