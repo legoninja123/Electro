@@ -230,8 +230,17 @@ void renderPage(App& app) {
         rs.debugMode = (uint32_t)mode;
         app.renderer.resetHistory();
     }
-    sectionLabel("Anti-aliasing");
+    sectionLabel("Anti-aliasing & upscaling");
     ImGui::Checkbox("Temporal anti-aliasing", &rs.taa);
+    ImGui::BeginDisabled(!rs.taa);
+    const char* ups[] = {"Native (TAA)", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2x)", "Ultra Performance (3x)"};
+    int um = (int)rs.upscaleMode;
+    if (ImGui::Combo("Upscaling", &um, ups, IM_ARRAYSIZE(ups))) rs.upscaleMode = (uint32_t)um;
+    ImGui::EndDisabled();
+    helpMarker("Temporal upscaling (FSR 2-style): the scene is rendered at a lower resolution and rebuilt at full "
+               "resolution from the jittered samples of several frames. Big speed-up; Quality is close to native.");
+    if (rs.taa && rs.upscaleMode > 0)
+        ImGui::TextDisabled("Rendering at %u x %u", app.renderer.renderExtent.width, app.renderer.renderExtent.height);
     ImGui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f");
     sectionLabel("Settings");
     if (ImGui::Button("Save settings")) {

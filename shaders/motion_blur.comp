@@ -13,9 +13,14 @@ layout(set = 0, binding = 2) uniform sampler2D uDepth;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOut;
 layout(push_constant, scalar) uniform Push { FrameRef frame; PostRef post; uint mode; } pcs;
 
+// Depth / velocity are at render resolution, the color at output resolution (temporal upscaling).
+ivec2 renderPx(ivec2 q) {
+    ivec2 ds = textureSize(uDepth, 0);
+    return clamp(ivec2((vec2(q) + 0.5) * vec2(ds) / vec2(textureSize(uColor, 0))), ivec2(0), ds - 1);
+}
 vec2 velocityAt(ivec2 q, vec2 res) {
-    float d = texelFetch(uDepth, q, 0).r;
-    if (d > 0.0) return texelFetch(uVelocity, q, 0).xy;
+    float d = texelFetch(uDepth, renderPx(q), 0).r;
+    if (d > 0.0) return texelFetch(uVelocity, renderPx(q), 0).xy;
     // Sky: reproject the view direction (a point at infinity) with last frame's camera.
     vec2 uv = (vec2(q) + 0.5) / res;
     vec4 h = pcs.frame.f.invViewProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
@@ -36,14 +41,14 @@ void main() {
     float len = length(v);
     if (len < 0.5) { imageStore(uOut, p, vec4(center, 1.0)); return; }
     v *= min(len, 48.0) / len;
-    float dC = texelFetch(uDepth, p, 0).r;
+    float dC = texelFetch(uDepth, renderPx(p), 0).r;
     const int N = 12;
     vec3 sum = center;
     float wsum = 1.0;
     for (int i = 0; i < N; i++) {
         float t = (float(i) + 0.5) / float(N) - 0.5;
         ivec2 q = clamp(p + ivec2(round(v * t)), ivec2(0), size - 1);
-        float dS = texelFetch(uDepth, q, 0).r;
+        float dS = texelFetch(uDepth, renderPx(q), 0).r;
         // Skip samples from a static background behind a moving foreground pixel (reverse-Z: smaller = farther).
         float vs = length(velocityAt(q, res) * pcs.post.p.shutter * res);
         float w = (dS + 1e-6 >= dC * 0.98 || vs > len * 0.5) ? 1.0 : 0.0;

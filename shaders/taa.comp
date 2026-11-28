@@ -1,21 +1,27 @@
 #version 460
-// Temporal anti-aliasing resolve, tuned for stability (no shimmering / flicker):
+// Temporal anti-aliasing resolve + temporal upscaling (FSR 2-style), tuned for stability (no shimmer / flicker):
 //  - closest-depth velocity dilation (sharp edges reproject correctly)
 //  - Catmull-Rom history sampling (no blur accumulation from bilinear)
 //  - variance clipping in YCoCg (rejects stale history without flicker of hard clamps)
 //  - luminance-weighted (Karis) blending to suppress fireflies
+// Upscaling (render resolution < output resolution): every output pixel reconstructs the current frame from
+// the jittered low-resolution samples around it (Gaussian weights by distance in output pixels) and blends it
+// into the full-resolution history in proportion to how close a sample landed this frame. Over the jitter
+// sequence every output pixel gets hit, so the history converges to full-resolution detail.
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(set = 0, binding = 0) uniform sampler2D uColor;
-layout(set = 0, binding = 1) uniform sampler2D uDepth;
-layout(set = 0, binding = 2) uniform sampler2D uVelocity;
-layout(set = 0, binding = 3) uniform sampler2D uHistory;
+layout(set = 0, binding = 0) uniform sampler2D uColor;     // render resolution
+layout(set = 0, binding = 1) uniform sampler2D uDepth;     // render resolution
+layout(set = 0, binding = 2) uniform sampler2D uVelocity;  // render resolution
+layout(set = 0, binding = 3) uniform sampler2D uHistory;   // output resolution
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uOut;
 
 layout(push_constant) uniform Push {
-    vec2 resolution;
+    vec2 outRes;
+    vec2 inRes;
+    vec2 jitter;  // this frame's sub-pixel jitter in render pixels (how far the image was shifted)
     float reset;
-    float pad;
+    float scale;  // outRes / inRes
 } pcs;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -31,12 +37,12 @@ vec3 sanitize(vec3 c) {
 }
 
 vec3 loadColor(ivec2 p) {
-    p = clamp(p, ivec2(0), ivec2(pcs.resolution) - 1);
+    p = clamp(p, ivec2(0), ivec2(pcs.inRes) - 1);
     return rgbToYCoCg(toWeighted(sanitize(texelFetch(uColor, p, 0).rgb)));
 }
 
 vec3 sampleHistoryCatmullRom(vec2 uv) {
-    vec2 texSize = pcs.resolution;
+    vec2 texSize = pcs.outRes;
     vec2 samplePos = uv * texSize;
     vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
     vec2 f = samplePos - texPos1;
@@ -70,30 +76,45 @@ vec3 clipToAABB(vec3 aabbMin, vec3 aabbMax, vec3 q) {
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(p, ivec2(pcs.resolution)))) return;
-    vec2 uv = (vec2(p) + 0.5) / pcs.resolution;
+    if (any(greaterThanEqual(p, ivec2(pcs.outRes)))) return;
+    vec2 uv = (vec2(p) + 0.5) / pcs.outRes;
+    bool upscale = pcs.scale > 1.001;
 
-    vec3 m1 = vec3(0.0), m2 = vec3(0.0), center = vec3(0.0);
+    // Render pixel whose (jittered) sample lies closest to this output pixel. Render pixel i sampled the
+    // un-jittered screen position i + 0.5 - jitter.
+    vec2 s = uv * pcs.inRes;
+    ivec2 ic = upscale ? ivec2(floor(s + pcs.jitter)) : p;
+
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0), center = vec3(0.0), recon = vec3(0.0);
+    float rw = 0.0, confidence = 0.0;
     float closestDepth = -1.0;
-    ivec2 closestP = p;
+    ivec2 closestP = ic;
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-            ivec2 q = p + ivec2(x, y);
+            ivec2 q = ic + ivec2(x, y);
             vec3 c = loadColor(q);
             m1 += c;
             m2 += c * c;
             if (x == 0 && y == 0) center = c;
-            ivec2 qc = clamp(q, ivec2(0), ivec2(pcs.resolution) - 1);
-            float d = texelFetch(uDepth, qc, 0).r;  // reverse-Z: larger is closer
-            if (d > closestDepth) { closestDepth = d; closestP = qc; }
+            if (upscale) {
+                vec2 d = (s - (vec2(q) + 0.5 - pcs.jitter)) * pcs.scale;  // distance in output pixels
+                float w = exp(-2.0 * dot(d, d));
+                recon += c * w;
+                rw += w;
+                confidence = max(confidence, w);
+            }
+            ivec2 qc = clamp(q, ivec2(0), ivec2(pcs.inRes) - 1);
+            float dd = texelFetch(uDepth, qc, 0).r;  // reverse-Z: larger is closer
+            if (dd > closestDepth) { closestDepth = dd; closestP = qc; }
         }
     }
     m1 /= 9.0;
     m2 /= 9.0;
     vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+    if (upscale) center = recon / max(rw, 1e-5);
 
     vec2 velocity = texelFetch(uVelocity, closestP, 0).xy;
-    float speed = length(velocity * pcs.resolution);  // pixels per frame
+    float speed = length(velocity * pcs.outRes);  // output pixels per frame
     // Still pixels: wide box (history is trustworthy, kills sub-pixel shimmer).
     // Moving pixels: tight box (reject stale history, no ghosting).
     float gamma = mix(2.5, 1.0, clamp(speed / 2.0, 0.0, 1.0));
@@ -111,6 +132,10 @@ void main() {
 
     // Lower history weight when moving fast (less smearing), high when still (rock-solid image).
     float alpha = clamp(0.05 + speed * 0.005, 0.05, 0.2);
+    // Upscaling: a sample right on this output pixel counts fully, a distant one barely (the history
+    // already holds better detail there). Scaled so the average blend rate matches native TAA.
+    // Capped so a sample landing exactly on a pixel cannot make sparkly detail pop for one frame.
+    if (upscale) alpha *= min(confidence * pcs.scale * pcs.scale, 1.5);
     vec3 result = mix(history, center, alpha);
     imageStore(uOut, p, vec4(fromWeighted(yCoCgToRgb(result)), 1.0));
 }

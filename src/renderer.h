@@ -27,6 +27,7 @@ struct RenderSettings {
     uint32_t debugMode = DEBUG_LIT;
     float exposure = 0.0f;  // stops, like Blender
     bool taa = true;
+    uint32_t upscaleMode = 0;      // temporal upscaling (needs TAA): 0 native, 1 quality, 2 balanced, 3 performance, 4 ultra performance
     float sharpen = 0.2f;
     bool shadows = true;
     uint32_t shadowResolution = 2048;
@@ -203,7 +204,7 @@ struct GpuFrameData {
     float lodScale;
     float lodThreshold;
     float znear;
-    float pad0, pad1;
+    float lodBias, pad1;
     uint32_t voxLevels;
     float voxPad0, voxPad1, voxPad2;
     float voxelRes;
@@ -272,6 +273,12 @@ public:
     std::string takeScreenshotResult() { std::string r = screenshotResult; screenshotResult.clear(); return r; }
     float frameDt = 1.0f / 60.0f;  // set by the app each frame (eye adaptation speed)
     float currentEV = 0.0f;        // read back for the UI
+    float renderScale = 1.0f;      // output / render resolution (temporal upscaling)
+    VkExtent2D renderExtent{};     // resolution the scene is rendered at
+    static float upscaleFactor(uint32_t mode) {
+        const float f[5] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+        return f[mode < 5 ? mode : 0];
+    }
 
     // Returns false if the swapchain is out of date and must be recreated.
     // `drawUi` is called inside the final swapchain render pass.

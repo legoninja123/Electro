@@ -14,7 +14,7 @@ layout(location = 7) in vec2 vUV;
 
 layout(set = 1, binding = 0) uniform sampler2D uTextures[];
 
-vec4 sampleTex(int slot, vec2 uv) { return texture(uTextures[nonuniformEXT(slot)], uv); }
+vec4 sampleTex(int slot, vec2 uv) { return texture(uTextures[nonuniformEXT(slot)], uv, pc.frame.f.lodBias); }
 
 // Normal mapping without stored tangents: cotangent frame from screen-space derivatives
 // (Schueler, "Normal Mapping Without Precomputed Tangents"). OpenGL convention (+Y = +V), like Blender.

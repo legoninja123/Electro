@@ -15,10 +15,15 @@ layout(set = 0, binding = 2) uniform sampler2D uHalf;    // half-res input (gath
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOut;
 layout(push_constant, scalar) uniform Push { FrameRef frame; PostRef post; uint mode; } pcs;
 
+// Depth / velocity are at render resolution, the color at output resolution (temporal upscaling).
+ivec2 renderPx(ivec2 q) {
+    ivec2 ds = textureSize(uDepth, 0);
+    return clamp(ivec2((vec2(q) + 0.5) * vec2(ds) / vec2(textureSize(uColor, 0))), ivec2(0), ds - 1);
+}
 float viewDepth(ivec2 q) {
-    float d = texelFetch(uDepth, q, 0).r;
+    float d = texelFetch(uDepth, renderPx(q), 0).r;
     if (d <= 0.0) return 1e6;  // sky: infinitely far
-    vec2 uv = (vec2(q) + 0.5) / vec2(textureSize(uDepth, 0));
+    vec2 uv = (vec2(q) + 0.5) / vec2(textureSize(uColor, 0));
     vec4 h = pcs.frame.f.invViewProj * vec4(uv * 2.0 - 1.0, d, 1.0);
     return dot(h.xyz / h.w - pcs.frame.f.camPos, pcs.frame.f.camForward);
 }
@@ -26,7 +31,7 @@ float viewDepth(ivec2 q) {
 PostData focusParams() {
     PostData p = pcs.post.p;
     if (p.autoFocus != 0u) {
-        ivec2 c = textureSize(uDepth, 0) / 2;
+        ivec2 c = textureSize(uColor, 0) / 2;
         float fd = viewDepth(c);
         p.focusDistance = fd < 1e5 ? fd : p.focusDistance;
     }

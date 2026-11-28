@@ -57,7 +57,7 @@ struct FrameData {
     float shadowSoftness; float shadowBias; float aoRadius; float aoStrength;
     uint frameIndex;   float projScale; float envMips; float shadowMapSize;
     vec3 lodCamPos;    float lodScale;      // LOD is always chosen from the main camera
-    float lodThreshold; float znear; float pad0; float pad1;
+    float lodThreshold; float znear; float lodBias; float pad1;  // lodBias: texture mip bias (temporal upscaling)
     uint voxLevels;    float voxPad0; float voxPad1; float voxPad2;  // number of GI clipmap levels
     float voxelRes;    float giIntensity; uint giFlags; float ssrMaxRoughness;
     float hdriStrength; float hdriRotation; uint hdriEnabled; float pad2;

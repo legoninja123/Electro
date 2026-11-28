@@ -12,7 +12,7 @@ std::vector<SettingRef> settingRegistry(App& a) {
     using T = SettingRef;
     return {
         // keys kept stable: they are also used by --set and in saved settings files
-        {"exposure", T::Float, &r.exposure}, {"sharpen", T::Float, &r.sharpen}, {"taa", T::Bool, &r.taa},
+        {"exposure", T::Float, &r.exposure}, {"sharpen", T::Float, &r.sharpen}, {"taa", T::Bool, &r.taa}, {"upscale", T::UInt, &r.upscaleMode},
         {"bloom", T::Bool, &r.bloom}, {"bloomintensity", T::Float, &r.bloomIntensity}, {"bloomtint", T::Vec3, &r.bloomTint},
         {"lensdirt", T::Float, &r.lensDirt},
         {"ao", T::Bool, &r.ao}, {"aoradius", T::Float, &r.aoRadius}, {"aostrength", T::Float, &r.aoStrength},
@@ -108,18 +108,22 @@ void applyQualityPreset(App& app, int preset) {
     RenderSettings& r = app.settings;
     switch (preset) {
         case PRESET_LOW:
+            r.upscaleMode = 3;
             r.shadowResolution = 1024; r.shadowDistance = 60.0f; r.lodPixels = 2.0f; r.ao = false;
             r.gi = false; r.giSpecular = false; r.ssr = false; r.giMultiBounce = false; r.fog = true; r.bloom = true; r.localShadows = false;
             break;
         case PRESET_MEDIUM:
+            r.upscaleMode = 1;
             r.shadowResolution = 2048; r.shadowDistance = 90.0f; r.lodPixels = 1.5f; r.ao = true;
             r.gi = true; r.giSpecular = false; r.ssr = true; r.giMultiBounce = true; r.fog = true; r.bloom = true; r.localShadows = true;
             break;
         case PRESET_HIGH:
+            r.upscaleMode = 0;
             r.shadowResolution = 2048; r.shadowDistance = 120.0f; r.lodPixels = 1.0f; r.ao = true;
             r.gi = true; r.giSpecular = true; r.ssr = true; r.giMultiBounce = true; r.fog = true; r.bloom = true; r.localShadows = true;
             break;
         case PRESET_EPIC:
+            r.upscaleMode = 0;
             r.shadowResolution = 4096; r.shadowDistance = 200.0f; r.lodPixels = 0.75f; r.ao = true;
             r.gi = true; r.giSpecular = true; r.ssr = true; r.giMultiBounce = true; r.fog = true; r.bloom = true; r.localShadows = true;
             break;

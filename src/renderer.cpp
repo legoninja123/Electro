@@ -41,9 +41,11 @@ struct FramePush {
     float pad;
 };
 struct TaaPush {
-    glm::vec2 resolution;
+    glm::vec2 outRes;
+    glm::vec2 inRes;
+    glm::vec2 jitter;
     float reset;
-    float pad;
+    float scale;
 };
 struct TonemapPush {
     VkDeviceAddress post, exposure;
@@ -621,21 +623,24 @@ void Renderer::createEnvironment() {
 }
 
 void Renderer::createTargets() {
-    VkExtent2D e = ctx->swapExtent;
+    VkExtent2D e = ctx->swapExtent;  // output resolution: TAA history and everything after it
+    // Scene resolution (G-buffer, lighting, AO, GI, Hi-Z): lower than the output when upscaling.
+    VkExtent2D r{std::max(1u, (uint32_t)std::lround(e.width / renderScale)), std::max(1u, (uint32_t)std::lround(e.height / renderScale))};
+    renderExtent = r;
     const VkImageUsageFlags att = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags st = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    gBase = ctx->createImage(kBaseFormat, e, att, VK_IMAGE_ASPECT_COLOR_BIT);
-    gNormal = ctx->createImage(kNormalFormat, e, att, VK_IMAGE_ASPECT_COLOR_BIT);
-    gEmission = ctx->createImage(kEmissionFormat, e, att, VK_IMAGE_ASPECT_COLOR_BIT);
-    velocity = ctx->createImage(kVelocityFormat, e, att, VK_IMAGE_ASPECT_COLOR_BIT);
-    depth = ctx->createImage(kDepthFormat, e, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+    gBase = ctx->createImage(kBaseFormat, r, att, VK_IMAGE_ASPECT_COLOR_BIT);
+    gNormal = ctx->createImage(kNormalFormat, r, att, VK_IMAGE_ASPECT_COLOR_BIT);
+    gEmission = ctx->createImage(kEmissionFormat, r, att, VK_IMAGE_ASPECT_COLOR_BIT);
+    velocity = ctx->createImage(kVelocityFormat, r, att, VK_IMAGE_ASPECT_COLOR_BIT);
+    depth = ctx->createImage(kDepthFormat, r, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                              VK_IMAGE_ASPECT_DEPTH_BIT);
-    hdr = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    hdr = ctx->createImage(kHdrFormat, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& pi : post) pi = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& d : dofHalf)
         d = ctx->createImage(kHdrFormat, {std::max(1u, e.width / 2), std::max(1u, e.height / 2)}, st, VK_IMAGE_ASPECT_COLOR_BIT);
     auto prevPow2 = [](uint32_t v) { uint32_t r = 1; while (r * 2 <= v) r *= 2; return r; };
-    hzbSize = {prevPow2(e.width), prevPow2(e.height)};
+    hzbSize = {prevPow2(r.width), prevPow2(r.height)};
     uint32_t hzbMips = 1;
     while ((std::max(hzbSize.width, hzbSize.height) >> hzbMips) > 0) hzbMips++;
     hzb = ctx->createImageEx(VK_FORMAT_R32_SFLOAT, hzbSize.width, hzbSize.height, hzbMips, 1, st,
@@ -643,9 +648,9 @@ void Renderer::createTargets() {
     for (uint32_t m = 0; m < hzbMips; m++)
         hzbMipViews.push_back(
             ctx->createView(hzb.image, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
-    aoRaw = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
-    giHalf = ctx->createImage(kHdrFormat, {(e.width + 1) / 2, (e.height + 1) / 2}, st, VK_IMAGE_ASPECT_COLOR_BIT);
-    ao = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    aoRaw = ctx->createImage(kAoFormat, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    giHalf = ctx->createImage(kHdrFormat, {(r.width + 1) / 2, (r.height + 1) / 2}, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    ao = ctx->createImage(kAoFormat, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& h : history) h = ctx->createImage(kHdrFormat, e, st | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
 
     uint32_t bw = std::max(1u, e.width / 2), bh = std::max(1u, e.height / 2);
@@ -957,6 +962,14 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         memcpy(lastShadowSettings, curSettings, sizeof(curSettings));
     }
 
+    float wantScale = rs.taa ? upscaleFactor(rs.upscaleMode) : 1.0f;
+    if (wantScale != renderScale) {
+        vkDeviceWaitIdle(dev);
+        renderScale = wantScale;
+        destroyTargets();
+        createTargets();
+    }
+
     uint32_t imageIndex = 0;
     VkResult acq = vkAcquireNextImageKHR(dev, ctx->swapchain, UINT64_MAX, fs.acquired, VK_NULL_HANDLE, &imageIndex);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) return false;
@@ -964,13 +977,19 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     VK_CHECK(vkResetFences(dev, 1, &fs.fence));
 
     // ---- per-frame constants
-    VkExtent2D ext = ctx->swapExtent;
+    VkExtent2D ext = ctx->swapExtent;  // output resolution
+    VkExtent2D rext = renderExtent;    // scene resolution
     float w = (float)ext.width, h = (float)ext.height;
+    float rw = (float)rext.width, rh = (float)rext.height;
     glm::mat4 proj = projection(cam, w / h);
     glm::mat4 projJ = proj;
+    glm::vec2 taaJitter(0.0f);
     if (rs.taa) {
-        uint32_t j = (uint32_t)(frameIndex % 16) + 1;
-        float jx = (halton(j, 2) - 0.5f) * 2.0f / w, jy = (halton(j, 3) - 0.5f) * 2.0f / h;
+        // Sub-pixel jitter (Halton 2,3) in render pixels; a longer sequence when upscaling so every output
+        // pixel gets samples close to it.
+        uint32_t len = std::max(16u, (uint32_t)std::ceil(8.0f * renderScale * renderScale));
+        uint32_t j = (uint32_t)(frameIndex % len) + 1;
+        float jx = (halton(j, 2) - 0.5f) * 2.0f / rw, jy = (halton(j, 3) - 0.5f) * 2.0f / rh;
         if (cam.ortho) {
             projJ[3][0] += jx;
             projJ[3][1] += jy;
@@ -978,6 +997,11 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             projJ[2][0] += jx;
             projJ[2][1] += jy;
         }
+    }
+    {
+        // Measure the image shift the jitter causes (sign conventions differ between projections).
+        glm::vec4 a = proj * glm::vec4(0.0f, 0.0f, -10.0f, 1.0f), b = projJ * glm::vec4(0.0f, 0.0f, -10.0f, 1.0f);
+        taaJitter = (glm::vec2(b) / b.w - glm::vec2(a) / a.w) * 0.5f * glm::vec2(rw, rh);
     }
     glm::mat4 viewProj = proj * cam.view;
     glm::mat4 viewProjJ = projJ * cam.view;
@@ -1005,7 +1029,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     fd.debugMode = rs.debugMode;
     fd.worldColor = light.worldColor;
     fd.iblIntensity = rs.iblIntensity;
-    fd.resolution = {w, h};
+    fd.resolution = {rw, rh};
+    fd.lodBias = renderScale > 1.0f ? -std::log2(renderScale) : 0.0f;
     uint32_t maxX = ctx->meshProps.maxTaskWorkGroupCount[0];
     uint32_t groupsX = std::max(1u, std::min(sv.taskCount, maxX));
     uint32_t groupsY = (sv.taskCount + groupsX - 1) / groupsX;
@@ -1016,7 +1041,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     fd.aoRadius = rs.aoRadius;
     fd.aoStrength = rs.aoStrength;
     fd.frameIndex = (uint32_t)frameIndex;
-    fd.projScale = cam.ortho ? 0.5f * h / cam.orthoHalfHeight : 0.5f * h / std::tan(cam.fovY * 0.5f);
+    fd.projScale = cam.ortho ? 0.5f * rh / cam.orthoHalfHeight : 0.5f * rh / std::tan(cam.fovY * 0.5f);
     fd.envMips = (float)kSpecMips;
     fd.shadowMapSize = (float)shadowSize;
     fd.lodCamPos = camPos;
@@ -1195,7 +1220,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     mv.p00 = proj[0][0];
     mv.p11 = std::fabs(proj[1][1]);
     mv.znear = cam.nearZ;
-    mv.resolution = {w, h};
+    mv.resolution = {rw, rh};
     mv.hzbSize = {(float)hzbSize.width, (float)hzbSize.height};
     views[1] = mv;
     if (occlusion) {
@@ -1369,14 +1394,14 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         da.clearValue.depthStencil = {0.0f, 0};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        ri.renderArea = {{0, 0}, ext};
+        ri.renderArea = {{0, 0}, rext};
         ri.layerCount = 1;
         ri.colorAttachmentCount = 4;
         ri.pColorAttachments = color;
         ri.pDepthAttachment = &da;
         vkCmdBeginRendering(cmd, &ri);
-        VkViewport vp{0, 0, w, h, 0, 1};
-        VkRect2D sc{{0, 0}, ext};
+        VkViewport vp{0, 0, rw, rh, 0, 1};
+        VkRect2D sc{{0, 0}, rext};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
         if (sv.taskCount > 0) {
@@ -1397,7 +1422,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         imageBarrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        int32_t sw = (int32_t)ext.width, sh = (int32_t)ext.height;
+        int32_t sw = (int32_t)rext.width, sh = (int32_t)rext.height;
         for (uint32_t m = 0; m < (uint32_t)hzbMipViews.size(); m++) {
             int32_t dw = std::max(1, (int32_t)hzbSize.width >> m), dh = std::max(1, (int32_t)hzbSize.height >> m);
             HzbPush hp{sw, sh, dw, dh};
@@ -1434,7 +1459,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, GEN = VK_IMAGE_LAYOUT_GENERAL;
-    uint32_t gx = (ext.width + 7) / 8, gy = (ext.height + 7) / 8;
+    uint32_t gx = (rext.width + 7) / 8, gy = (rext.height + 7) / 8;     // scene-resolution passes
+    uint32_t ogx = (ext.width + 7) / 8, ogy = (ext.height + 7) / 8;     // output-resolution passes
     FramePush fp{fs.frameData.address, fs.lights.address, fs.shadowViews.address, 0.0f, 0.0f};
 
     // ---- 2b. voxel GI clipmap, per updated level: voxelize (coarse LOD) -> inject light -> 3D mips
@@ -1576,14 +1602,14 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     if (rs.taa) {
         Image& prevH = history[historyIndex];
         Image& curH = history[historyIndex ^ 1];
-        TaaPush tp{{w, h}, historyValid ? 0.0f : 1.0f, 0.0f};
+        TaaPush tp{{w, h}, {rw, rh}, taaJitter, historyValid ? 0.0f : 1.0f, renderScale};
         dispatch(cmd, taaPass,
                  {{pointSampler, hdr.view, GEN},
                   {pointSampler, depth.view, RO},
                   {pointSampler, velocity.view, RO},
                   {linearSampler, prevH.view, GEN},
                   {VK_NULL_HANDLE, curH.view, GEN}},
-                 &tp, sizeof(tp), gx, gy);
+                 &tp, sizeof(tp), ogx, ogy);
         computeToCompute(cmd);
         historyIndex ^= 1;
         historyValid = true;
@@ -1605,7 +1631,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         pd.exposureMul = fd.exposure;
         pd.autoExposure = rs.autoExposure ? 1u : 0u;
         pd.exposureComp = rs.exposure + rs.exposureCompensation;
-        pd.sharpen = lit ? rs.sharpen : 0.0f;
+        // Upscaled images are a little softer: sharpen more (like FSR's RCAS), still clamped and halo-free.
+        pd.sharpen = lit ? std::min(1.0f, rs.sharpen + 0.3f * (renderScale - 1.0f)) : 0.0f;
         pd.bloomIntensity = (rs.bloom && lit) ? rs.bloomIntensity : 0.0f;
         pd.lensDirt = rs.lensDirt;
         pd.viewTransform = rs.viewTransform;
@@ -1659,7 +1686,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         pp.mode = 2u;
         dispatch(cmd, dofPass, {{pointSampler, finalImage->view, GEN}, {pointSampler, depth.view, RO},
                                 {linearSampler, dofHalf[1].view, GEN}, {VK_NULL_HANDLE, post[postIndex].view, GEN}},
-                 &pp, sizeof(pp), gx, gy);
+                 &pp, sizeof(pp), ogx, ogy);
         computeToCompute(cmd);
         finalImage = &post[postIndex];
         postIndex ^= 1;
@@ -1668,7 +1695,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         PostPassPush pp{fs.frameData.address, fs.postData.address, 0u, 0u};
         dispatch(cmd, motionBlurPass, {{pointSampler, finalImage->view, GEN}, {pointSampler, velocity.view, RO},
                                        {pointSampler, depth.view, RO}, {VK_NULL_HANDLE, post[postIndex].view, GEN}},
-                 &pp, sizeof(pp), gx, gy);
+                 &pp, sizeof(pp), ogx, ogy);
         computeToCompute(cmd);
         finalImage = &post[postIndex];
         postIndex ^= 1;
