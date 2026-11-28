@@ -15,7 +15,7 @@ import numpy as np
 from mathutils import Vector
 
 MAGIC = 0x31545242  # "BRT1"
-PROTOCOL_VERSION = 5  # bump whenever the renderer needs a newer add-on
+PROTOCOL_VERSION = 6  # bump whenever the renderer needs a newer add-on
 MSG_VIEW = 12
 VIEW_TRANSFORMS = {"AgX": 0, "Filmic": 1, "Standard": 2, "Khronos PBR Neutral": 3}
 MSG_HELLO = 1
@@ -160,8 +160,29 @@ def _image_of(socket):
     return None, 0
 
 
+ALPHA_OPAQUE, ALPHA_CLIP, ALPHA_BLEND = 0, 1, 2
+
+
+def _input(node, *names):
+    """First existing input socket among `names` (socket names changed between Blender versions)."""
+    for n in names:
+        s = node.inputs.get(n)
+        if s is not None:
+            return s
+    return None
+
+
+def _blended(mat):
+    """True when the material asks for real alpha blending (EEVEE 'Blended' / legacy 'Alpha Blend')."""
+    method = getattr(mat, "surface_render_method", None)
+    if method is not None:
+        return method == "BLENDED"
+    return getattr(mat, "blend_method", "OPAQUE") == "BLEND"
+
+
 class _Material:
-    __slots__ = ("base", "metallic", "roughness", "emission", "flags", "tex", "channels", "normal_strength")
+    __slots__ = ("base", "metallic", "roughness", "emission", "flags", "tex", "channels", "normal_strength",
+                 "transmission", "ior", "alpha", "alpha_mode", "alpha_from_tex")
 
     def __init__(self):
         self.base = (0.8, 0.8, 0.8, 1.0)
@@ -171,6 +192,11 @@ class _Material:
         self.tex = {"base": None, "metal": None, "rough": None, "normal": None, "emission": None}
         self.channels = 0
         self.normal_strength = 1.0
+        self.transmission = 0.0   # 1 = glass
+        self.ior = 1.45
+        self.alpha = 1.0
+        self.alpha_mode = ALPHA_OPAQUE
+        self.alpha_from_tex = False  # alpha = base colour texture's alpha channel
 
 
 def _material_params(mat):
@@ -191,6 +217,18 @@ def _material_params(mat):
         if img is not None:
             m.tex["emission"] = img
             m.emission = (st, st, st)
+        return m
+    if surf is not None and surf.type in ("BSDF_GLASS", "BSDF_REFRACTION"):
+        # Glass / Refraction BSDF: fully transmissive dielectric tinted by its colour.
+        m.base = tuple(surf.inputs["Color"].default_value)
+        m.roughness = surf.inputs["Roughness"].default_value
+        m.ior = surf.inputs["IOR"].default_value
+        m.transmission = 1.0
+        m.metallic = 0.0
+        img, _ = _image_of(surf.inputs["Color"])
+        if img is not None:
+            m.tex["base"] = img
+            m.base = (1.0, 1.0, 1.0, 1.0)
         return m
     if node is None:
         m.base = tuple(mat.diffuse_color)
@@ -216,6 +254,24 @@ def _material_params(mat):
         if img is not None:
             m.tex["normal"] = img
             m.normal_strength = nmap.inputs["Strength"].default_value
+    tr = _input(node, "Transmission Weight", "Transmission")
+    if tr is not None:
+        m.transmission = tr.default_value
+    ior = _input(node, "IOR")
+    if ior is not None:
+        m.ior = ior.default_value
+    alpha_in = _input(node, "Alpha")
+    if alpha_in is not None:
+        if alpha_in.is_linked:
+            img, ch = _image_of(alpha_in)
+            if img is not None and img == m.tex["base"] and ch == 3:
+                # The usual leaves / decals setup: Image Texture Alpha -> Principled Alpha.
+                m.alpha_from_tex = True
+                m.alpha_mode = ALPHA_BLEND if _blended(mat) else ALPHA_CLIP
+        else:
+            m.alpha = alpha_in.default_value
+            if m.alpha < 0.999:
+                m.alpha_mode = ALPHA_BLEND
     ec = node.inputs.get("Emission Color")
     es = node.inputs.get("Emission Strength")
     if ec is not None and es is not None:
@@ -527,8 +583,10 @@ class Bridge:
                 self.next_mesh_id += 1
             tex = [self._texture(mat.tex[k]) for k in ("base", "metal", "rough", "normal", "emission")]
             flags = mat.flags | (MESH_HAS_UV if uv is not None else 0)
-            header = struct.pack("<I4f2f3fI5iIfI", mesh_id, *mat.base[:4], mat.metallic, mat.roughness, *mat.emission,
-                                 flags, *tex, mat.channels, mat.normal_strength, corners)
+            base = (*mat.base[:3], mat.alpha)
+            header = struct.pack("<I4f2f3fI5iIf2fIII", mesh_id, *base, mat.metallic, mat.roughness, *mat.emission,
+                                 flags, *tex, mat.channels, mat.normal_strength, mat.transmission, mat.ior,
+                                 mat.alpha_mode, 1 if mat.alpha_from_tex else 0, corners)
             chunks = [header, pos.tobytes(), nrm.tobytes()]
             if uv is not None:
                 chunks.append(uv.tobytes())

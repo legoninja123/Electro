@@ -55,15 +55,18 @@ struct GpuInstance {
     int32_t texBase, texMetal, texRough, texNormal, texEmission;  // bindless slots, -1 = none
     uint32_t texChannels;    // roughness channel (bits 0-1), metallic channel (bits 2-3)
     float normalStrength;
-    float pad;
+    float transmission;      // 0 = opaque, 1 = glass
+    float ior;
+    float alphaCutoff;       // alpha clip threshold (0 = no clipping); alpha = baseColor.a (x texture alpha)
 };
 static_assert(sizeof(GpuVertex) == 32);
 static_assert(sizeof(GpuMeshlet) == 96);
 static_assert(sizeof(GpuMesh) == 40);
-static_assert(sizeof(GpuInstance) == 260);
+static_assert(sizeof(GpuInstance) == 268);
 
 enum : uint32_t { MAT_DOUBLE_SIDED = 1u };
-enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u };
+enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u, INST_TRANSPARENT = 8u, INST_ALPHA_TEX = 16u, INST_ALPHA_CLIP = 32u };
+enum : uint32_t { ALPHA_OPAQUE = 0u, ALPHA_CLIP = 1u, ALPHA_BLEND = 2u };
 
 struct Material {
     glm::vec4 baseColor{0.8f, 0.8f, 0.8f, 1.0f};
@@ -75,6 +78,11 @@ struct Material {
     int32_t texBase = -1, texMetal = -1, texRough = -1, texNormal = -1, texEmission = -1;
     uint32_t texChannels = 0;
     float normalStrength = 1.0f;
+    float transmission = 0.0f;  // glass
+    float ior = 1.45f;
+    uint32_t alphaMode = ALPHA_OPAQUE;
+    bool alphaFromTexture = false;
+    bool transparent() const { return transmission > 0.001f || alphaMode == ALPHA_BLEND; }
 };
 
 class TextureManager;
@@ -90,6 +98,10 @@ struct SceneGpuView {
     VkDeviceAddress instances = 0;
     VkDeviceAddress tasks = 0;
     uint32_t taskCount = 0;
+    VkDeviceAddress transTasks = 0;  // glass / alpha-blended objects, sorted back to front
+    uint32_t transTaskCount = 0;
+    VkDeviceAddress maskTasks = 0;   // shadow casters that are cut out or partially transparent
+    uint32_t maskTaskCount = 0;
 };
 
 class ThreadPool {
@@ -123,7 +135,8 @@ public:
 
     // Called once per frame on the main thread: uploads finished meshes, frees old buffers.
     void update(uint64_t frameIndex);
-    SceneGpuView prepare(uint32_t slot);
+    // camPos: transparent objects are sorted back to front from it every frame.
+    SceneGpuView prepare(uint32_t slot, const glm::vec3& camPos);
 
     uint64_t totalTriangles() const { return totalTris; }
     uint64_t totalClusters() const { return totalClusterCount; }
@@ -159,7 +172,8 @@ private:
         glm::vec4 sphere{0.0f};
     };
     struct SlotBuffers {
-        Buffer meshes, instances, tasks;
+        Buffer meshes, instances, tasks, transTasks, maskTasks;
+        uint32_t maskTaskCount = 0;
         uint64_t version = ~0ull;
         uint32_t taskCount = 0;
     };
@@ -191,7 +205,14 @@ private:
     uint64_t cpuVersion = 0;
     std::vector<GpuMesh> cpuMeshes;
     std::vector<GpuInstance> cpuInstances;
-    std::vector<glm::uvec2> cpuTasks;
+    std::vector<glm::uvec2> cpuTasks;      // opaque (and alpha-clipped) objects
+    struct TransGroup {
+        uint32_t instance, meshletCount;
+        glm::vec3 center;
+    };
+    std::vector<TransGroup> transGroups;   // glass / alpha-blended objects
+    std::vector<glm::uvec2> cpuTransTasks;
+    std::vector<glm::uvec2> cpuMaskTasks;  // alpha-clipped + transparent (shadow mask pass)
     uint64_t totalTris = 0;
     uint64_t totalClusterCount = 0;
     glm::vec3 boundsCenter{0.0f};

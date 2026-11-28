@@ -8,13 +8,17 @@
 #define INST_MIRRORED     1u
 #define INST_NONUNIFORM   2u
 #define INST_DOUBLE_SIDED 4u
+#define INST_TRANSPARENT  8u
+#define INST_ALPHA_TEX    16u
+#define INST_ALPHA_CLIP   32u
 
 #define VIEW_ORTHO        1u
 #define VIEW_SHADOW       2u
 #define VIEW_SINGLE_SIDED 4u   // treat every caster as single-sided (closed meshes)
 #define VIEW_EARLY        8u   // occlusion pass 1: draw what was visible last frame
 #define VIEW_LATE         16u  // occlusion pass 2: test against the Hi-Z, draw the newly visible
-#define VIEW_VOXEL        32u  // voxelization: box culling, own LOD, no backface / small-triangle culling
+#define VIEW_VOXEL        32u
+#define VIEW_BACKFACES    64u  // draw only faces turned away from the camera (glass thickness pass)  // voxelization: box culling, own LOD, no backface / small-triangle culling
 
 #define FRAME_ORTHO       1u
 #define FRAME_SHADOWS     2u
@@ -100,6 +104,7 @@ struct ViewData {
     vec3 viewDir; float p00;
     vec2 resolution; float p11; float znear;
     vec2 hzbSize; float pad0; float pad1;
+    uint taskCount; uint taskDispatchX; float pad2; float pad3;  // non-zero: this view draws its own task list
 };
 
 struct Vertex { vec3 pos; vec3 nrm; vec2 uv; };
@@ -138,7 +143,9 @@ struct Instance {
     int texBase; int texMetal; int texRough; int texNormal; int texEmission;
     uint texChannels;   // roughness channel bits 0-1, metallic channel bits 2-3
     float normalStrength;
-    float pad;
+    float transmission; // 0 = opaque, 1 = glass
+    float ior;
+    float alphaCutoff;  // alpha clip threshold (0 = none)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FrameRef    { FrameData f; };

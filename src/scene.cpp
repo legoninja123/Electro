@@ -71,6 +71,8 @@ void Scene::destroy() {
         ctx->destroyBuffer(s.meshes);
         ctx->destroyBuffer(s.instances);
         ctx->destroyBuffer(s.tasks);
+        ctx->destroyBuffer(s.transTasks);
+        ctx->destroyBuffer(s.maskTasks);
     }
 }
 
@@ -294,6 +296,8 @@ void Scene::rebuildCpuArrays() {
     cpuMeshes.clear();
     cpuInstances.clear();
     cpuTasks.clear();
+    transGroups.clear();
+    cpuMaskTasks.clear();
     totalTris = 0;
     totalClusterCount = 0;
     std::unordered_map<uint32_t, uint32_t> tableIndex;
@@ -333,11 +337,24 @@ void Scene::rebuildCpuArrays() {
         g.texEmission = textures->slot(m.mat.texEmission);
         g.texChannels = m.mat.texChannels;
         g.normalStrength = m.mat.normalStrength;
+        g.transmission = std::clamp(m.mat.transmission, 0.0f, 1.0f);
+        g.ior = std::max(m.mat.ior, 1.0f);
+        g.alphaCutoff = m.mat.alphaMode == ALPHA_CLIP ? 0.5f : 0.0f;
+        if (m.mat.alphaFromTexture) g.flags |= INST_ALPHA_TEX;
+        if (g.alphaCutoff > 0.0f) g.flags |= INST_ALPHA_CLIP;
+        if (m.mat.transparent()) g.flags |= INST_TRANSPARENT;
         g.meshIndex = ti->second;
         g.boundsSphere = glm::vec4(glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f)), m.sphere.w * smax);
         uint32_t gi = (uint32_t)cpuInstances.size();
         cpuInstances.push_back(g);
-        for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuTasks.push_back({gi, s});
+        if (g.flags & (INST_TRANSPARENT | INST_ALPHA_CLIP))
+            for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuMaskTasks.push_back({gi, s});
+        if (g.flags & INST_TRANSPARENT) {
+            // Drawn separately after lighting (sorted every frame); not in shadows / GI voxels.
+            transGroups.push_back({gi, m.meshletCount, glm::vec3(g.boundsSphere)});
+        } else {
+            for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuTasks.push_back({gi, s});
+        }
         totalTris += m.triangleCount;
         totalClusterCount += m.meshletCount;
         glm::vec3 c = glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f));
@@ -361,7 +378,7 @@ void Scene::ensure(Buffer& b, size_t bytes) {
     b = ctx->createBuffer(bytes + bytes / 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
 }
 
-SceneGpuView Scene::prepare(uint32_t slot) {
+SceneGpuView Scene::prepare(uint32_t slot, const glm::vec3& camPos) {
     SlotBuffers& s = slots[slot];
     if (s.version != version_) {
         if (cpuVersion != version_) rebuildCpuArrays();
@@ -378,7 +395,31 @@ SceneGpuView Scene::prepare(uint32_t slot) {
         ctx->flush(s.instances);
         ctx->flush(s.tasks);
         s.taskCount = (uint32_t)cpuTasks.size();
+        size_t kb = cpuMaskTasks.size() * sizeof(glm::uvec2);
+        ensure(s.maskTasks, kb);
+        if (kb) memcpy(s.maskTasks.mapped, cpuMaskTasks.data(), kb);
+        ctx->flush(s.maskTasks);
+        s.maskTaskCount = (uint32_t)cpuMaskTasks.size();
         s.version = version_;
     }
-    return {s.meshes.address, s.instances.address, s.tasks.address, s.taskCount};
+    // Transparent objects back to front (rebuilt every frame: the camera moves).
+    uint32_t transCount = 0;
+    if (!transGroups.empty()) {
+        std::vector<uint32_t> order(transGroups.size());
+        for (uint32_t i = 0; i < order.size(); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            glm::vec3 da = transGroups[a].center - camPos, db = transGroups[b].center - camPos;
+            return glm::dot(da, da) > glm::dot(db, db);
+        });
+        cpuTransTasks.clear();
+        for (uint32_t i : order)
+            for (uint32_t c = 0; c < transGroups[i].meshletCount; c += 32) cpuTransTasks.push_back({transGroups[i].instance, c});
+        size_t bytes = cpuTransTasks.size() * sizeof(glm::uvec2);
+        ensure(s.transTasks, bytes);
+        memcpy(s.transTasks.mapped, cpuTransTasks.data(), bytes);
+        ctx->flush(s.transTasks);
+        transCount = (uint32_t)cpuTransTasks.size();
+    }
+    return {s.meshes.address, s.instances.address, s.tasks.address, s.taskCount,
+            transCount ? s.transTasks.address : 0, transCount, s.maskTaskCount ? s.maskTasks.address : 0, s.maskTaskCount};
 }

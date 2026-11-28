@@ -21,6 +21,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | HDRI worlds | Blender Environment Texture (+ strength, Mapping Z rotation) baked into IBL and GI, sharp equirect background |
 | Sky & reflections | Physically based Rayleigh/Mie atmosphere baked to a cubemap, GGX-prefiltered specular IBL + irradiance, horizon & specular occlusion, sun disk |
 | Ambient occlusion | Horizon-based AO with interleaved pattern + matching depth/normal-aware blur (stable, no temporal noise) |
+| Glass & transparency | Principled BSDF transmission / IOR / roughness, Glass and Refraction BSDF, Alpha (constant or image alpha). Glass: screen-space ray-traced refraction through the object (back-face thickness pass: Snell refraction in and out, total internal reflection, so solid glass inverts the scene behind it; thin panes stay undistorted), traced reflections, dielectric Fresnel from the IOR, frosted glass (multi-ray + blurred scene mips), base-colour tint, sun/light highlights with shadows, voxel GI and sky fallback for rays leaving the screen. Partial (dithered) shadows from glass and alpha-blended objects, cut-out shadows from alpha-clipped ones. Alpha clip in the G-buffer, alpha blend sorted back to front. Not yet: caustics, glass seen through glass (inner layer) |
 | Upscaling | Temporal upscaling (FSR 2-style, built into the TAA): Quality 1.5x, Balanced 1.7x, Performance 2x, Ultra Performance 3x. Scene passes (G-buffer, lighting, GI, AO, Hi-Z) run at the render resolution; jittered samples are reconstructed at full resolution with distance-weighted blending into the history, texture mip bias and scale-aware sharpening. 47M-triangle benchmark: 13.0 ms native, 9.9 ms Quality, 8.7 ms Balanced, 6.0 ms Ultra Performance |
 | Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up) with tint and lens dirt, histogram auto exposure (eye adaptation), depth of field (half-res bokeh gather, Blender camera DOF sync or auto focus), camera motion blur, halo-free sharpening, dither |
 | Color | AgX (+ Blender looks), Filmic, Standard, Khronos PBR Neutral; synced from Blender's color management; white balance, contrast, saturation, lift/gamma/gain, vignette, chromatic aberration, film grain |
@@ -29,7 +30,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
 Roadmap: cluster hierarchy (BVH) traversal,
-software rasterizer for tiny triangles, transparency / alpha clip, texture compression (BC7), FSR 3.1.
+software rasterizer for tiny triangles, caustics, texture compression (BC7).
 
 ### Measured (GTX 1660 Super)
 
@@ -87,12 +88,12 @@ Laptop options in the Camera tab: Emulate 3 button mouse (Alt + LMB), Emulate nu
 ## Blender add-on (Blender 4.2+, tested on 5.2)
 
 1. `blender --command extension build --source-dir blender_addon/blender_rt_bridge --output-dir dist`
-2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.5.0.zip` (then **restart Blender**, add-on code is not reloaded)
+2. Blender > Preferences > Get Extensions > Install from Disk > `dist/blender_rt_bridge-0.6.0.zip` (then **restart Blender**, add-on code is not reloaded)
 3. 3D View sidebar (N) > **Blender RT** > **Launch Renderer** (or start the exe and press **Connect**).
 
-Supported materials: Emission shader, Principled Volume (as fog), Principled BSDF with constant values or Image Texture nodes (directly, through
+Supported materials: Emission shader, Glass / Refraction BSDF, Principled transmission + IOR + Alpha (clip or blend), Principled Volume (as fog), Principled BSDF with constant values or Image Texture nodes (directly, through
 reroutes, or one channel through Separate Color), Normal Map node, emission. Not yet: procedural texture
-nodes, mix shaders, transparency. Images larger than "Max Texture Size" (add-on panel) are downscaled.
+nodes, mix shaders. Images larger than "Max Texture Size" (add-on panel) are downscaled.
 
 ## Layout
 

@@ -46,6 +46,11 @@ void main() {
     outVelocity = (cur - prev) * 0.5;
 
     Instance inst = pc.instances.i[vInstance];
+    if (inst.alphaCutoff > 0.0) {  // alpha clip (leaves, fences, decals)
+        float alpha = inst.baseColor.a;
+        if ((inst.flags & INST_ALPHA_TEX) != 0u && inst.texBase >= 0) alpha *= sampleTex(inst.texBase, vUV).a;
+        if (alpha < inst.alphaCutoff) discard;
+    }
     float nlen = length(vNormal);
     vec3 N = nlen > 1e-8 ? vNormal / nlen : vec3(0.0, 0.0, 1.0);
     if (!gl_FrontFacing) N = -N;

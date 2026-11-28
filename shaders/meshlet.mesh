@@ -4,7 +4,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// Compiled twice: G-buffer variant and depth-only shadow variant (-DSHADOW_PASS).
+// Compiled three times: G-buffer variant, depth-only shadow variant (-DSHADOW_PASS) and shadow variant for
+// cut-out / partially transparent casters (-DSHADOW_MASK: + instance and UV for the fragment shader).
+#ifdef SHADOW_MASK
+#define SHADOW_PASS
+#endif
 layout(local_size_x = 32) in;
 layout(triangles, max_vertices = 64, max_primitives = 124) out;
 
@@ -19,6 +23,10 @@ layout(location = 4) flat out uint vInstance[];
 layout(location = 5) flat out uint vMeshlet[];
 layout(location = 6) flat out uint vLevel[];
 layout(location = 7) out vec2 vUV[];
+#endif
+#ifdef SHADOW_MASK
+layout(location = 0) flat out uint vInstance[];
+layout(location = 1) out vec2 vUV[];
 #endif
 
 shared vec4 sClip[64];
@@ -78,6 +86,10 @@ void main() {
         vLevel[i] = (m.counts >> 16) & 0xFFu;
         vUV[i] = v.uv;
 #endif
+#ifdef SHADOW_MASK
+        vInstance[i] = instIndex;
+        vUV[i] = v.uv;
+#endif
     }
     barrier();
 
@@ -98,7 +110,8 @@ void main() {
             vec2 pa = ca.xy / ca.w, pb = cb.xy / cb.w, pcc = cc.xy / cc.w;
             // Front faces are counter-clockwise on screen; in y-down NDC that is a negative signed area.
             float area = (pb.x - pa.x) * (pcc.y - pa.y) - (pb.y - pa.y) * (pcc.x - pa.x);
-            if (!doubleSided && area > 0.0) cull = true;
+            if ((pc.view.v.flags & VIEW_BACKFACES) != 0u) cull = area <= 0.0;  // keep only back faces
+            else if (!doubleSided && area > 0.0) cull = true;
             // Small primitive culling: triangle covers no pixel/texel center.
             vec2 sa = (pa * 0.5 + 0.5) * res, sb = (pb * 0.5 + 0.5) * res, sc = (pcc * 0.5 + 0.5) * res;
             vec2 bmin = min(sa, min(sb, sc)), bmax = max(sa, max(sb, sc));

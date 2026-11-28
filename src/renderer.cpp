@@ -23,6 +23,7 @@ static constexpr uint32_t kIrrSize = 16;
 static constexpr uint32_t FRAME_ORTHO = 1u, FRAME_SHADOWS = 2u, FRAME_AO = 4u, FRAME_LOD = 8u;
 static constexpr uint32_t VIEW_ORTHO = 1u, VIEW_SHADOW = 2u, VIEW_SINGLE_SIDED = 4u, VIEW_EARLY = 8u, VIEW_LATE = 16u,
                           VIEW_VOXEL = 32u;
+static constexpr uint32_t VIEW_BACKFACES = 64u;
 static constexpr uint32_t GI_DIFFUSE = 1u, GI_SPECULAR = 2u, GI_SSR = 4u, GI_MULTIBOUNCE = 8u;
 struct VoxelMipPush {
     int32_t dstSize;
@@ -31,6 +32,10 @@ struct VoxelMipPush {
 
 struct DrawPush {
     VkDeviceAddress frame, view, meshes, instances, tasks, stats, visibility;
+};
+struct GlassPush {  // DrawPush + what the glass shader needs for lights
+    DrawPush d;
+    VkDeviceAddress lights, shadowViews;
 };
 struct HzbPush {
     int32_t srcW, srcH, dstW, dstH;
@@ -462,6 +467,110 @@ void Renderer::createPipelines() {
         vkDestroyShaderModule(dev, frag, nullptr);
     }
 
+    // ---- glass / transparency: back-face thickness pass + forward shading (blended)
+    {
+        VkDescriptorSetLayoutBinding b[10];
+        for (uint32_t i = 0; i < 10; i++)
+            b[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                    i == 0 ? (VkShaderStageFlags)VK_SHADER_STAGE_TASK_BIT_EXT : (VkShaderStageFlags)VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        sci.bindingCount = 10;
+        sci.pBindings = b;
+        VK_CHECK(vkCreateDescriptorSetLayout(dev, &sci, nullptr, &transSetLayout));
+        VkPushConstantRange pcr{drawStages, 0, sizeof(GlassPush)};
+        VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkDescriptorSetLayout layouts[2] = {transSetLayout, textures->setLayout};
+        lci.setLayoutCount = 2;
+        lci.pSetLayouts = layouts;
+        lci.pushConstantRangeCount = 1;
+        lci.pPushConstantRanges = &pcr;
+        VK_CHECK(vkCreatePipelineLayout(dev, &lci, nullptr, &transLayout));
+
+        VkShaderModule task = ctx->loadShader("meshlet.task.spv");
+        VkShaderModule mesh = ctx->loadShader("meshlet.mesh.spv");
+        VkShaderModule backFrag = ctx->loadShader("trans_back.frag.spv");
+        VkShaderModule glassFrag = ctx->loadShader("glass.frag.spv");
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;  // culled per primitive in the mesh shader
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_GREATER;
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dsi.dynamicStateCount = 2;
+        dsi.pDynamicStates = dyn;
+
+        // back faces: outward normal + depth of the nearest back face
+        {
+            VkPipelineShaderStageCreateInfo stages[3] = {stage(VK_SHADER_STAGE_TASK_BIT_EXT, task),
+                                                         stage(VK_SHADER_STAGE_MESH_BIT_EXT, mesh),
+                                                         stage(VK_SHADER_STAGE_FRAGMENT_BIT, backFrag)};
+            VkPipelineColorBlendAttachmentState att{};
+            att.colorWriteMask = 0xF;
+            VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cb.attachmentCount = 1;
+            cb.pAttachments = &att;
+            VkFormat fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+            VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachmentFormats = &fmt;
+            ri.depthAttachmentFormat = kDepthFormat;
+            VkGraphicsPipelineCreateInfo gci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+            gci.stageCount = 3;
+            gci.pStages = stages;
+            gci.pViewportState = &vp;
+            gci.pRasterizationState = &rs;
+            gci.pMultisampleState = &msaa;
+            gci.pDepthStencilState = &ds;
+            gci.pColorBlendState = &cb;
+            gci.pDynamicState = &dsi;
+            gci.layout = transLayout;
+            VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &transBackPipeline));
+        }
+        // glass / alpha: HDR colour + velocity, blended with the shader's alpha, depth tested and written
+        {
+            VkPipelineShaderStageCreateInfo stages[3] = {stage(VK_SHADER_STAGE_TASK_BIT_EXT, task),
+                                                         stage(VK_SHADER_STAGE_MESH_BIT_EXT, mesh),
+                                                         stage(VK_SHADER_STAGE_FRAGMENT_BIT, glassFrag)};
+            VkPipelineColorBlendAttachmentState att[2]{};
+            for (auto& a : att) {
+                a.blendEnable = VK_TRUE;
+                a.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                a.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                a.colorBlendOp = VK_BLEND_OP_ADD;
+                a.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                a.alphaBlendOp = VK_BLEND_OP_ADD;
+                a.colorWriteMask = 0xF;
+            }
+            VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cb.attachmentCount = 2;
+            cb.pAttachments = att;
+            VkFormat fmts[2] = {kHdrFormat, kVelocityFormat};
+            VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            ri.colorAttachmentCount = 2;
+            ri.pColorAttachmentFormats = fmts;
+            ri.depthAttachmentFormat = kDepthFormat;
+            VkGraphicsPipelineCreateInfo gci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+            gci.stageCount = 3;
+            gci.pStages = stages;
+            gci.pViewportState = &vp;
+            gci.pRasterizationState = &rs;
+            gci.pMultisampleState = &msaa;
+            gci.pDepthStencilState = &ds;
+            gci.pColorBlendState = &cb;
+            gci.pDynamicState = &dsi;
+            gci.layout = transLayout;
+            VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &glassPipeline));
+        }
+        for (VkShaderModule m : {task, mesh, backFrag, glassFrag}) vkDestroyShaderModule(dev, m, nullptr);
+    }
+
     // ---- shadow depth (task -> mesh, no fragment shader)
     {
         VkShaderModule task = ctx->loadShader("meshlet.task.spv");
@@ -499,6 +608,18 @@ void Renderer::createPipelines() {
         VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &shadowPipeline));
         rs.depthClampEnable = VK_FALSE;  // perspective light views clip normally
         VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &localShadowPipeline));
+        // Cut-out / partially transparent casters (sun cascades): + fragment shader that discards.
+        rs.depthClampEnable = VK_TRUE;
+        VkShaderModule maskMesh = ctx->loadShader("meshlet_shadowmask.mesh.spv");
+        VkShaderModule maskFrag = ctx->loadShader("shadow_mask.frag.spv");
+        VkPipelineShaderStageCreateInfo maskStages[3] = {stage(VK_SHADER_STAGE_TASK_BIT_EXT, task),
+                                                         stage(VK_SHADER_STAGE_MESH_BIT_EXT, maskMesh),
+                                                         stage(VK_SHADER_STAGE_FRAGMENT_BIT, maskFrag)};
+        gci.stageCount = 3;
+        gci.pStages = maskStages;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, nullptr, &shadowMaskPipeline));
+        vkDestroyShaderModule(dev, maskMesh, nullptr);
+        vkDestroyShaderModule(dev, maskFrag, nullptr);
         vkDestroyShaderModule(dev, task, nullptr);
         vkDestroyShaderModule(dev, mesh, nullptr);
     }
@@ -542,6 +663,7 @@ void Renderer::createPipelines() {
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S}, sizeof(FramePush));
     giDiffusePass = makeCompute("gi_diffuse.comp.spv", {S, S, S, S, I}, sizeof(FramePush));
+    scenePyramidPass = makeCompute("scene_pyramid.comp.spv", {S, I, S, I}, sizeof(int32_t));
     voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I, S, S, S}, sizeof(FramePush));
     fogInjectPass = makeCompute("fog_inject.comp.spv", {S, S, S, I, S, S}, sizeof(FramePush));
     fogIntegratePass = makeCompute("fog_integrate.comp.spv", {S, I}, sizeof(FramePush));
@@ -635,7 +757,19 @@ void Renderer::createTargets() {
     velocity = ctx->createImage(kVelocityFormat, r, att, VK_IMAGE_ASPECT_COLOR_BIT);
     depth = ctx->createImage(kDepthFormat, r, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                              VK_IMAGE_ASPECT_DEPTH_BIT);
-    hdr = ctx->createImage(kHdrFormat, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    hdr = ctx->createImage(kHdrFormat, r, st | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);  // + glass pass
+    {
+        uint32_t mips = 1;
+        while (mips < 7 && std::min(r.width >> mips, r.height >> mips) >= 4) mips++;
+        sceneColor = ctx->createImageEx(kHdrFormat, r.width, r.height, mips, 1, st, VK_IMAGE_ASPECT_COLOR_BIT, false);
+        for (uint32_t m = 0; m < mips; m++)
+            sceneColorMipViews.push_back(
+                ctx->createView(sceneColor.image, kHdrFormat, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
+        opaqueDepth = ctx->createImage(VK_FORMAT_R32_SFLOAT, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
+        backDepth = ctx->createImage(kDepthFormat, r, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                     VK_IMAGE_ASPECT_DEPTH_BIT);
+        backNormal = ctx->createImage(VK_FORMAT_R16G16B16A16_SFLOAT, r, att, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     for (auto& pi : post) pi = ctx->createImage(kHdrFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& d : dofHalf)
         d = ctx->createImage(kHdrFormat, {std::max(1u, e.width / 2), std::max(1u, e.height / 2)}, st, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -663,7 +797,7 @@ void Renderer::createTargets() {
 
     // Compute-written images live in GENERAL for their whole life.
     ctx->immediateSubmit([&](VkCommandBuffer cmd) {
-        for (VkImage img : {hdr.image, giHalf.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
+        for (VkImage img : {hdr.image, sceneColor.image, opaqueDepth.image, giHalf.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
                             post[0].image, post[1].image, dofHalf[0].image, dofHalf[1].image})
             imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -679,13 +813,15 @@ void Renderer::createTargets() {
 }
 
 void Renderer::destroyTargets() {
-    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &giHalf, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
+    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &sceneColor, &opaqueDepth, &backDepth, &backNormal, &giHalf, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
                        &post[0], &post[1], &dofHalf[0], &dofHalf[1]})
         ctx->destroyImage(*img);
     for (auto v : hzbMipViews) vkDestroyImageView(ctx->device, v, nullptr);
     hzbMipViews.clear();
     for (auto v : bloomMipViews) vkDestroyImageView(ctx->device, v, nullptr);
     bloomMipViews.clear();
+    for (auto v : sceneColorMipViews) vkDestroyImageView(ctx->device, v, nullptr);
+    sceneColorMipViews.clear();
     ctx->destroyBuffer(captureBuffer);
 }
 
@@ -781,10 +917,15 @@ void Renderer::destroy() {
     ctx->destroyBuffer(exposureReadback);
     ctx->destroyBuffer(visibility);
     vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
-    for (ComputePass* p : {&giDiffusePass, &histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    for (ComputePass* p : {&scenePyramidPass, &giDiffusePass, &histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
+    vkDestroyPipeline(dev, transBackPipeline, nullptr);
+    vkDestroyPipeline(dev, shadowMaskPipeline, nullptr);
+    vkDestroyPipeline(dev, glassPipeline, nullptr);
+    vkDestroyPipelineLayout(dev, transLayout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, transSetLayout, nullptr);
     vkDestroyPipeline(dev, shadowPipeline, nullptr);
     vkDestroyPipeline(dev, voxelPipeline, nullptr);
     vkDestroyPipeline(dev, localShadowPipeline, nullptr);
@@ -1010,7 +1151,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     glm::vec3 camPos = glm::vec3(invView[3]);
     glm::vec3 camFwd = -glm::normalize(glm::vec3(invView[2]));
 
-    SceneGpuView sv = scene.prepare(slotIndex);
+    SceneGpuView sv = scene.prepare(slotIndex, camPos);
     bool doShadows = rs.shadows && light.sunIntensity > 0.0f;
 
     GpuFrameData fd{};
@@ -1227,6 +1368,23 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         views[0].flags |= VIEW_EARLY;
         views[1].flags |= VIEW_LATE;
     }
+    // Transparent objects: their own (sorted) task list, frustum culling only.
+    uint32_t transGroupsX = std::max(1u, std::min(sv.transTaskCount, maxX));
+    uint32_t transGroupsY = (sv.transTaskCount + transGroupsX - 1) / transGroupsX;
+    for (uint32_t i = 0; i < 2; i++) {
+        GpuViewData& tv = views[kViewTrans0 + i];
+        tv = mv;
+        tv.flags = (mv.flags & VIEW_ORTHO) | (i == 0 ? VIEW_BACKFACES : 0u);
+        tv.taskCount = sv.transTaskCount;
+        tv.taskDispatchX = transGroupsX;
+    }
+    uint32_t maskGroupsX = std::max(1u, std::min(sv.maskTaskCount, maxX));
+    uint32_t maskGroupsY = (sv.maskTaskCount + maskGroupsX - 1) / maskGroupsX;
+    for (uint32_t c = 0; c < kCascades; c++) {
+        views[kViewMask0 + c] = views[2 + c];
+        views[kViewMask0 + c].taskCount = sv.maskTaskCount;
+        views[kViewMask0 + c].taskDispatchX = maskGroupsX;
+    }
 
     // Per-cluster visibility bits (one uint per task). Reset when the task list changes.
     size_t visBytes = std::max<size_t>((size_t)sv.taskCount * 4, 256);
@@ -1301,7 +1459,6 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     if (doShadows && sv.taskCount > 0) {
         imageBarrier(cmd, shadowMap.image, VK_IMAGE_ASPECT_DEPTH_BIT, kFragCompute, 0, kDepthStages, kDepthRW,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
         pushHzb();
         VkViewport vp{0, 0, (float)shadowSize, (float)shadowSize, 0, 1};
         VkRect2D sc{{0, 0}, {shadowSize, shadowSize}};
@@ -1321,10 +1478,18 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &sc);
             vkCmdSetDepthBias(cmd, 0.0f, 0.0f, rs.shadowSlopeBias);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
             DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (2 + c), sv.meshes,
                           sv.instances, sv.tasks, stats.address, visibility.address};
             vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(push), &push);
             ctx->cmdDrawMeshTasks(cmd, groupsX, groupsY, 1);
+            if (sv.maskTaskCount > 0) {  // cut-out and glass shadows
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowMaskPipeline);
+                DrawPush mp{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (kViewMask0 + c), sv.meshes,
+                            sv.instances, sv.maskTasks, stats.address, visibility.address};
+                vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(mp), &mp);
+                ctx->cmdDrawMeshTasks(cmd, maskGroupsX, maskGroupsY, 1);
+            }
             vkCmdEndRendering(cmd);
         }
         imageBarrier(cmd, shadowMap.image, VK_IMAGE_ASPECT_DEPTH_BIT, kDepthStages,
@@ -1597,6 +1762,151 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     computeToCompute(cmd);
     stamp(8);
 
+    // ---- 4b. glass & transparency (forward, back to front) on top of the lit opaque scene
+    bool litView = rs.debugMode == DEBUG_LIT || rs.debugMode == DEBUG_LIGHTING;
+    if (sv.transTaskCount > 0 && litView) {
+        // Copies of the opaque scene: colour (mipmapped, for frosted glass) and depth.
+        int32_t mode = 0;
+        dispatch(cmd, scenePyramidPass,
+                 {{pointSampler, hdr.view, GEN}, {VK_NULL_HANDLE, sceneColorMipViews[0], GEN},
+                  {pointSampler, depth.view, RO}, {VK_NULL_HANDLE, opaqueDepth.view, GEN}},
+                 &mode, sizeof(mode), gx, gy);
+        computeToCompute(cmd);
+        mode = 1;
+        for (uint32_t m = 1; m < (uint32_t)sceneColorMipViews.size(); m++) {
+            uint32_t mw = std::max(1u, rext.width >> m), mh = std::max(1u, rext.height >> m);
+            dispatch(cmd, scenePyramidPass,
+                     {{pointSampler, sceneColorMipViews[m - 1], GEN}, {VK_NULL_HANDLE, sceneColorMipViews[m], GEN},
+                      {pointSampler, depth.view, RO}, {VK_NULL_HANDLE, opaqueDepth.view, GEN}},
+                     &mode, sizeof(mode), (mw + 7) / 8, (mh + 7) / 8);
+            computeToCompute(cmd);
+        }
+        auto pushTrans = [&](bool full) {
+            VkDescriptorImageInfo ii[10] = {{pointSampler, hzb.view, GEN},
+                                            {cubeSampler, sceneColor.view, GEN},
+                                            {pointSampler, opaqueDepth.view, GEN},
+                                            {pointSampler, backDepth.view, RO},
+                                            {pointSampler, backNormal.view, RO},
+                                            {cubeSampler, envSpec.view, GEN},
+                                            {volumeSampler, voxRadiance.view, GEN},
+                                            {shadowSampler, shadowMap.view, RO},
+                                            {shadowSampler, shadowAtlas.view, RO},
+                                            {linearSampler, fogIntegrated.view, GEN}};
+            VkWriteDescriptorSet wr[10]{};
+            uint32_t n = full ? 10u : 1u;
+            for (uint32_t i = 0; i < n; i++) {
+                wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                wr[i].dstBinding = i;
+                wr[i].descriptorCount = 1;
+                wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                wr[i].pImageInfo = &ii[i];
+            }
+            ctx->cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, transLayout, 0, n, wr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, transLayout, 1, 1, &textures->set, 0, nullptr);
+        };
+        auto transPush = [&](uint32_t viewIndex) {
+            GlassPush gp{{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * viewIndex, sv.meshes, sv.instances,
+                          sv.transTasks, stats.address, visibility.address},
+                         fs.lights.address, fs.shadowViews.address};
+            vkCmdPushConstants(cmd, transLayout, drawStages, 0, sizeof(gp), &gp);
+        };
+        VkViewport tvp{0, 0, rw, rh, 0, 1};
+        VkRect2D tsc{{0, 0}, rext};
+
+        // Thickness: nearest back faces (depth + outward normal).
+        imageBarrier(cmd, backDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, kDepthStages,
+                     kDepthRW, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+        imageBarrier(cmd, backNormal.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        {
+            VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            ca.imageView = backNormal.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            da.imageView = backDepth.view;
+            da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil = {0.0f, 0};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, rext};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdSetViewport(cmd, 0, 1, &tvp);
+            vkCmdSetScissor(cmd, 0, 1, &tsc);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, transBackPipeline);
+            pushTrans(false);
+            transPush(kViewTrans0);
+            ctx->cmdDrawMeshTasks(cmd, transGroupsX, transGroupsY, 1);
+            vkCmdEndRendering(cmd);
+        }
+        imageBarrier(cmd, backDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        imageBarrier(cmd, backNormal.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        // Forward pass into the HDR image, velocity and the real depth buffer.
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        imageBarrier(cmd, velocity.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        imageBarrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, kDepthStages, kDepthRW, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+        {
+            VkRenderingAttachmentInfo ca[2]{};
+            Image* targets[2] = {&hdr, &velocity};
+            VkImageLayout layouts[2] = {VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            for (int i = 0; i < 2; i++) {
+                ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                ca[i].imageView = targets[i]->view;
+                ca[i].imageLayout = layouts[i];
+                ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            da.imageView = depth.view;
+            da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, rext};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 2;
+            ri.pColorAttachments = ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdSetViewport(cmd, 0, 1, &tvp);
+            vkCmdSetScissor(cmd, 0, 1, &tsc);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, glassPipeline);
+            pushTrans(true);
+            transPush(kViewTrans0 + 1);
+            ctx->cmdDrawMeshTasks(cmd, transGroupsX, transGroupsY, 1);
+            vkCmdEndRendering(cmd);
+        }
+        imageBarrier(cmd, velocity.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        imageBarrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+    }
+    stamp(9);
+
     // ---- 5. TAA
     Image* finalImage = &hdr;
     if (rs.taa) {
@@ -1617,7 +1927,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     } else {
         historyValid = false;
     }
-    stamp(9);
+    stamp(10);
 
     bool lit = rs.debugMode == DEBUG_LIT || rs.debugMode == DEBUG_LIGHTING || rs.debugMode == DEBUG_CASCADES;
     // ---- post data for this frame
@@ -1700,7 +2010,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         finalImage = &post[postIndex];
         postIndex ^= 1;
     }
-    stamp(10);
+    stamp(11);
 
     // ---- 6. bloom
     bool doBloom = rs.bloom && lit;
@@ -1743,7 +2053,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    stamp(11);
+    stamp(12);
 
     // ---- 7. tonemap + UI into the swapchain
     VkImage swapImage = ctx->swapImages[imageIndex];
@@ -1804,7 +2114,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
-    stamp(12);
+    stamp(13);
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     // ---- submit + present

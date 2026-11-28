@@ -127,6 +127,12 @@ static void handleMessage(App& app, BridgeMessage& m) {
             mat.texEmission = r.get<int32_t>();
             mat.texChannels = r.get<uint32_t>();
             mat.normalStrength = r.get<float>();
+            if (app.addonProtocol >= 6) {  // glass / alpha
+                mat.transmission = r.get<float>();
+                mat.ior = r.get<float>();
+                mat.alphaMode = r.get<uint32_t>();
+                mat.alphaFromTexture = r.get<uint32_t>() != 0;
+            }
             uint32_t n = r.get<uint32_t>();
             std::vector<float> pos((size_t)n * 3), nrm((size_t)n * 3), uv;
             r.read(pos.data(), pos.size() * 4);

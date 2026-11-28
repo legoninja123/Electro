@@ -1,0 +1,24 @@
+#version 460
+// Copies of the lit opaque scene for glass: mode 0 = colour mip 0 + depth (R32F, the real depth buffer is
+// written by the glass pass), mode 1 = next colour mip (2x2 box: blurry mips for frosted glass).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uDst;
+layout(set = 0, binding = 2) uniform sampler2D uDepth;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D uDepthCopy;
+layout(push_constant) uniform Push { int mode; } pcs;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uDst);
+    if (any(greaterThanEqual(p, size))) return;
+    if (pcs.mode == 0) {
+        imageStore(uDst, p, vec4(texelFetch(uSrc, p, 0).rgb, 1.0));
+        imageStore(uDepthCopy, p, vec4(texelFetch(uDepth, p, 0).r));
+    } else {
+        ivec2 s = textureSize(uSrc, 0) - 1;
+        vec3 c = texelFetch(uSrc, min(p * 2, s), 0).rgb + texelFetch(uSrc, min(p * 2 + ivec2(1, 0), s), 0).rgb +
+                 texelFetch(uSrc, min(p * 2 + ivec2(0, 1), s), 0).rgb + texelFetch(uSrc, min(p * 2 + ivec2(1, 1), s), 0).rgb;
+        imageStore(uDst, p, vec4(c * 0.25, 1.0));
+    }
+}

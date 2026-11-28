@@ -242,8 +242,10 @@ struct GpuViewData {
     float znear;
     glm::vec2 hzbSize;
     float pad0, pad1;
+    uint32_t taskCount, taskDispatchX;  // non-zero: this view draws its own task list (transparent objects)
+    float pad2, pad3;
 };
-static_assert(sizeof(GpuViewData) == 272);
+static_assert(sizeof(GpuViewData) == 288);
 
 class Renderer {
 public:
@@ -255,12 +257,15 @@ public:
     static constexpr uint32_t kViewVoxel0 = 2 + kCascades;
     static constexpr uint32_t kVoxLevels = 4;  // GI clipmap levels (each twice the size of the previous)
     static constexpr uint32_t kViewTile0 = kViewVoxel0 + 3 * kVoxLevels;
-    static constexpr uint32_t kViews = kViewTile0 + kShadowTiles;  // main early/late, cascades, voxel X/Y/Z per level, light tiles
+    static constexpr uint32_t kViewTrans0 = kViewTile0 + kShadowTiles;  // transparent: back faces, front
+    static constexpr uint32_t kViewMask0 = kViewTrans0 + 2;  // sun cascades for the shadow mask pass
+    static constexpr uint32_t kViews = kViewMask0 + kCascades;  // main early/late, cascades, voxel X/Y/Z per level, light tiles, transparent
     static constexpr uint32_t kVoxelRes = 128;
     static constexpr uint32_t kFogW = 160, kFogH = 90, kFogD = 128;
-    static constexpr uint32_t kTimers = 13;
+    static constexpr uint32_t kTimers = 14;
     static constexpr const char* kTimerNames[kTimers - 1] = {"Shadows",  "G-buffer early", "Hi-Z", "G-buffer late", "Voxel GI", "Fog", "AO",
-                                                              "Lighting", "TAA",            "DOF + Motion blur", "Bloom + Exposure", "Tonemap + UI"};
+                                                              "Lighting", "Glass & transparency", "TAA", "DOF + Motion blur",
+                                                              "Bloom + Exposure", "Tonemap + UI"};
 
     void init(VkContext* ctx, TextureManager* textures);
     void destroy();
@@ -342,6 +347,12 @@ private:
     // render targets
     Image gBase, gNormal, gEmission, velocity, depth, hdr, aoRaw, ao, history[2];
     Image giHalf;  // half-resolution diffuse GI
+    // glass / transparency
+    Image sceneColor, opaqueDepth, backDepth, backNormal;
+    std::vector<VkImageView> sceneColorMipViews;
+    VkDescriptorSetLayout transSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout transLayout = VK_NULL_HANDLE;
+    VkPipeline transBackPipeline = VK_NULL_HANDLE, glassPipeline = VK_NULL_HANDLE, shadowMaskPipeline = VK_NULL_HANDLE;
     Image bloom;
     std::vector<VkImageView> bloomMipViews;
     uint32_t historyIndex = 0;
@@ -402,7 +413,7 @@ private:
     uint32_t voxRound = 0;
     VkSampler volumeSampler = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
-    ComputePass giDiffusePass, fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+    ComputePass scenePyramidPass, giDiffusePass, fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
         bloomUpPass;
 
     // Last rendered state of each cascade (far cascades are refreshed less often).

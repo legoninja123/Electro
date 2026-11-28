@@ -127,6 +127,7 @@ bool VkContext::init(GLFWwindow* window, bool validation) {
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     f13.maintenance4 = VK_TRUE;
+    f13.shaderDemoteToHelperInvocation = VK_TRUE;  // alpha clip (discard) in the G-buffer shader
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     f12.bufferDeviceAddress = VK_TRUE;
     f12.scalarBlockLayout = VK_TRUE;

@@ -58,7 +58,8 @@ bool occlusionVisible(vec3 centerW, float radius) {
 }
 
 void main() {
-    uint taskIndex = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.frame.f.taskDispatchX;
+    bool ownList = pc.view.v.taskCount != 0u;
+    uint taskIndex = gl_WorkGroupID.x + gl_WorkGroupID.y * (ownList ? pc.view.v.taskDispatchX : pc.frame.f.taskDispatchX);
     uint lane = gl_LocalInvocationID.x;
     uint viewFlags = pc.view.v.flags;
     bool selected = false;   // in the LOD cut and inside the view
@@ -66,7 +67,7 @@ void main() {
     uint instIndex = 0;
     vec3 centerW = vec3(0.0);
     float radiusW = 0.0;
-    bool validTask = taskIndex < pc.frame.f.taskCount;
+    bool validTask = taskIndex < (ownList ? pc.view.v.taskCount : pc.frame.f.taskCount);
 
     if (validTask) {
         uvec2 task = pc.tasks.t[taskIndex];
@@ -77,6 +78,9 @@ void main() {
         // Per-object culling first: skip all 32 clusters if the whole object is outside this view.
         vec4 bs = pc.instances.i[instIndex].boundsSphere;
         bool objectVisible = true;
+        // Cut-out casters get their shadow from the mask pass (own task list) instead.
+        if ((viewFlags & VIEW_SHADOW) != 0u && !ownList && (pc.instances.i[instIndex].flags & INST_ALPHA_CLIP) != 0u)
+            objectVisible = false;
         if ((viewFlags & VIEW_VOXEL) != 0u) {
             vec3 lo = pc.view.v.frustum[0].xyz, hi = lo + pc.view.v.frustum[0].w;  // voxel views: box of the level
             objectVisible = all(greaterThan(bs.xyz + bs.w, lo)) && all(lessThan(bs.xyz - bs.w, hi));
@@ -124,7 +128,7 @@ void main() {
             // Backface cone culling (single-sided, uniformly scaled instances). For shadow views the
             // "camera" is the light, so only faces turned towards the sun are rendered.
             bool singleSided = (flags & INST_DOUBLE_SIDED) == 0u || (viewFlags & VIEW_SINGLE_SIDED) != 0u;
-            if (selected && singleSided && (viewFlags & VIEW_VOXEL) == 0u && (flags & INST_NONUNIFORM) == 0u &&
+            if (selected && singleSided && (viewFlags & (VIEW_VOXEL | VIEW_BACKFACES)) == 0u && (flags & INST_NONUNIFORM) == 0u &&
                 m.coneCutoff < 1.0) {
                 vec3 apex = (model * vec4(m.coneApex, 1.0)).xyz;
                 vec3 axis = normalize(mat3(model) * m.coneAxis);
