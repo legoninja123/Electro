@@ -4,15 +4,21 @@
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 0, binding = 0) uniform sampler3D uSrc;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D uDst;
+layout(set = 0, binding = 2) uniform sampler3D uSrcN;
+layout(set = 0, binding = 3, rgba8_snorm) uniform writeonly image3D uDstN;
 layout(push_constant) uniform Push { int dstSize; int level; } pcs;
 
 void main() {
     ivec3 p = ivec3(gl_GlobalInvocationID);
     if (any(greaterThanEqual(p, ivec3(pcs.dstSize)))) return;
     p.z += pcs.level * pcs.dstSize;
-    vec4 s = vec4(0.0);
+    vec4 s = vec4(0.0), n = vec4(0.0);
     for (int z = 0; z < 2; z++)
         for (int y = 0; y < 2; y++)
-            for (int x = 0; x < 2; x++) s += texelFetch(uSrc, p * 2 + ivec3(x, y, z), 0);
+            for (int x = 0; x < 2; x++) {
+                s += texelFetch(uSrc, p * 2 + ivec3(x, y, z), 0);
+                n += texelFetch(uSrcN, p * 2 + ivec3(x, y, z), 0);  // (orientation x occupancy, occupancy)
+            }
     imageStore(uDst, p, s * 0.125);
+    imageStore(uDstN, p, n * 0.125);
 }

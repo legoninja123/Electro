@@ -133,6 +133,11 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 mat.alphaMode = r.get<uint32_t>();
                 mat.alphaFromTexture = r.get<uint32_t>() != 0;
             }
+            if (app.addonProtocol >= 7) {  // Color Ramp on roughness, Mapping node, flipped normal map
+                r.read(&mat.roughRemap, 16);
+                r.read(&mat.uvTransform, 16);
+                mat.normalFlipY = r.get<uint32_t>() != 0;
+            }
             uint32_t n = r.get<uint32_t>();
             std::vector<float> pos((size_t)n * 3), nrm((size_t)n * 3), uv;
             r.read(pos.data(), pos.size() * 4);

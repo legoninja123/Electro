@@ -23,13 +23,13 @@ void main() {
     Instance inst = pc.instances.i[vInstance];
     // Light that bounces diffusely: metals reflect mostly specularly, keep a little of their tint.
     vec3 base = inst.baseColor.rgb;
-    if (inst.texBase >= 0) base *= textureLod(uTextures[nonuniformEXT(inst.texBase)], vUV, 5.0).rgb;
+    if (inst.texBase >= 0) base *= textureLod(uTextures[nonuniformEXT(inst.texBase)], materialUV(inst, vUV), 5.0).rgb;
     vec3 albedo = base * mix(1.0, 0.35, clamp(inst.metallic, 0.0, 1.0));
     imageAtomicMax(uVoxAlbedo, v, packUnorm4x8(vec4(albedo, 1.0)));
     float nl = length(vNormal);
     vec3 n = nl > 1e-6 ? vNormal / nl : vec3(0.0, 0.0, 1.0);
     imageAtomicMax(uVoxNormal, v, packUnorm2x16(octEncode(n)));
     vec3 emission = inst.emission;
-    if (inst.texEmission >= 0) emission *= textureLod(uTextures[nonuniformEXT(inst.texEmission)], vUV, 5.0).rgb;
+    if (inst.texEmission >= 0) emission *= textureLod(uTextures[nonuniformEXT(inst.texEmission)], materialUV(inst, vUV), 5.0).rgb;
     if (any(greaterThan(emission, vec3(0.0)))) imageAtomicMax(uVoxEmission, v, encodeRGB9E5(emission));
 }

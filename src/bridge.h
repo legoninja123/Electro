@@ -28,7 +28,7 @@ enum BridgeMsg : uint32_t {
     MSG_DISCONNECTED = 101,  // internal
 };
 constexpr uint32_t kBridgeMagic = 0x31545242;  // "BRT1"
-constexpr uint32_t kBridgeProtocol = 6;        // add-on protocol this renderer expects
+constexpr uint32_t kBridgeProtocol = 7;        // add-on protocol this renderer expects
 
 struct BridgeMessage {
     uint32_t type = 0;

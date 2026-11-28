@@ -32,6 +32,7 @@ layout(set = 0, binding = 6) uniform sampler3D uRadiance;
 layout(set = 0, binding = 7) uniform sampler2DArrayShadow uShadow;
 layout(set = 0, binding = 8) uniform sampler2DShadow uShadowAtlas;
 layout(set = 0, binding = 9) uniform sampler3D uFog;
+layout(set = 0, binding = 10) uniform sampler3D uVoxNormal;
 layout(set = 1, binding = 0) uniform sampler2D uTextures[];
 
 layout(push_constant, scalar) uniform GlassPush {
@@ -142,8 +143,8 @@ vec3 traceScene(vec3 X, vec3 D, float roughness, float maxDist) {
     vec3 sky = textureLod(uEnvSpec, D, roughness * (pc.frame.f.envMips - 1.0)).rgb * pc.frame.f.iblIntensity;
     if ((pc.frame.f.giFlags & (GI_DIFFUSE | GI_SPECULAR)) != 0u && voxCoverage(X) > 0.0) {
         float vs = voxelSizeW();
-        vec4 v = voxConeTrace(uRadiance, X + D * vs, D, max(roughness * roughness, 0.03), vs,
-                              VOX_LV(VOX_COUNT - 1).w * 0.25, 40, 0.75, 0.0);
+        vec4 v = voxConeTrace(uRadiance, uVoxNormal, X + D * vs, X, vec3(0.0), D, max(roughness * roughness, 0.03), vs,
+                              VOX_LV(VOX_COUNT - 1).w * 0.25, 40, 0.75, 0.0, true);
         return v.rgb * pc.frame.f.giIntensity + (1.0 - v.a) * sky;
     }
     return sky;
@@ -210,6 +211,7 @@ void main() {
     vec2 velocity = (cur - prev) * 0.5;
 
     Instance inst = pc.instances.i[vInstance];
+    vec2 uv = materialUV(inst, vUV);
     vec3 P = vWorldPos;
     bool ortho = (pc.frame.f.flags & FRAME_ORTHO) != 0u;
     vec3 V = ortho ? -pc.frame.f.camForward : normalize(pc.frame.f.camPos - P);
@@ -217,24 +219,25 @@ void main() {
     vec3 N = nlen > 1e-8 ? vNormal / nlen : vec3(0.0, 0.0, 1.0);
     if (!gl_FrontFacing) N = -N;
     if (inst.texNormal >= 0) {
-        vec3 tn = sampleTex(inst.texNormal, vUV).xyz * 2.0 - 1.0;
+        vec3 tn = sampleTex(inst.texNormal, uv).xyz * 2.0 - 1.0;
+        if ((inst.flags & INST_NORMAL_FLIP_Y) != 0u) tn.y = -tn.y;
         tn.xy *= inst.normalStrength;
-        N = perturbNormal(N, P, vUV, normalize(tn));
+        N = perturbNormal(N, P, uv, normalize(tn));
     }
     float NoV = dot(N, V);
     if (NoV < 0.02) { N = normalize(N + V * (0.02 - NoV)); NoV = dot(N, V); }
 
-    vec4 baseTex = inst.texBase >= 0 ? sampleTex(inst.texBase, vUV) : vec4(1.0);
+    vec4 baseTex = inst.texBase >= 0 ? sampleTex(inst.texBase, uv) : vec4(1.0);
     vec3 base = inst.baseColor.rgb * baseTex.rgb;
     float alpha = inst.baseColor.a * ((inst.flags & INST_ALPHA_TEX) != 0u ? baseTex.a : 1.0);
     float roughness = inst.roughness;
-    if (inst.texRough >= 0) roughness = sampleTex(inst.texRough, vUV)[inst.texChannels & 3u];
+    if (inst.texRough >= 0) roughness = remapRoughness(inst, sampleTex(inst.texRough, uv)[inst.texChannels & 3u]);
     roughness = clamp(roughness, 0.02, 1.0);
     float a = max(roughness * roughness, 0.002);
     float transmission = inst.transmission;
     float ior = max(inst.ior, 1.0001);
     vec3 emission = inst.emission;
-    if (inst.texEmission >= 0) emission *= sampleTex(inst.texEmission, vUV).rgb;
+    if (inst.texEmission >= 0) emission *= sampleTex(inst.texEmission, uv).rgb;
 
     // Dielectric Fresnel from the IOR (Schlick), roughness-aware.
     float f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);

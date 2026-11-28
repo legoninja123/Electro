@@ -20,9 +20,9 @@ int voxLevelAt(vec3 P, float margin, int first) {
     return -1;
 }
 
-// Prefiltered radiance (rgb, premultiplied by occupancy) + occupancy (a) of level k around P, footprint diam.
+// Texture coordinate and mip of level k around P for a footprint of diam meters.
 // mipOffset = first mip present in the bound view.
-vec4 voxSampleLevel(sampler3D tex, int k, vec3 P, float diam, float mipOffset) {
+vec4 voxCoord(int k, vec3 P, float diam, float mipOffset) {
     vec4 l = VOX_LV(k);
     float vs = l.w / VOX_RES;
     float mip = clamp(log2(max(diam / vs, 1.0)), mipOffset, log2(VOX_RES));
@@ -30,7 +30,13 @@ vec4 voxSampleLevel(sampler3D tex, int k, vec3 P, float diam, float mipOffset) {
     // Keep the trilinear footprint inside this level's slab (no bleeding between stacked levels).
     float h = 0.5 * exp2(ceil(mip)) / VOX_RES;
     rel.z = clamp(rel.z, h, 1.0 - h);
-    return textureLod(tex, vec3(rel.xy, (float(k) + rel.z) / float(VOX_COUNT)), mip - mipOffset);
+    return vec4(rel.xy, (float(k) + rel.z) / float(VOX_COUNT), mip - mipOffset);
+}
+
+// Prefiltered radiance (rgb, premultiplied by occupancy) + occupancy (a) of level k around P.
+vec4 voxSampleLevel(sampler3D tex, int k, vec3 P, float diam, float mipOffset) {
+    vec4 c = voxCoord(k, P, diam, mipOffset);
+    return textureLod(tex, c.xyz, c.w);
 }
 
 // Same, picking the level from the footprint; a < 0: P is outside every level.
@@ -42,11 +48,27 @@ vec4 voxSample(sampler3D tex, vec3 P, float diam, float mipOffset) {
     return voxSampleLevel(tex, k, P, diam, mipOffset);
 }
 
+// Directional visibility of the surfaces in a voxel footprint seen along `dir`. The normal volume holds the
+// occupancy-weighted average surface orientation (sign-free: emitters and thin walls are two-sided). A surface
+// seen face-on counts fully, one seen edge-on not at all: a glowing panel no longer lights the surfaces beside
+// it in its own plane, and a floor no longer lights the floor next to it. Where orientations in the footprint
+// disagree (corners, clutter, coarse mips) the average shrinks and this falls back to isotropic.
+float voxFacing(vec4 n, vec3 dir) {
+    vec3 a = n.xyz / max(n.w, 1e-3);
+    float len = clamp(length(a), 0.0, 1.0);
+    return mix(1.0, abs(dot(dir, a / max(len, 1e-4))), len);
+}
+
 // Front-to-back cone march. rgb = gathered radiance, a = occlusion. The minimum footprint is the voxel size
 // of the level the sample lies in, so a cone takes fine steps near the camera and long ones far away.
 // The level only ever gets coarser along a cone (one short search per step).
-vec4 voxConeTrace(sampler3D tex, vec3 origin, vec3 dir, float aperture, float startDist, float maxDist, int maxSteps,
-                  float stepScale, float mipOffset) {
+// recvPos / recvN: the receiving surface (recvN = 0: none). Voxels are about one voxel thick, and a wide cone's
+// footprint reaches down to the receiver's own plane, so content lying in that plane (the surface itself,
+// a light panel flush with it) would light or shadow it -- physically it is seen exactly edge-on. Content near
+// the receiver's plane AND oriented like it is therefore ignored; walls beside it or a ceiling above are not.
+vec4 voxConeTrace(sampler3D tex, sampler3D ntex, vec3 origin, vec3 recvPos, vec3 recvN, vec3 dir,
+                  float aperture, float startDist, float maxDist, int maxSteps, float stepScale, float mipOffset,
+                  bool directional) {
     float vs0 = VOX_LV(0).w / VOX_RES;
     vec3 col = vec3(0.0);
     float occ = 0.0;
@@ -60,6 +82,19 @@ vec4 voxConeTrace(sampler3D tex, vec3 origin, vec3 dir, float aperture, float st
         if (k < 0) break;
         diam = max(diam, vs0 * exp2(float(k) + mipOffset));
         vec4 s = voxSampleLevel(tex, k, P, diam, mipOffset);
+        if (directional && s.a > 0.0) {  // costs one more fetch per step
+            vec4 c = voxCoord(k, P, diam, mipOffset);
+            vec4 nv = textureLod(ntex, c.xyz, c.w);
+            s.rgb *= voxFacing(nv, dir);
+            if (dot(recvN, recvN) > 0.5) {
+                vec3 a = nv.xyz / max(nv.w, 1e-3);
+                float parallel = clamp(abs(dot(a, recvN)), 0.0, 1.0);  // includes the length: mixed content -> less
+                float h = dot(P - recvPos, recvN);                      // sample height above the receiver's plane
+                float support = diam + vs0 * exp2(float(k));            // footprint + voxel thickness
+                float nearPlane = 1.0 - smoothstep(0.5 * support, 1.5 * support, h);
+                s *= 1.0 - parallel * nearPlane;
+            }
+        }
         col += (1.0 - occ) * s.rgb;
         occ += (1.0 - occ) * s.a;
         dist += diam * stepScale;

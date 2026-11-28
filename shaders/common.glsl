@@ -11,6 +11,7 @@
 #define INST_TRANSPARENT  8u
 #define INST_ALPHA_TEX    16u
 #define INST_ALPHA_CLIP   32u
+#define INST_NORMAL_FLIP_Y 64u
 
 #define VIEW_ORTHO        1u
 #define VIEW_SHADOW       2u
@@ -146,7 +147,15 @@ struct Instance {
     float transmission; // 0 = opaque, 1 = glass
     float ior;
     float alphaCutoff;  // alpha clip threshold (0 = none)
+    vec4 roughRemap;    // roughness texture through a Color Ramp: pos0, pos1, value0, value1
+    vec4 uvTransform;   // Mapping node: uv * xy + zw
 };
+// Blender material helpers
+vec2 materialUV(Instance inst, vec2 uv) { return uv * inst.uvTransform.xy + inst.uvTransform.zw; }
+float remapRoughness(Instance inst, float r) {
+    vec4 m = inst.roughRemap;
+    return mix(m.z, m.w, clamp((r - m.x) / max(m.y - m.x, 1e-5), 0.0, 1.0));
+}
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FrameRef    { FrameData f; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ViewRef     { ViewData v; };

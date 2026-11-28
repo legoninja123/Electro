@@ -15,7 +15,7 @@ import numpy as np
 from mathutils import Vector
 
 MAGIC = 0x31545242  # "BRT1"
-PROTOCOL_VERSION = 6  # bump whenever the renderer needs a newer add-on
+PROTOCOL_VERSION = 7  # bump whenever the renderer needs a newer add-on
 MSG_VIEW = 12
 VIEW_TRANSFORMS = {"AgX": 0, "Filmic": 1, "Standard": 2, "Khronos PBR Neutral": 3}
 MSG_HELLO = 1
@@ -145,19 +145,111 @@ def _source(socket):
     return node, out
 
 
+def _image_node_of(socket):
+    """Image Texture node feeding a socket (see _image_of) -- used to find its Mapping node."""
+    node, out = _source(socket)
+    if node is None:
+        return None
+    if node.type == "TEX_IMAGE":
+        return node
+    if node.type in ("SEPARATE_COLOR", "SEPRGB", "SEPARATE_RGB", "SEPXYZ", "SEPARATE_XYZ", "VALTORGB", "COMBXYZ"):
+        return _image_node_of(node.inputs[0])
+    if node.type in ("MIX", "MIX_RGB"):
+        for sock in _mix_color_inputs(node):
+            n = _image_node_of(sock)
+            if n is not None:
+                return n
+    return None
+
+
+def _mix_color_inputs(node):
+    """The two colour inputs of a Mix (new RGBA mode) or MixRGB node, A first."""
+    if node.type == "MIX":
+        a = next((i for i in node.inputs if i.name == "A" and i.type == "RGBA" and i.enabled), None)
+        b = next((i for i in node.inputs if i.name == "B" and i.type == "RGBA" and i.enabled), None)
+        return [x for x in (a, b) if x is not None]
+    return [node.inputs[1], node.inputs[2]]
+
+
 def _image_of(socket):
-    """Image feeding a socket: direct Image Texture, or one channel through Separate Color/RGB.
+    """Image feeding a socket: direct Image Texture, one channel through Separate Color / RGB / XYZ, or the
+    textured input of a Mix node (e.g. base colour x AO: the AO multiply is dropped).
     Returns (image, channel 0..3) or (None, 0)."""
     node, out = _source(socket)
     if node is None:
         return None, 0
     if node.type == "TEX_IMAGE" and node.image is not None:
         return node.image, 3 if out.name == "Alpha" else 0
-    if node.type in ("SEPARATE_COLOR", "SEPRGB", "SEPARATE_RGB"):
-        names = {"Red": 0, "Green": 1, "Blue": 2, "R": 0, "G": 1, "B": 2}
+    if node.type in ("SEPARATE_COLOR", "SEPRGB", "SEPARATE_RGB", "SEPXYZ", "SEPARATE_XYZ"):
+        names = {"Red": 0, "Green": 1, "Blue": 2, "R": 0, "G": 1, "B": 2, "X": 0, "Y": 1, "Z": 2}
         img, _ = _image_of(node.inputs[0])
         return img, names.get(out.name, 0)
+    if node.type in ("MIX", "MIX_RGB"):
+        for sock in _mix_color_inputs(node):
+            img, ch = _image_of(sock)
+            if img is not None:
+                return img, ch
     return None, 0
+
+
+def _ramp_remap(node):
+    """A 2-stop linear Color Ramp as (pos0, pos1, value0, value1) on the grey value; None if not a ramp."""
+    if node is None or node.type != "VALTORGB":
+        return None
+    el = node.color_ramp.elements
+    if len(el) < 1:
+        return None
+    a, b = el[0], el[len(el) - 1]
+    lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]  # noqa: E731
+    if node.color_ramp.interpolation == "CONSTANT":
+        mid = 0.5 * (a.position + b.position)
+        return (mid - 1e-3, mid + 1e-3, lum(a.color), lum(b.color))
+    return (a.position, b.position, lum(a.color), lum(b.color))
+
+
+def _scalar_texture(socket):
+    """Image channel feeding a grey input, optionally through a Color Ramp (remap).
+    Returns (image, channel, remap or None)."""
+    node, _ = _source(socket)
+    remap = _ramp_remap(node)
+    if remap is not None:
+        img, ch = _image_of(node.inputs["Fac"] if "Fac" in node.inputs else node.inputs[0])
+        return img, ch, remap
+    img, ch = _image_of(socket)
+    return img, ch, None
+
+
+def _normal_texture(nmap):
+    """Image of a Normal Map node and whether its green channel is flipped (DirectX normal map made OpenGL
+    with Separate XYZ -> inverted ramp / 1-x on Y -> Combine XYZ)."""
+    node, _ = _source(nmap.inputs["Color"])
+    if node is not None and node.type in ("COMBXYZ", "COMBINE_XYZ", "COMBINE_COLOR", "COMBRGB"):
+        img, _ = _image_of(node.inputs[0])
+        ynode, _ = _source(node.inputs[1])
+        flip = False
+        r = _ramp_remap(ynode)
+        if r is not None:
+            flip = r[2] > r[3]
+        elif ynode is not None and ynode.type == "MATH" and ynode.operation == "SUBTRACT":
+            flip = not ynode.inputs[0].is_linked and abs(ynode.inputs[0].default_value - 1.0) < 1e-3
+        return img, flip
+    img, _ = _image_of(nmap.inputs["Color"])
+    return img, False
+
+
+def _uv_transform(img_node):
+    """Scale / offset of a Mapping node in front of an Image Texture (rotation ignored)."""
+    if img_node is None:
+        return (1.0, 1.0, 0.0, 0.0)
+    node, _ = _source(img_node.inputs["Vector"])
+    if node is None or node.type != "MAPPING" or node.vector_type not in ("POINT", "TEXTURE"):
+        return (1.0, 1.0, 0.0, 0.0)
+    sc = node.inputs["Scale"].default_value if "Scale" in node.inputs else (1.0, 1.0, 1.0)
+    lo = node.inputs["Location"].default_value if "Location" in node.inputs else (0.0, 0.0, 0.0)
+    if node.vector_type == "TEXTURE":  # inverse transform
+        sx, sy = (1.0 / sc[0] if sc[0] else 1.0), (1.0 / sc[1] if sc[1] else 1.0)
+        return (sx, sy, -lo[0] * sx, -lo[1] * sy)
+    return (sc[0], sc[1], lo[0], lo[1])
 
 
 ALPHA_OPAQUE, ALPHA_CLIP, ALPHA_BLEND = 0, 1, 2
@@ -182,7 +274,7 @@ def _blended(mat):
 
 class _Material:
     __slots__ = ("base", "metallic", "roughness", "emission", "flags", "tex", "channels", "normal_strength",
-                 "transmission", "ior", "alpha", "alpha_mode", "alpha_from_tex")
+                 "transmission", "ior", "alpha", "alpha_mode", "alpha_from_tex", "rough_remap", "normal_flip_y", "uv")
 
     def __init__(self):
         self.base = (0.8, 0.8, 0.8, 1.0)
@@ -197,6 +289,9 @@ class _Material:
         self.alpha = 1.0
         self.alpha_mode = ALPHA_OPAQUE
         self.alpha_from_tex = False  # alpha = base colour texture's alpha channel
+        self.rough_remap = (0.0, 1.0, 0.0, 1.0)  # Color Ramp on the roughness texture: pos0, pos1, value0, value1
+        self.normal_flip_y = False
+        self.uv = (1.0, 1.0, 0.0, 0.0)  # Mapping node: uv * scale + offset
 
 
 def _material_params(mat):
@@ -225,6 +320,12 @@ def _material_params(mat):
         m.ior = surf.inputs["IOR"].default_value
         m.transmission = 1.0
         m.metallic = 0.0
+        img, ch, remap = _scalar_texture(surf.inputs["Roughness"])
+        if img is not None:
+            m.tex["rough"], m.channels = img, ch
+            if remap is not None:
+                m.rough_remap = remap
+            m.uv = _uv_transform(_image_node_of(surf.inputs["Roughness"]))
         img, _ = _image_of(surf.inputs["Color"])
         if img is not None:
             m.tex["base"] = img
@@ -242,18 +343,29 @@ def _material_params(mat):
     if img is not None:
         m.tex["base"] = img
         m.base = (1.0, 1.0, 1.0, 1.0)  # a linked socket ignores its default value
-    img, ch = _image_of(node.inputs["Roughness"])
+    img, ch, remap = _scalar_texture(node.inputs["Roughness"])
     if img is not None:
         m.tex["rough"], m.channels = img, m.channels | ch
+        if remap is not None:
+            m.rough_remap = remap
     img, ch = _image_of(node.inputs["Metallic"])
     if img is not None:
         m.tex["metal"], m.channels = img, m.channels | (ch << 2)
     nmap, _ = _source(node.inputs["Normal"])
     if nmap is not None and nmap.type == "NORMAL_MAP":
-        img, _ = _image_of(nmap.inputs["Color"])
+        img, m.normal_flip_y = _normal_texture(nmap)
         if img is not None:
             m.tex["normal"] = img
             m.normal_strength = nmap.inputs["Strength"].default_value
+    for sock in (base_in, node.inputs["Roughness"], node.inputs["Metallic"], node.inputs["Normal"]):
+        inode = _image_node_of(sock)
+        if inode is None and sock.is_linked:
+            nm, _ = _source(sock)
+            if nm is not None and nm.type == "NORMAL_MAP":
+                inode = _image_node_of(nm.inputs["Color"])
+        if inode is not None:
+            m.uv = _uv_transform(inode)
+            break
     tr = _input(node, "Transmission Weight", "Transmission")
     if tr is not None:
         m.transmission = tr.default_value
@@ -584,9 +696,10 @@ class Bridge:
             tex = [self._texture(mat.tex[k]) for k in ("base", "metal", "rough", "normal", "emission")]
             flags = mat.flags | (MESH_HAS_UV if uv is not None else 0)
             base = (*mat.base[:3], mat.alpha)
-            header = struct.pack("<I4f2f3fI5iIf2fIII", mesh_id, *base, mat.metallic, mat.roughness, *mat.emission,
+            header = struct.pack("<I4f2f3fI5iIf2fII4f4fII", mesh_id, *base, mat.metallic, mat.roughness, *mat.emission,
                                  flags, *tex, mat.channels, mat.normal_strength, mat.transmission, mat.ior,
-                                 mat.alpha_mode, 1 if mat.alpha_from_tex else 0, corners)
+                                 mat.alpha_mode, 1 if mat.alpha_from_tex else 0, *mat.rough_remap, *mat.uv,
+                                 1 if mat.normal_flip_y else 0, corners)
             chunks = [header, pos.tobytes(), nrm.tobytes()]
             if uv is not None:
                 chunks.append(uv.tobytes())

@@ -46,9 +46,10 @@ void main() {
     outVelocity = (cur - prev) * 0.5;
 
     Instance inst = pc.instances.i[vInstance];
+    vec2 uv = materialUV(inst, vUV);
     if (inst.alphaCutoff > 0.0) {  // alpha clip (leaves, fences, decals)
         float alpha = inst.baseColor.a;
-        if ((inst.flags & INST_ALPHA_TEX) != 0u && inst.texBase >= 0) alpha *= sampleTex(inst.texBase, vUV).a;
+        if ((inst.flags & INST_ALPHA_TEX) != 0u && inst.texBase >= 0) alpha *= sampleTex(inst.texBase, uv).a;
         if (alpha < inst.alphaCutoff) discard;
     }
     float nlen = length(vNormal);
@@ -56,17 +57,18 @@ void main() {
     if (!gl_FrontFacing) N = -N;
     float toksvigVariance = 0.0;
     if (inst.texNormal >= 0) {
-        vec3 tn = sampleTex(inst.texNormal, vUV).xyz * 2.0 - 1.0;
+        vec3 tn = sampleTex(inst.texNormal, uv).xyz * 2.0 - 1.0;
+        if ((inst.flags & INST_NORMAL_FLIP_Y) != 0u) tn.y = -tn.y;  // DirectX normal map
         // Toksvig: filtered (mip-averaged) normals get shorter where the bumps are below pixel size.
         // Convert that lost length into roughness so sub-pixel bumps can't sparkle.
         float len = clamp(length(tn), 1e-3, 1.0);
         toksvigVariance = (1.0 - len) / len * inst.normalStrength;
         tn.xy *= inst.normalStrength;
-        N = perturbNormal(N, vWorldPos, vUV, normalize(tn));
+        N = perturbNormal(N, vWorldPos, uv, normalize(tn));
     }
 
     float roughness = inst.roughness;
-    if (inst.texRough >= 0) roughness = sampleTex(inst.texRough, vUV)[inst.texChannels & 3u];
+    if (inst.texRough >= 0) roughness = remapRoughness(inst, sampleTex(inst.texRough, uv)[inst.texChannels & 3u]);
     roughness = clamp(roughness, 0.045, 1.0);
     // Geometric specular anti-aliasing (Kaplanyan/Tokuyoshi): widen the lobe where the
     // normal changes faster than a pixel can resolve -> no sparkling highlights.
@@ -77,11 +79,11 @@ void main() {
     roughness = sqrt(sqrt(a2));
 
     vec3 base = inst.baseColor.rgb;
-    if (inst.texBase >= 0) base *= sampleTex(inst.texBase, vUV).rgb;
+    if (inst.texBase >= 0) base *= sampleTex(inst.texBase, uv).rgb;
     vec3 emission = inst.emission;
-    if (inst.texEmission >= 0) emission *= sampleTex(inst.texEmission, vUV).rgb;
+    if (inst.texEmission >= 0) emission *= sampleTex(inst.texEmission, uv).rgb;
     float metallic = inst.metallic;
-    if (inst.texMetal >= 0) metallic = sampleTex(inst.texMetal, vUV)[(inst.texChannels >> 2) & 3u];
+    if (inst.texMetal >= 0) metallic = sampleTex(inst.texMetal, uv)[(inst.texChannels >> 2) & 3u];
     if (pc.frame.f.debugMode == DEBUG_MESHLETS) {
         emission = hashColor(vMeshlet * 1664525u + vInstance * 22695477u) * (0.25 + 0.5 * (N.z * 0.5 + 0.5));
         base = vec3(0.0);

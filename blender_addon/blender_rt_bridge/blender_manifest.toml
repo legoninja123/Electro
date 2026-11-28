@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "blender_rt_bridge"
-version = "0.6.0"
+version = "0.7.0"
 name = "Blender RT Bridge"
 tagline = "Live-stream the scene to the Blender RT real-time renderer"
 maintainer = "blender_rt"

@@ -342,6 +342,9 @@ void Scene::rebuildCpuArrays() {
         g.alphaCutoff = m.mat.alphaMode == ALPHA_CLIP ? 0.5f : 0.0f;
         if (m.mat.alphaFromTexture) g.flags |= INST_ALPHA_TEX;
         if (g.alphaCutoff > 0.0f) g.flags |= INST_ALPHA_CLIP;
+        if (m.mat.normalFlipY) g.flags |= INST_NORMAL_FLIP_Y;
+        g.roughRemap = m.mat.roughRemap;
+        g.uvTransform = m.mat.uvTransform;
         if (m.mat.transparent()) g.flags |= INST_TRANSPARENT;
         g.meshIndex = ti->second;
         g.boundsSphere = glm::vec4(glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f)), m.sphere.w * smax);

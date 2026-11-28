@@ -363,11 +363,19 @@ void Renderer::init(VkContext* c, TextureManager* t) {
                                          kVoxelRes * kVoxLevels);
         voxRadianceUpper = ctx->createView(voxRadiance.image, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_VIEW_TYPE_3D,
                                            VK_IMAGE_ASPECT_COLOR_BIT, 1, mips - 1, 0, 1);
+        voxNormalVol = ctx->createImage3D(VK_FORMAT_R8G8B8A8_SNORM, kVoxelRes, mips,
+                                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                          kVoxelRes * kVoxLevels);
+        voxNormalUpper = ctx->createView(voxNormalVol.image, VK_FORMAT_R8G8B8A8_SNORM, VK_IMAGE_VIEW_TYPE_3D,
+                                         VK_IMAGE_ASPECT_COLOR_BIT, 1, mips - 1, 0, 1);
+        for (uint32_t m = 0; m < mips; m++)
+            voxNormalMipViews.push_back(ctx->createView(voxNormalVol.image, VK_FORMAT_R8G8B8A8_SNORM, VK_IMAGE_VIEW_TYPE_3D,
+                                                        VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
         for (uint32_t m = 0; m < mips; m++)
             voxRadianceMipViews.push_back(ctx->createView(voxRadiance.image, VK_FORMAT_R16G16B16A16_SFLOAT,
                                                           VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
         ctx->immediateSubmit([&](VkCommandBuffer cmd) {
-            for (VkImage img : {voxAlbedo.image, voxNormal.image, voxEmission.image, voxRadiance.image}) {
+            for (VkImage img : {voxAlbedo.image, voxNormal.image, voxEmission.image, voxRadiance.image, voxNormalVol.image}) {
                 imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                              VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
                 VkClearColorValue zero{};
@@ -469,13 +477,13 @@ void Renderer::createPipelines() {
 
     // ---- glass / transparency: back-face thickness pass + forward shading (blended)
     {
-        VkDescriptorSetLayoutBinding b[10];
-        for (uint32_t i = 0; i < 10; i++)
+        VkDescriptorSetLayoutBinding b[11];
+        for (uint32_t i = 0; i < 11; i++)
             b[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                     i == 0 ? (VkShaderStageFlags)VK_SHADER_STAGE_TASK_BIT_EXT : (VkShaderStageFlags)VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-        sci.bindingCount = 10;
+        sci.bindingCount = 11;
         sci.pBindings = b;
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &sci, nullptr, &transSetLayout));
         VkPushConstantRange pcr{drawStages, 0, sizeof(GlassPush)};
@@ -661,13 +669,13 @@ void Renderer::createPipelines() {
 
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S}, sizeof(FramePush));
-    giDiffusePass = makeCompute("gi_diffuse.comp.spv", {S, S, S, S, I}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S}, sizeof(FramePush));
+    giDiffusePass = makeCompute("gi_diffuse.comp.spv", {S, S, S, S, I, S}, sizeof(FramePush));
     scenePyramidPass = makeCompute("scene_pyramid.comp.spv", {S, I, S, I}, sizeof(int32_t));
-    voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I, S, S, S}, sizeof(FramePush));
+    voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I, S, S, S, I, S}, sizeof(FramePush));
     fogInjectPass = makeCompute("fog_inject.comp.spv", {S, S, S, I, S, S}, sizeof(FramePush));
     fogIntegratePass = makeCompute("fog_integrate.comp.spv", {S, I}, sizeof(FramePush));
-    voxelMipPass = makeCompute("voxel_mip.comp.spv", {S, I}, sizeof(VoxelMipPush));
+    voxelMipPass = makeCompute("voxel_mip.comp.spv", {S, I, S, I}, sizeof(VoxelMipPush));
     aoPass = makeCompute("ao.comp.spv", {S, S, I}, sizeof(FramePush));
     aoBlurPass = makeCompute("ao_blur.comp.spv", {S, S, S, I}, sizeof(FramePush));
     taaPass = makeCompute("taa.comp.spv", {S, S, S, S, I}, sizeof(TaaPush));
@@ -930,7 +938,9 @@ void Renderer::destroy() {
     vkDestroyPipeline(dev, voxelPipeline, nullptr);
     vkDestroyPipeline(dev, localShadowPipeline, nullptr);
     for (Image* img : {&shadowAtlas, &fogScatter[0], &fogScatter[1], &fogIntegrated}) ctx->destroyImage(*img);
-    for (Image* img : {&voxAlbedo, &voxNormal, &voxEmission, &voxRadiance}) ctx->destroyImage(*img);
+    for (Image* img : {&voxAlbedo, &voxNormal, &voxEmission, &voxRadiance, &voxNormalVol}) ctx->destroyImage(*img);
+    for (auto v : voxNormalMipViews) vkDestroyImageView(dev, v, nullptr);
+    vkDestroyImageView(dev, voxNormalUpper, nullptr);
     for (auto v : voxRadianceMipViews) vkDestroyImageView(dev, v, nullptr);
     vkDestroyImageView(dev, voxRadianceUpper, nullptr);
     vkDestroySampler(dev, volumeSampler, nullptr);
@@ -1672,7 +1682,9 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                       {VK_NULL_HANDLE, voxRadianceMipViews[0], GEN},
                       {shadowSampler, shadowAtlas.view, RO},
                       {cubeSampler, envSpec.view, GEN},
-                      {volumeSampler, voxRadianceUpper, GEN}},
+                      {volumeSampler, voxRadianceUpper, GEN},
+                      {VK_NULL_HANDLE, voxNormalMipViews[0], GEN},
+                      {volumeSampler, voxNormalUpper, GEN}},
                      &ip, sizeof(ip), vg, vg, vg);
             computeToCompute(cmd);
             for (uint32_t m = 1; m < (uint32_t)voxRadianceMipViews.size(); m++) {
@@ -1680,7 +1692,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                 VoxelMipPush mp{size, (int32_t)k};
                 uint32_t g = (uint32_t)(size + 3) / 4;
                 dispatch(cmd, voxelMipPass,
-                         {{pointSampler, voxRadianceMipViews[m - 1], GEN}, {VK_NULL_HANDLE, voxRadianceMipViews[m], GEN}}, &mp,
+                         {{pointSampler, voxRadianceMipViews[m - 1], GEN}, {VK_NULL_HANDLE, voxRadianceMipViews[m], GEN},
+                          {pointSampler, voxNormalMipViews[m - 1], GEN}, {VK_NULL_HANDLE, voxNormalMipViews[m], GEN}}, &mp,
                          sizeof(mp), g, g, g);
                 computeToCompute(cmd);
             }
@@ -1736,7 +1749,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                   {pointSampler, gNormal.view, RO},
                   {cubeSampler, envSpec.view, GEN},
                   {volumeSampler, voxRadiance.view, GEN},
-                  {VK_NULL_HANDLE, giHalf.view, GEN}},
+                  {VK_NULL_HANDLE, giHalf.view, GEN},
+                  {volumeSampler, voxNormalVol.view, GEN}},
                  &fp, sizeof(fp), (giHalf.extent.width + 7) / 8, (giHalf.extent.height + 7) / 8);
         computeToCompute(cmd);
     }
@@ -1757,7 +1771,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {textures->sampler, textures->view(light.hdriTexture), RO},
               {shadowSampler, shadowAtlas.view, RO},
               {linearSampler, fogIntegrated.view, GEN},
-              {pointSampler, giHalf.view, GEN}},
+              {pointSampler, giHalf.view, GEN},
+              {volumeSampler, voxNormalVol.view, GEN}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
     stamp(8);
@@ -1782,7 +1797,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
             computeToCompute(cmd);
         }
         auto pushTrans = [&](bool full) {
-            VkDescriptorImageInfo ii[10] = {{pointSampler, hzb.view, GEN},
+            VkDescriptorImageInfo ii[11] = {{pointSampler, hzb.view, GEN},
                                             {cubeSampler, sceneColor.view, GEN},
                                             {pointSampler, opaqueDepth.view, GEN},
                                             {pointSampler, backDepth.view, RO},
@@ -1791,9 +1806,10 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                                             {volumeSampler, voxRadiance.view, GEN},
                                             {shadowSampler, shadowMap.view, RO},
                                             {shadowSampler, shadowAtlas.view, RO},
-                                            {linearSampler, fogIntegrated.view, GEN}};
-            VkWriteDescriptorSet wr[10]{};
-            uint32_t n = full ? 10u : 1u;
+                                            {linearSampler, fogIntegrated.view, GEN},
+                                            {volumeSampler, voxNormalVol.view, GEN}};
+            VkWriteDescriptorSet wr[11]{};
+            uint32_t n = full ? 11u : 1u;
             for (uint32_t i = 0; i < n; i++) {
                 wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 wr[i].dstBinding = i;

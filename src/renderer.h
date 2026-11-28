@@ -407,6 +407,9 @@ private:
     Image voxAlbedo, voxNormal, voxEmission, voxRadiance;
     std::vector<VkImageView> voxRadianceMipViews;  // one view per mip (all levels)
     VkImageView voxRadianceUpper = VK_NULL_HANDLE;  // mips 1+ (multi-bounce reads them while mip 0 is written)
+    Image voxNormalVol;                              // average surface orientation per voxel (directional GI)
+    std::vector<VkImageView> voxNormalMipViews;
+    VkImageView voxNormalUpper = VK_NULL_HANDLE;
     glm::vec4 voxLevelBox[kVoxLevels]{};  // where each level's stored data is (min corner, extent)
     bool voxLevelValid[kVoxLevels]{};
     float voxExtent0 = 0.0f;
