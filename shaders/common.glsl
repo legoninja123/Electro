@@ -62,10 +62,10 @@ struct FrameData {
     float shadowSoftness; float shadowBias; float aoRadius; float aoStrength;
     uint frameIndex;   float projScale; float envMips; float shadowMapSize;
     vec3 lodCamPos;    float lodScale;      // LOD is always chosen from the main camera
-    float lodThreshold; float znear; float lodBias; float pad1;  // lodBias: texture mip bias (temporal upscaling)
+    float lodThreshold; float znear; float lodBias; float contactShadows;  // lodBias: texture mip bias (temporal upscaling)
     uint voxLevels;    float voxPad0; float voxPad1; float voxPad2;  // number of GI clipmap levels
     float voxelRes;    float giIntensity; uint giFlags; float ssrMaxRoughness;
-    float hdriStrength; float hdriRotation; uint hdriEnabled; float pad2;
+    float hdriStrength; float hdriRotation; uint hdriEnabled; float sunTanHalfAngle;
     uint lightCount;   uint fogCount; float fogNear; float fogFar;
     vec4 fogMin[4];    // xyz = box min, w = density (extinction per meter)
     vec4 fogMax[4];    // xyz = box max, w = anisotropy
@@ -85,7 +85,8 @@ struct Light {
 };
 struct ShadowView {
     mat4 viewProj;
-    vec4 rect;  // atlas offset uv, atlas scale, world texel size per meter of distance
+    vec4 rect;    // atlas offset uv, atlas scale, world texel size per meter of distance
+    vec4 params;  // near, far, light radius (world, 0 = hard), unused
 };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer LightRef      { Light l[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ShadowViewRef { ShadowView v[]; };

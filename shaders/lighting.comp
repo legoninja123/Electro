@@ -24,6 +24,8 @@ layout(set = 0, binding = 13) uniform sampler2D uHdri;       // Blender HDRI wor
 layout(set = 0, binding = 14) uniform sampler2DShadow uShadowAtlas;  // spot / point / area light shadows
 layout(set = 0, binding = 18) uniform sampler2D uReflection;  // traced reflections (refl_resolve): rgb, a = depth (0: none)
 layout(set = 0, binding = 19) uniform sampler2D uBrdfLut;     // split-sum specular BRDF (UE EnvBRDF)
+layout(set = 0, binding = 20) uniform sampler2DArray uShadowRaw;  // sun cascades, raw depth (blocker search)
+layout(set = 0, binding = 21) uniform sampler2D uShadowAtlasRaw;  // light shadows, raw depth (blocker search)
 layout(set = 0, binding = 17) uniform sampler3D uVoxNormal;  // voxel surface orientation (directional GI)
 layout(set = 0, binding = 16) uniform sampler2D uGiHalf;     // half-resolution diffuse GI (gi_diffuse.comp)
 layout(set = 0, binding = 15) uniform sampler3D uFog;        // integrated volumetric fog (rgb = in-scatter, a = transmittance)
@@ -70,6 +72,22 @@ vec3 reconstruct(vec2 uv, float depth) {
     return h.xyz / h.w;
 }
 
+// ------------------------------------------------------------------ shadows
+// Contact-hardening soft shadows (PCSS), the shadow-map counterpart of Unreal's shadow-map ray tracing: a blocker
+// search finds how far the occluders are, the penumbra is then sized from the real light (Blender's Sun Angle, a
+// light's Radius / Size): sharp where an object touches the ground, softer the further its shadow falls.
+// The sample pattern is fixed per screen pixel, so it does not change from frame to frame.
+const vec2 kPoisson[16] = vec2[](vec2(-0.942, -0.399), vec2(0.946, -0.769), vec2(-0.094, -0.929), vec2(0.345, 0.294),
+                                 vec2(-0.916, 0.458), vec2(-0.815, -0.879), vec2(-0.383, 0.277), vec2(0.975, 0.756),
+                                 vec2(0.443, -0.975), vec2(0.537, -0.474), vec2(-0.265, -0.419), vec2(0.792, 0.191),
+                                 vec2(-0.242, 0.997), vec2(-0.814, 0.914), vec2(0.200, 0.786), vec2(0.144, -0.141));
+mat2 shadowRotation(vec2 unused) {
+    // Fixed per screen pixel (does not change from frame to frame: nothing to flicker); the bilinear taps
+    // smooth the remaining fine grain.
+    float a = 6.2831853 * fract(52.9829189 * fract(dot(vec2(gl_GlobalInvocationID.xy), vec2(0.06711056, 0.00583715))));
+    return mat2(cos(a), sin(a), -sin(a), cos(a));
+}
+
 float sampleCascade(int c, vec3 P, vec3 N, vec3 L) {
     float texelWorld = pcs.frame.f.cascadeTexel[c];
     float NoL = clamp(dot(N, L), 0.0, 1.0);
@@ -78,16 +96,100 @@ float sampleCascade(int c, vec3 P, vec3 N, vec3 L) {
     vec4 sc = pcs.frame.f.shadowMatrices[c] * vec4(Pb, 1.0);
     vec2 suv = sc.xy * 0.5 + 0.5;
     if (any(lessThan(suv, vec2(0.0))) || any(greaterThan(suv, vec2(1.0)))) return 1.0;
-    float texel = 1.0 / pcs.frame.f.shadowMapSize;
-    float r = pcs.frame.f.shadowSoftness;
-    float sum = 0.0;
-    // 4x4 hardware-bilinear PCF: smooth, noise-free penumbra (no temporal flicker).
-    for (int y = 0; y < 4; y++)
-        for (int x = 0; x < 4; x++) {
-            vec2 o = (vec2(x, y) - 1.5) * texel * r;
-            sum += texture(uShadow, vec4(suv + o, float(c), sc.z));
+    float size = pcs.frame.f.shadowMapSize;
+    float texel = 1.0 / size;
+    float minR = pcs.frame.f.shadowSoftness;  // anti-aliasing width (texels)
+    float tanA = pcs.frame.f.sunTanHalfAngle;
+    float radius = minR;
+    mat2 rot = shadowRotation(suv * size);
+    if (tanA > 0.0) {
+        // Blocker search over the largest penumbra we allow (occluders up to ~12 m away).
+        float depthRange = texelWorld * size;  // metres per unit of shadow-map depth (2 x cascade radius)
+        float searchTex = clamp(tanA * 12.0 / texelWorld, 1.5, 24.0);
+        float blockers = 0.0, nb = 0.0;
+        for (int i = 0; i < 16; i++) {
+            float d = textureLod(uShadowRaw, vec3(suv + rot * kPoisson[i] * searchTex * texel, float(c)), 0.0).r;
+            if (d < sc.z - 1e-4) { blockers += d; nb += 1.0; }
         }
+        if (nb == 0.0) return 1.0;  // nothing in the way
+        float distWorld = (sc.z - blockers / nb) * depthRange;
+        radius = clamp(distWorld * tanA / texelWorld, minR, 32.0);
+    }
+    float sum = 0.0;
+    if (radius <= 2.0) {
+        // Small kernel: 4x4 bilinear taps (smooth, cheap).
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++)
+                sum += texture(uShadow, vec4(suv + (vec2(x, y) - 1.5) * texel * radius, float(c), sc.z));
+        return sum / 16.0;
+    }
+    for (int i = 0; i < 16; i++) sum += texture(uShadow, vec4(suv + rot * kPoisson[i] * radius * texel, float(c), sc.z));
     return sum / 16.0;
+}
+
+// Point / spot / area light shadow with a penumbra from the light's size (perspective PCSS).
+float localShadowSoft(Light l, vec3 P, vec3 N, float dist) {
+    if (l.shadowIndex < 0) return 1.0;
+    int face = 0;
+    if (l.type == LIGHT_POINT) {
+        vec3 v = P - l.position, a = abs(v);
+        face = (a.x >= a.y && a.x >= a.z) ? (v.x > 0.0 ? 0 : 1) : (a.y >= a.z ? (v.y > 0.0 ? 2 : 3) : (v.z > 0.0 ? 4 : 5));
+    }
+    ShadowView sv = pcs.shadowViews.v[l.shadowIndex + face];
+    float lightR = sv.params.z;
+    if (lightR <= 0.0) return localShadow(l, P, N, dist, 3);
+    vec3 Pb = P + N * (dist * sv.rect.w * 1.5);
+    vec4 c = sv.viewProj * vec4(Pb, 1.0);
+    if (c.w <= 1e-5) return 1.0;
+    vec3 ndc = c.xyz / c.w;
+    if (any(greaterThan(abs(ndc.xy), vec2(1.0))) || ndc.z > 1.0) return 1.0;
+    float n = sv.params.x, f = sv.params.y;
+    float zr = c.w;  // receiver distance along the light's axis
+    vec2 atlasTexel = 1.0 / vec2(textureSize(uShadowAtlasRaw, 0));
+    vec2 lo = sv.rect.xy + atlasTexel, hi = sv.rect.xy + sv.rect.zz - atlasTexel;
+    vec2 uv = sv.rect.xy + (ndc.xy * 0.5 + 0.5) * sv.rect.z;
+    float texelAtR = sv.rect.w * zr;  // world size of one shadow texel at the receiver
+    mat2 rot = shadowRotation(uv / atlasTexel);
+    float searchTex = clamp(lightR / texelAtR, 1.5, 24.0);
+    float blockers = 0.0, nb = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float d = textureLod(uShadowAtlasRaw, clamp(uv + rot * kPoisson[i] * searchTex * atlasTexel, lo, hi), 0.0).r;
+        if (d < ndc.z - 1e-5) { blockers += n * f / (f - d * (f - n)); nb += 1.0; }  // linear distance
+    }
+    if (nb == 0.0) return 1.0;
+    float zb = blockers / nb;
+    float penumbra = 2.0 * lightR * max(zr - zb, 0.0) / max(zb, 1e-3);  // world width at the receiver
+    float radius = clamp(0.5 * penumbra / texelAtR, 1.0, 24.0);
+    float sum = 0.0;
+    for (int i = 0; i < 16; i++) sum += texture(uShadowAtlas, vec3(clamp(uv + rot * kPoisson[i] * radius * atlasTexel, lo, hi), ndc.z));
+    return sum / 16.0;
+}
+
+// Screen-space contact shadow (like Unreal's): a short march towards the light through the depth buffer catches
+// the small contact detail no shadow map resolves (a cable on a pipe, a bolt on a plate).
+float contactShadow(vec3 P, vec3 L, float viewDepth, float maxLen) {
+    if (pcs.frame.f.contactShadows <= 0.0) return 1.0;
+    vec2 res = pcs.frame.f.resolution;
+    float len = min(maxLen, 0.03 * viewDepth + 0.05);
+    float dither = fract(52.9829189 * fract(dot(gl_GlobalInvocationID.xy, vec2(0.06711056, 0.00583715))));
+    vec3 cam = pcs.frame.f.camPos, fwd = pcs.frame.f.camForward;
+    for (int i = 0; i < 8; i++) {
+        float t = len * (float(i) + 0.5 + 0.5 * dither) / 8.0;
+        vec3 X = P + L * t;
+        vec4 c = pcs.frame.f.viewProj * vec4(X, 1.0);
+        if (c.w <= 1e-4) break;
+        vec2 uv = c.xy / c.w * 0.5 + 0.5;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
+        float sd = texelFetch(uDepth, ivec2(uv * res), 0).r;
+        if (sd <= 0.0) continue;
+        float sceneZ = (pcs.frame.f.flags & FRAME_ORTHO) == 0u ? pcs.frame.f.znear / max(sd, 1e-9)
+                                                                : dot(reconstruct(uv, sd) - cam, fwd);
+        float diff = dot(X - cam, fwd) - sceneZ;
+        // Occluded by a thin layer of geometry in front of the ray (not the far background).
+        if (diff > 0.01 * viewDepth * 0.05 + 0.002 && diff < 0.05 + 0.02 * viewDepth * 0.1)
+            return smoothstep(0.0, 0.6, t / len) * 0.6;  // keep a little light: the depth buffer is one layer
+    }
+    return 1.0;
 }
 
 float sunShadow(vec3 P, vec3 N, vec3 L, out int cascade) {
@@ -188,6 +290,8 @@ void main() {
     int cascade = NUM_CASCADES;
     float shadow = 1.0;
     if ((flags & FRAME_SHADOWS) != 0u && pcs.frame.f.sunIntensity > 0.0) shadow = sunShadow(P, N, L, cascade);
+    float viewDepthP = dot(P - camPos, pcs.frame.f.camForward);
+    if (shadow > 0.0 && dot(N, L) > 0.0 && pcs.frame.f.sunIntensity > 0.0) shadow *= contactShadow(P + N * 0.005, L, viewDepthP, 0.5);
 
     if (debugMode == DEBUG_NORMALS) { imageStore(uOut, p, vec4(N * 0.5 + 0.5, 1.0)); return; }
     if (debugMode == DEBUG_BASECOLOR) { imageStore(uOut, p, vec4(base, 1.0)); return; }
@@ -221,8 +325,9 @@ void main() {
         if (max(E.r, max(E.g, E.b)) <= 0.0) continue;
         float nl = dot(N, Ll);
         if (nl <= 0.0) continue;
-        float sh = localShadow(l, P, N, dist, 3);
+        float sh = localShadowSoft(l, P, N, dist);
         if (sh <= 0.0) continue;
+        sh *= contactShadow(P + N * 0.005, Ll, viewDepthP, min(0.3, dist * 0.5));
         // Sphere/area light: widen the lobe (Karis) so highlights match the light's size.
         float aL = clamp(a + max(l.radius, 0.5 * max(l.areaSize.x, l.areaSize.y)) / (2.0 * dist), 0.0, 1.0);
         float norm = (a * a) / max(aL * aL, 1e-6);

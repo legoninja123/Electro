@@ -680,7 +680,7 @@ void Renderer::createPipelines() {
 
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S, S, S}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S, S, S, S, S}, sizeof(FramePush));
     sgiTracePass = makeCompute("sgi_trace.comp.spv", {S, S, S, S, S, S, S, I}, sizeof(FramePush));
     sgiFilterPass = makeCompute("sgi_filter.comp.spv", {S, S, S, S, S, I}, sizeof(FramePush));
     reflTracePass = makeCompute("refl_trace.comp.spv", {S, S, S, S, S, S, S, S, I, I}, sizeof(FramePush));
@@ -1206,6 +1206,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     fd.flags = (cam.ortho ? FRAME_ORTHO : 0u) | (doShadows ? FRAME_SHADOWS : 0u) | (rs.ao ? FRAME_AO : 0u);
     fd.sunDir = glm::normalize(light.sunDir);
     fd.sunIntensity = light.sunIntensity;
+    fd.sunTanHalfAngle = rs.softShadows ? std::tan(std::clamp(light.sunAngle, 0.0f, 0.5f) * 0.5f) : 0.0f;
+    fd.contactShadows = rs.contactShadows ? 1.0f : 0.0f;
     fd.sunColor = light.sunColor;
     fd.debugMode = rs.debugMode;
     fd.worldColor = light.worldColor;
@@ -1307,6 +1309,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                 sv.viewProj = M;
                 sv.rect = glm::vec4((float)(t % 4) * 0.25f, (float)(t / 4) * 0.25f, 0.25f,
                                     2.0f * std::tan(fov * 0.5f) / (float)kShadowTileSize);
+                float lightSize = ll.type == LIGHT_AREA ? 0.5f * std::max(ll.areaSize.x, ll.areaSize.y) : ll.radius;
+                sv.params = glm::vec4(nearZ, g.range, rs.softShadows ? lightSize : 0.0f, 0.0f);
                 cpuShadowViews.push_back(sv);
                 GpuViewData& v = views[kViewTile0 + t];
                 v.viewProj = M;
@@ -1868,7 +1872,9 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {pointSampler, screenGi ? giHist[giIndex].view : giHalf.view, GEN},
               {volumeSampler, voxNormalVol.view, GEN},
               {pointSampler, reflHist[reflIndex].view, GEN},
-              {linearSampler, brdfLut.view, GEN}},
+              {linearSampler, brdfLut.view, GEN},
+              {pointSampler, shadowMap.view, RO},
+              {pointSampler, shadowAtlas.view, RO}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
     stamp(8);

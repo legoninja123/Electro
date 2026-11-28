@@ -20,7 +20,7 @@ std::vector<SettingRef> settingRegistry(App& a) {
         {"shadowdistance", T::Float, &r.shadowDistance}, {"shadowsoftness", T::Float, &r.shadowSoftness},
         {"shadowbias", T::Float, &r.shadowBias}, {"slopebias", T::Float, &r.shadowSlopeBias},
         {"cascadesplit", T::Float, &r.cascadeLambda}, {"shadowcache", T::Bool, &r.shadowCache},
-        {"localshadows", T::Bool, &r.localShadows},
+        {"localshadows", T::Bool, &r.localShadows}, {"softshadows", T::Bool, &r.softShadows}, {"contactshadows", T::Bool, &r.contactShadows},
         {"sky", T::Float, &r.skyIntensity}, {"proceduralsky", T::Bool, &r.proceduralSky}, {"ibl", T::Float, &r.iblIntensity},
         {"overrideworld", T::Bool, &r.overrideBlenderWorld},
         {"lod", T::Bool, &r.lod}, {"lodpx", T::Float, &r.lodPixels}, {"occlusion", T::Bool, &r.occlusionCulling},
@@ -41,7 +41,7 @@ std::vector<SettingRef> settingRegistry(App& a) {
         {"focus", T::Float, &r.dofFocusDistance}, {"fstop", T::Float, &r.dofFStop}, {"dofradius", T::Float, &r.dofMaxRadius},
         {"motionblur", T::Bool, &r.motionBlur}, {"shutter", T::Float, &r.motionBlurShutter},
         {"sun", T::Float, &a.sunStrength}, {"elevation", T::Float, &a.sunElevation}, {"azimuth", T::Float, &a.sunAzimuth},
-        {"suncolor", T::Vec3, &a.sunColor},
+        {"suncolor", T::Vec3, &a.sunColor}, {"sunangle", T::Float, &a.sunAngleDeg},
     };
 }
 

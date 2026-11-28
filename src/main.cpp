@@ -32,6 +32,7 @@ LightingInput App::currentLighting() const {
     l.sunDir = -toSun;
     l.sunColor = sunColor;
     l.sunIntensity = sunElevation > -5.0f ? sunStrength : 0.0f;
+    l.sunAngle = sunAngleDeg * kDeg;
     l.worldColor = worldColor;
     return l;
 }
@@ -286,6 +287,7 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 app.blenderLighting.hdriStrength = r.get<float>();
                 app.blenderLighting.hdriRotation = r.get<float>();
             }
+            if (r.left >= 4) app.blenderLighting.sunAngle = r.get<float>();  // add-on 0.9+: sun angle (radians)
             if (!app.blenderHasView) app.settings.exposure = exposure;
             app.blenderHasLighting = true;
             break;

@@ -51,6 +51,7 @@ struct App {
     float sunAzimuth = 35.0f;    // degrees
     float sunElevation = 38.0f;  // degrees
     glm::vec3 sunColor{1.0f, 0.96f, 0.9f};
+    float sunAngleDeg = 0.526f;  // apparent size of the sun (soft shadows), like Blender's Sun "Angle"
     float sunStrength = 3.2f;
     glm::vec3 worldColor{0.05f, 0.05f, 0.05f};
 

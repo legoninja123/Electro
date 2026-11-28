@@ -313,6 +313,8 @@ void lightPage(App& app) {
     ImGui::BeginDisabled(!manual);
     ImGui::SliderFloat("Azimuth", &app.sunAzimuth, -180.0f, 180.0f, "%.0f°");
     ImGui::SliderFloat("Elevation", &app.sunElevation, -10.0f, 90.0f, "%.1f°");
+    ImGui::SliderFloat("Angle", &app.sunAngleDeg, 0.0f, 20.0f, "%.2f°");
+    helpMarker("Apparent size of the sun (Blender's Sun Angle): larger = softer shadows. The real sun is 0.53°.");
     ImGui::SliderFloat("Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
     ImGui::ColorEdit3("Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
     ImGui::EndDisabled();
@@ -369,6 +371,11 @@ void shadowsPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Lights");
     ImGui::Checkbox("Point / spot / area shadows", &rs.localShadows);
+    ImGui::Checkbox("Soft shadows (light size)", &rs.softShadows);
+    helpMarker("Contact-hardening penumbrae sized by the light: Blender's Sun Angle and each light's Radius / Size. "
+               "Sharp where objects touch, softer further away (like Unreal's shadow-map ray tracing).");
+    ImGui::Checkbox("Contact shadows", &rs.contactShadows);
+    helpMarker("Short screen-space rays towards each light add the fine contact detail shadow maps cannot resolve.");
     sectionLabel("Sun");
     ImGui::Checkbox("Sun shadows", &rs.shadows);
     ImGui::BeginDisabled(!rs.shadows);
@@ -378,6 +385,7 @@ void shadowsPage(App& app) {
     rs.shadowResolution = 1024u << ri;
     ImGui::SliderFloat("Distance", &rs.shadowDistance, 10.0f, 1000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("Softness", &rs.shadowSoftness, 0.5f, 4.0f, "%.2f");
+    helpMarker("Minimum blur of shadow edges (anti-aliasing). The real penumbra comes from the light size.");
     ImGui::SliderFloat("Cascade split", &rs.cascadeLambda, 0.0f, 1.0f, "%.2f");
     ImGui::EndDisabled();
     sectionLabel("Bias & optimisation");

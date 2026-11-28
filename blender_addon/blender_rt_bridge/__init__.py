@@ -725,6 +725,7 @@ class Bridge:
 
     def send_lighting(self, scene):
         sun_dir, sun_col, strength, has_sun = (0.0, 0.0, -1.0), (1.0, 1.0, 1.0), 0.0, 0
+        sun_angle = 0.00918  # Blender default (0.526 deg)
         lights = []
         fogs = []
         for ob in scene.objects:
@@ -737,6 +738,7 @@ class Bridge:
                 if d.type == "SUN":
                     if d.energy > strength:  # the strongest sun drives the sun light + cascaded shadows
                         sun_dir, sun_col, strength, has_sun = tuple(direction), tuple(d.color), d.energy, 1
+                        sun_angle = getattr(d, "angle", sun_angle)  # soft shadow size
                     continue
                 ltype = LIGHT_TYPES.get(d.type)
                 if ltype is None:
@@ -788,8 +790,8 @@ class Bridge:
         if hdri is not None:
             hdri_id = self._texture(hdri[0])
             hdri_strength, hdri_rot = hdri[1], hdri[2]
-        payload = struct.pack("<3f3ff3ffIiff", *sun_dir, *sun_col, strength, *ambient, exposure, has_sun,
-                              hdri_id, hdri_strength, hdri_rot)
+        payload = struct.pack("<3f3ff3ffIifff", *sun_dir, *sun_col, strength, *ambient, exposure, has_sun,
+                              hdri_id, hdri_strength, hdri_rot, sun_angle)
         self.last_lighting = payload
         self.sender.send(MSG_LIGHTING, payload)
 

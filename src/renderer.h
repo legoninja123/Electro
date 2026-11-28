@@ -34,6 +34,8 @@ struct RenderSettings {
     float shadowDistance = 120.0f;
     float cascadeLambda = 0.82f;
     float shadowSoftness = 1.2f;
+    bool softShadows = true;       // contact-hardening penumbrae from the real light size (sun angle, light radius)
+    bool contactShadows = true;    // screen-space contact shadows for detail the shadow maps cannot resolve
     float shadowBias = 1.0f;
     float shadowSlopeBias = 2.0f;
     bool shadowSingleSided = true;  // cull caster backfaces (fast; correct for closed meshes)
@@ -144,6 +146,7 @@ struct LightingInput {
     glm::vec3 sunDir{-0.45f, -0.35f, -0.82f};  // direction the light travels
     glm::vec3 sunColor{1.0f, 0.96f, 0.9f};
     float sunIntensity = 4.0f;
+    float sunAngle = 0.00918f;  // radians: apparent diameter of the sun (penumbra size)
     glm::vec3 worldColor{0.05f, 0.05f, 0.05f};
     int32_t hdriTexture = -1;  // bridge texture id of the world's environment map
     float hdriStrength = 1.0f;
@@ -171,8 +174,9 @@ struct GpuLight {
 struct GpuShadowView {
     glm::mat4 viewProj;
     glm::vec4 rect;
+    glm::vec4 params;  // near, far, light radius (world), unused
 };
-static_assert(sizeof(GpuLight) == 80 && sizeof(GpuShadowView) == 80);
+static_assert(sizeof(GpuLight) == 80 && sizeof(GpuShadowView) == 96);
 
 // Matches FrameData in shaders/common.glsl (scalar layout).
 struct GpuFrameData {
@@ -205,7 +209,7 @@ struct GpuFrameData {
     float lodScale;
     float lodThreshold;
     float znear;
-    float lodBias, pad1;
+    float lodBias, contactShadows;
     uint32_t voxLevels;
     float voxPad0, voxPad1, voxPad2;
     float voxelRes;
@@ -215,7 +219,7 @@ struct GpuFrameData {
     float hdriStrength;
     float hdriRotation;
     uint32_t hdriEnabled;
-    float pad2;
+    float sunTanHalfAngle;
     uint32_t lightCount;
     uint32_t fogCount;
     float fogNear;
