@@ -343,6 +343,9 @@ void giPage(App& app) {
                "the voxel scene, then the sky; shared between pixels and accumulated over frames. Needs TAA.");
     ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
     ImGui::SliderFloat("Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
+    ImGui::Checkbox("Screen traces", &rs.screenGI);
+    helpMarker("Lumen-style: GI rays first trace the screen (exact contact bounce and occlusion, no light through "
+               "walls you can see), then continue in the voxel volume. Needs TAA.");
     ImGui::Checkbox("Multi-bounce", &rs.giMultiBounce);
     helpMarker("Bounced light lights the scene again (infinite bounces, built up over a few frames). Brighter, more natural interiors.");
     ImGui::SliderFloat("Coverage", &rs.giRange, 32.0f, 2048.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);

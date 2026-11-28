@@ -1,0 +1,139 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Lumen-style diffuse GI, pass 1: rays at half resolution. Every half-res pixel sends a few cosine-distributed
+// rays per frame (rotated every frame, the filter accumulates them):
+//  1. screen trace against the depth buffer: a hit takes the light leaving that surface last frame (direct +
+//     bounce + emission). Exact contact occlusion and bounce, and a ray cannot pass through a wall the camera
+//     sees -- this is what removes most voxel light leaks.
+//  2. a ray that leaves the screen or runs past the screen range continues as a voxel cone *from that distance*
+//     (far field, like Lumen continuing with distance fields), then the sky.
+// Output: rgb = irradiance / pi (mean of cosine-sampled radiance), a = raw depth of the pixel (0 = nothing).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uDepth;
+layout(set = 0, binding = 1) uniform sampler2D uNormal;
+layout(set = 0, binding = 2) uniform sampler2D uPrevColor;  // last frame's HDR image (output resolution)
+layout(set = 0, binding = 3) uniform sampler2D uVelocity;
+layout(set = 0, binding = 4) uniform samplerCube uEnvSpec;
+layout(set = 0, binding = 5) uniform sampler3D uRadiance;
+layout(set = 0, binding = 6) uniform sampler3D uVoxNormal;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant, scalar) uniform Push {
+    FrameRef frame;
+    LightRef lights;
+    ShadowViewRef shadowViews;
+    float pad0;
+    float pad1;
+} pcs;
+
+const float PI = 3.14159265359;
+#define VOX_LV(k) pcs.frame.f.voxLevel[k]
+#define VOX_COUNT int(pcs.frame.f.voxLevels)
+#define VOX_RES pcs.frame.f.voxelRes
+#include "voxel.glsl"
+#include "refl_common.glsl"
+
+const int RAYS = 4;
+
+// Screen trace along d from origin, up to maxDist. Returns true on a hit (radiance = last frame's light there);
+// tExit = distance where the screen could no longer answer (left the screen / range).
+bool screenTrace(vec3 origin, vec3 d, float maxDist, float startDepth, out vec3 radiance, out float tExit) {
+    vec2 res = pcs.frame.f.resolution;
+    mat4 vp = pcs.frame.f.viewProj;
+    vec3 fwd = pcs.frame.f.camForward, cam = pcs.frame.f.camPos;
+    float stepLen = 0.03 + startDepth * 0.004;
+    float t = stepLen, prevT = 0.0;
+    radiance = vec3(0.0);
+    tExit = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (t > maxDist) { tExit = maxDist; return false; }
+        vec3 X = origin + d * t;
+        vec4 c = vp * vec4(X, 1.0);
+        if (c.w <= 1e-4) { tExit = t; return false; }
+        vec2 uv = c.xy / c.w * 0.5 + 0.5;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { tExit = prevT; return false; }
+        float sd = texelFetch(uDepth, ivec2(uv * res), 0).r;
+        if (sd > 0.0) {
+            float diff = dot(X - cam, fwd) - viewDepthOf(uv, sd);
+            float thickness = 0.15 + t * 0.25;
+            if (diff > 0.0 && diff < thickness) {
+                float lo = prevT, hi = t;
+                for (int k = 0; k < 4; k++) {
+                    float mid = 0.5 * (lo + hi);
+                    vec3 Xm = origin + d * mid;
+                    vec4 cm = vp * vec4(Xm, 1.0);
+                    vec2 um = cm.xy / cm.w * 0.5 + 0.5;
+                    float dm = texelFetch(uDepth, ivec2(clamp(um, 0.0, 1.0) * res), 0).r;
+                    if (dm > 0.0 && dot(Xm - cam, fwd) > viewDepthOf(um, dm)) hi = mid; else lo = mid;
+                }
+                vec4 ch = vp * vec4(origin + d * hi, 1.0);
+                vec2 uh = clamp(ch.xy / ch.w * 0.5 + 0.5, 0.0, 1.0);
+                vec2 prevUV = uh - texelFetch(uVelocity, ivec2(uh * res), 0).xy;
+                if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThan(prevUV, vec2(1.0)))) { tExit = prevT; return false; }
+                // The screen only knows the side of each surface the camera sees. A ray arriving at the back of
+                // a surface (a downward-facing light panel seen from above, the inside of a wall) is blocked
+                // there but receives none of that front-side light.
+                vec3 Nh = texelFetch(uNormal, ivec2(uh * res), 0).xyz;
+                if (dot(Nh, d) > 0.1 * length(Nh)) { radiance = vec3(0.0); return true; }
+                radiance = textureLod(uPrevColor, prevUV, 0.0).rgb;
+                if (any(isnan(radiance)) || any(isinf(radiance))) radiance = vec3(0.0);
+                return true;
+            }
+            // A thick object in front of the ray (diff >= thickness): the ray passes behind it, keep going.
+        }
+        prevT = t;
+        stepLen *= 1.3;
+        t += stepLen;
+    }
+    tExit = t;
+    return false;
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(uOut);
+    if (any(greaterThanEqual(q, outSize))) return;
+    ivec2 res = ivec2(pcs.frame.f.resolution);
+    ivec2 p = min(q * 2, res - 1);
+    float depth = texelFetch(uDepth, p, 0).r;
+    if (depth <= 0.0) { imageStore(uOut, q, vec4(0.0)); return; }
+    vec2 uv = (vec2(p) + 0.5) / vec2(res);
+    vec3 P = reconstructWS(uv, depth);
+    vec3 N = normalize(texelFetch(uNormal, p, 0).xyz);
+    float startDepth = dot(P - pcs.frame.f.camPos, pcs.frame.f.camForward);
+    vec3 origin = P + N * (0.02 + startDepth * 0.003);
+    float screenRange = clamp(startDepth * 0.3, 1.5, 6.0);
+    mat3 TBN = tangentFrame(N);
+    uint frame = pcs.frame.f.frameIndex;
+    vec2 rnd = fract(vec2(hash12(vec2(q) + 0.5), hash12(vec2(q).yx + 7.7)) + float(frame % 64u) * vec2(0.7548776662, 0.5698402910));
+    float skyMip = pcs.frame.f.envMips - 1.0;
+    bool voxels = (pcs.frame.f.giFlags & GI_DIFFUSE) != 0u && voxCoverage(P) > 0.0;
+    int k = max(voxLevelAt(P, 0.0, 0), 0);
+    float vs = VOX_LV(0).w / VOX_RES * exp2(float(k));
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < RAYS; i++) {
+        // Stratified cosine-weighted direction.
+        vec2 u = vec2(fract((float(i) + rnd.x) / float(RAYS)), fract(rnd.y + float(i) * 0.6180339887));
+        float r = sqrt(u.x), phi = 2.0 * PI * u.y;
+        vec3 d = TBN * vec3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u.x, 0.0)));
+        vec3 rad;
+        float tExit;
+        if (screenTrace(origin, d, screenRange, startDepth, rad, tExit)) {
+            sum += rad;
+            continue;
+        }
+        vec3 sky = textureLod(uEnvSpec, d, skyMip).rgb * pcs.frame.f.iblIntensity;
+        if (voxels) {
+            // Continue in the voxel scene from where the screen gave up (never closer than one voxel).
+            float start = max(tExit, vs);
+            vec4 c = voxConeTrace(uRadiance, uVoxNormal, P + N * vs, P, N, d, 0.5, start, VOX_LV(VOX_COUNT - 1).w * 0.25,
+                                  14, 0.8, 0.0, 64);
+            sum += c.rgb * pcs.frame.f.giIntensity + (1.0 - c.a) * sky;
+        } else {
+            sum += sky;
+        }
+    }
+    imageStore(uOut, q, vec4(sum / float(RAYS), depth));
+}

@@ -21,7 +21,7 @@ vec3 diffuseGI(vec3 P, vec3 N) {
             d = normalize(N * 0.5 + (T * cos(phi) + B * sin(phi)) * 0.866);
             w = 0.15;
         }
-        vec4 c = voxConeTrace(uRadiance, uVoxNormal, origin, P, N, d, 0.577, vs, maxDist, 16, 0.75, 0.0, true);
+        vec4 c = voxConeTrace(uRadiance, uVoxNormal, origin, P, N, d, 0.577, vs, maxDist, 16, 0.75, 0.0, 64);
         vec3 sky = textureLod(uEnvSpec, d, skyMip).rgb * pcs.frame.f.iblIntensity;
         sum += w * (c.rgb * pcs.frame.f.giIntensity + (1.0 - c.a) * sky);
     }

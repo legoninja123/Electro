@@ -128,7 +128,12 @@ void main() {
     if (hitUV.x >= 0.0) {
         vec2 vel = texelFetch(uVelocity, ivec2(clamp(hitUV, 0.0, 1.0) * vec2(res)), 0).xy;
         vec2 prevUV = hitUV - vel;
-        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)))) {
+        vec3 Nh = texelFetch(uNormal, ivec2(clamp(hitUV, 0.0, 1.0) * vec2(res)), 0).xyz;
+        bool backface = dot(Nh, L) > 0.1 * length(Nh);  // hit the unseen back of a surface: blocked, unlit
+        if (backface) {
+            screenW = 1.0;
+            hitDist = distance(origin, hitPos);
+        } else if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)))) {
             radiance = textureLod(uPrevColor, prevUV, 0.0).rgb;
             vec2 e = smoothstep(vec2(0.0), vec2(0.05), hitUV) * smoothstep(vec2(0.0), vec2(0.05), 1.0 - hitUV);
             screenW = e.x * e.y;
@@ -143,7 +148,7 @@ void main() {
             int k = max(voxLevelAt(P, 0.0, 0), 0);
             float vs = VOX_LV(0).w / VOX_RES * exp2(float(k));
             vec4 c = voxConeTrace(uRadiance, uVoxNormal, P + N * vs, P, N, L, max(a * 0.5, 0.03), vs,
-                                  VOX_LV(VOX_COUNT - 1).w * 0.25, 40, 0.75, 0.0, false);
+                                  VOX_LV(VOX_COUNT - 1).w * 0.25, 40, 0.75, 0.0, 10);
             fallback = c.rgb * pcs.frame.f.giIntensity + (1.0 - c.a) * sky;
         }
         radiance = mix(fallback, radiance, screenW);

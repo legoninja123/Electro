@@ -78,6 +78,8 @@ set(SHADERS
   "voxel_inject.comp|voxel_inject.comp.spv|"
   "voxel_mip.comp|voxel_mip.comp.spv|"
   "refl_trace.comp|refl_trace.comp.spv|"
+  "sgi_trace.comp|sgi_trace.comp.spv|"
+  "sgi_filter.comp|sgi_filter.comp.spv|"
   "refl_resolve.comp|refl_resolve.comp.spv|"
   "brdf_lut.comp|brdf_lut.comp.spv|"
   "fog_inject.comp|fog_inject.comp.spv|"

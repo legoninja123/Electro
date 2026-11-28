@@ -681,6 +681,8 @@ void Renderer::createPipelines() {
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S, S, S}, sizeof(FramePush));
+    sgiTracePass = makeCompute("sgi_trace.comp.spv", {S, S, S, S, S, S, S, I}, sizeof(FramePush));
+    sgiFilterPass = makeCompute("sgi_filter.comp.spv", {S, S, S, S, S, I}, sizeof(FramePush));
     reflTracePass = makeCompute("refl_trace.comp.spv", {S, S, S, S, S, S, S, S, I, I}, sizeof(FramePush));
     reflResolvePass = makeCompute("refl_resolve.comp.spv", {S, S, S, S, S, S, S, I}, sizeof(FramePush));
     brdfLutPass = makeCompute("brdf_lut.comp.spv", {I}, 0);
@@ -806,6 +808,10 @@ void Renderer::createTargets() {
             ctx->createView(hzb.image, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
     aoRaw = ctx->createImage(kAoFormat, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
     giHalf = ctx->createImage(kHdrFormat, {(r.width + 1) / 2, (r.height + 1) / 2}, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    for (auto& g : giHist)
+        g = ctx->createImage(kHdrFormat, {(r.width + 1) / 2, (r.height + 1) / 2}, st | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT);
+    giValid = false;
     ao = ctx->createImage(kAoFormat, r, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& h : history) h = ctx->createImage(kHdrFormat, e, st | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     {
@@ -826,7 +832,7 @@ void Renderer::createTargets() {
 
     // Compute-written images live in GENERAL for their whole life.
     ctx->immediateSubmit([&](VkCommandBuffer cmd) {
-        for (VkImage img : {hdr.image, reflRay.image, reflRayDir.image, reflHist[0].image, reflHist[1].image, sceneColor.image, opaqueDepth.image, giHalf.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
+        for (VkImage img : {hdr.image, giHist[0].image, giHist[1].image, reflRay.image, reflRayDir.image, reflHist[0].image, reflHist[1].image, sceneColor.image, opaqueDepth.image, giHalf.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
                             post[0].image, post[1].image, dofHalf[0].image, dofHalf[1].image})
             imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -835,7 +841,7 @@ void Renderer::createTargets() {
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         for (VkImage img : {history[0].image, history[1].image})
             vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
-        for (VkImage img : {reflHist[0].image, reflHist[1].image})
+        for (VkImage img : {reflHist[0].image, reflHist[1].image, giHist[0].image, giHist[1].image})
             vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     });
     captureBuffer = ctx->createBuffer((VkDeviceSize)e.width * e.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -844,7 +850,7 @@ void Renderer::createTargets() {
 }
 
 void Renderer::destroyTargets() {
-    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &reflRay, &reflRayDir, &reflHist[0], &reflHist[1], &sceneColor, &opaqueDepth, &backDepth, &backNormal, &giHalf, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
+    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &giHist[0], &giHist[1], &reflRay, &reflRayDir, &reflHist[0], &reflHist[1], &sceneColor, &opaqueDepth, &backDepth, &backNormal, &giHalf, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
                        &post[0], &post[1], &dofHalf[0], &dofHalf[1]})
         ctx->destroyImage(*img);
     for (auto v : hzbMipViews) vkDestroyImageView(ctx->device, v, nullptr);
@@ -949,7 +955,7 @@ void Renderer::destroy() {
     ctx->destroyBuffer(exposureReadback);
     ctx->destroyBuffer(visibility);
     vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
-    for (ComputePass* p : {&reflTracePass, &reflResolvePass, &brdfLutPass, &scenePyramidPass, &giDiffusePass, &histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    for (ComputePass* p : {&sgiTracePass, &sgiFilterPass, &reflTracePass, &reflResolvePass, &brdfLutPass, &scenePyramidPass, &giDiffusePass, &histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
@@ -1802,7 +1808,36 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
 
     // ---- 4. deferred lighting (diffuse GI traced at half resolution first)
-    if (rs.gi) {
+    // Diffuse GI: Lumen-style screen traces + voxel continuation, filtered over space and time (needs the
+    // previous frame: TAA); otherwise the voxel-only 6-cone gather.
+    bool screenGi = rs.gi && rs.screenGI && rs.taa;
+    if (screenGi) {
+        dispatch(cmd, sgiTracePass,
+                 {{pointSampler, depth.view, RO},
+                  {pointSampler, gNormal.view, RO},
+                  {linearSampler, history[historyIndex].view, GEN},
+                  {pointSampler, velocity.view, RO},
+                  {cubeSampler, envSpec.view, GEN},
+                  {volumeSampler, voxRadiance.view, GEN},
+                  {volumeSampler, voxNormalVol.view, GEN},
+                  {VK_NULL_HANDLE, giHalf.view, GEN}},
+                 &fp, sizeof(fp), (giHalf.extent.width + 7) / 8, (giHalf.extent.height + 7) / 8);
+        computeToCompute(cmd);
+        FramePush gp = fp;
+        gp.historyWeight = (giValid && historyValid) ? 0.0f : 1.0f;
+        giIndex ^= 1;
+        dispatch(cmd, sgiFilterPass,
+                 {{pointSampler, giHalf.view, GEN},
+                  {pointSampler, giHist[giIndex ^ 1].view, GEN},
+                  {pointSampler, depth.view, RO},
+                  {pointSampler, gNormal.view, RO},
+                  {pointSampler, velocity.view, RO},
+                  {VK_NULL_HANDLE, giHist[giIndex].view, GEN}},
+                 &gp, sizeof(gp), (giHalf.extent.width + 7) / 8, (giHalf.extent.height + 7) / 8);
+        computeToCompute(cmd);
+        giValid = true;
+    } else if (rs.gi) {
+        giValid = false;
         dispatch(cmd, giDiffusePass,
                  {{pointSampler, depth.view, RO},
                   {pointSampler, gNormal.view, RO},
@@ -1830,7 +1865,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {textures->sampler, textures->view(light.hdriTexture), RO},
               {shadowSampler, shadowAtlas.view, RO},
               {linearSampler, fogIntegrated.view, GEN},
-              {pointSampler, giHalf.view, GEN},
+              {pointSampler, screenGi ? giHist[giIndex].view : giHalf.view, GEN},
               {volumeSampler, voxNormalVol.view, GEN},
               {pointSampler, reflHist[reflIndex].view, GEN},
               {linearSampler, brdfLut.view, GEN}},

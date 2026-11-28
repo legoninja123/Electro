@@ -144,7 +144,7 @@ vec3 traceScene(vec3 X, vec3 D, float roughness, float maxDist) {
     if ((pc.frame.f.giFlags & (GI_DIFFUSE | GI_SPECULAR)) != 0u && voxCoverage(X) > 0.0) {
         float vs = voxelSizeW();
         vec4 v = voxConeTrace(uRadiance, uVoxNormal, X + D * vs, X, vec3(0.0), D, max(roughness * roughness, 0.03), vs,
-                              VOX_LV(VOX_COUNT - 1).w * 0.25, 40, 0.75, 0.0, true);
+                              VOX_LV(VOX_COUNT - 1).w * 0.25, 40, 0.75, 0.0, 64);
         return v.rgb * pc.frame.f.giIntensity + (1.0 - v.a) * sky;
     }
     return sky;

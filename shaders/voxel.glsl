@@ -68,7 +68,7 @@ float voxFacing(vec4 n, vec3 dir) {
 // the receiver's plane AND oriented like it is therefore ignored; walls beside it or a ceiling above are not.
 vec4 voxConeTrace(sampler3D tex, sampler3D ntex, vec3 origin, vec3 recvPos, vec3 recvN, vec3 dir,
                   float aperture, float startDist, float maxDist, int maxSteps, float stepScale, float mipOffset,
-                  bool directional) {
+                  int directionalSteps) {  // steps that use the orientation volume (leaks happen near the surface)
     float vs0 = VOX_LV(0).w / VOX_RES;
     vec3 col = vec3(0.0);
     float occ = 0.0;
@@ -82,7 +82,7 @@ vec4 voxConeTrace(sampler3D tex, sampler3D ntex, vec3 origin, vec3 recvPos, vec3
         if (k < 0) break;
         diam = max(diam, vs0 * exp2(float(k) + mipOffset));
         vec4 s = voxSampleLevel(tex, k, P, diam, mipOffset);
-        if (directional && s.a > 0.0) {  // costs one more fetch per step
+        if (i < directionalSteps && s.a > 0.0) {  // costs one more fetch per step
             vec4 c = voxCoord(k, P, diam, mipOffset);
             vec4 nv = textureLod(ntex, c.xyz, c.w);
             s.rgb *= voxFacing(nv, dir);

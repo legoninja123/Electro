@@ -68,7 +68,7 @@ vec3 bounce(vec3 P, vec3 n, float vs) {
             d = normalize(n * 0.5 + (T * cos(phi) + B * sin(phi)) * 0.866);
             w = 0.2;
         }
-        vec4 c = voxConeTrace(uPrevRadiance, uPrevNormal, P + n * vs, P, n, d, 0.577, 1.5 * vs, maxDist, 8, 1.0, 1.0, true);
+        vec4 c = voxConeTrace(uPrevRadiance, uPrevNormal, P + n * vs, P, n, d, 0.577, 1.5 * vs, maxDist, 8, 1.0, 1.0, 64);
         vec3 sky = textureLod(uEnvSpec, d, skyMip).rgb * pcs.frame.f.iblIntensity;
         sum += w * (c.rgb + (1.0 - c.a) * sky);
     }

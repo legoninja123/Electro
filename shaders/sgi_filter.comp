@@ -1,0 +1,90 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define NO_DRAW_PUSH
+#include "common.glsl"
+
+// Lumen-style diffuse GI, pass 2 (half resolution): spatial filter over the same surface (depth + normal
+// weights) and temporal accumulation (reprojected with the surface motion, rejected on disocclusion, clamped to
+// the spread of this frame's neighbourhood so it cannot ghost or lag behind lighting changes).
+// Output: rgb = irradiance / pi, a = raw depth (read by the lighting pass's upsample).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uRaw;      // sgi_trace output
+layout(set = 0, binding = 1) uniform sampler2D uHistory;  // last frame's filtered result
+layout(set = 0, binding = 2) uniform sampler2D uDepth;
+layout(set = 0, binding = 3) uniform sampler2D uNormal;
+layout(set = 0, binding = 4) uniform sampler2D uVelocity;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant, scalar) uniform Push {
+    FrameRef frame;
+    LightRef lights;
+    ShadowViewRef shadowViews;
+    float reset;  // 1: no valid history
+    float pad;
+} pcs;
+
+const float PI = 3.14159265359;
+#include "refl_common.glsl"
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hs = imageSize(uOut);
+    if (any(greaterThanEqual(q, hs))) return;
+    ivec2 res = ivec2(pcs.frame.f.resolution);
+    vec4 c0 = texelFetch(uRaw, q, 0);
+    if (c0.a <= 0.0) { imageStore(uOut, q, vec4(0.0)); return; }
+    ivec2 p = min(q * 2, res - 1);
+    vec2 uv = (vec2(p) + 0.5) / vec2(res);
+    float D = viewDepthOf(uv, c0.a);
+    vec3 N = normalize(texelFetch(uNormal, p, 0).xyz);
+
+    // ---- spatial: 5x5 on the same surface (Gaussian x depth x normal)
+    vec3 sum = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0);
+    float wsum = 0.0, n = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            ivec2 qq = clamp(q + ivec2(x, y), ivec2(0), hs - 1);
+            vec4 s = texelFetch(uRaw, qq, 0);
+            if (s.a <= 0.0) continue;
+            ivec2 pp = min(qq * 2, res - 1);
+            float Dq = viewDepthOf((vec2(pp) + 0.5) / vec2(res), s.a);
+            vec3 Nq = normalize(texelFetch(uNormal, pp, 0).xyz);
+            float w = exp(-float(x * x + y * y) / 4.5) * exp(-abs(Dq - D) / (0.02 * D)) * pow(max(dot(N, Nq), 0.0), 16.0);
+            if (w < 1e-4) continue;
+            // Firefly-safe: average in a compressed range.
+            float wl = w / (1.0 + luma(s.rgb));
+            sum += s.rgb * wl;
+            wsum += wl;
+            m1 += s.rgb * w;
+            m2 += s.rgb * s.rgb * w;
+            n += w;
+        }
+    vec3 cur = wsum > 0.0 ? sum / wsum : c0.rgb;
+    m1 /= max(n, 1e-6);
+    m2 /= max(n, 1e-6);
+    vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+
+    // ---- temporal
+    vec3 result = cur;
+    if (pcs.reset < 0.5) {
+        vec2 prevUV = uv - texelFetch(uVelocity, p, 0).xy;
+        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)))) {
+            // Nearest history texel on the same surface (no bilinear mixing across depth edges).
+            ivec2 hq = clamp(ivec2(prevUV * vec2(hs)), ivec2(0), hs - 1);
+            vec4 h = texelFetch(uHistory, hq, 0);
+            if (h.a > 0.0) {
+                vec2 huv = (vec2(min(hq * 2, res - 1)) + 0.5) / vec2(res);
+                float Dh = viewDepthOf(huv, h.a);
+                // The history's depth was measured from last frame's camera: allow for the camera motion.
+                if (abs(Dh - D) < 0.08 * D + 0.05) {
+                    vec3 hc = clamp(h.rgb, m1 - 2.0 * sigma - 0.01, m1 + 2.0 * sigma + 0.01);
+                    float speed = length(texelFetch(uVelocity, p, 0).xy * pcs.frame.f.resolution);
+                    float alpha = clamp(0.06 + speed * 0.02, 0.06, 0.3);
+                    result = mix(hc, cur, alpha);
+                }
+            }
+        }
+    }
+    imageStore(uOut, q, vec4(max(result, vec3(0.0)), c0.a));
+}

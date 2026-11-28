@@ -56,6 +56,7 @@ struct RenderSettings {
     float giIntensity = 1.0f;
     float giRange = 256.0f;        // GI clipmap coverage: size of the coarsest level (meters); finest = 1/8 of it
     bool giMultiBounce = true;     // voxels are lit by the previous GI too (infinite bounces over time)
+    bool screenGI = true;          // Lumen-style screen traces for diffuse GI (voxels continue the rays; needs TAA)
     float ssrMaxRoughness = 0.4f;   // max roughness to trace reflection rays (Lumen default 0.4)
     bool localShadows = true;          // shadows for point / spot / area lights
     bool fog = true;                   // volumetric fog from Blender volumes (or manual fog)
@@ -346,7 +347,10 @@ private:
 
     // render targets
     Image gBase, gNormal, gEmission, velocity, depth, hdr, aoRaw, ao, history[2];
-    Image giHalf;  // half-resolution diffuse GI
+    Image giHalf;  // half-resolution diffuse GI (raw screen-trace GI, or the voxel-only gather)
+    Image giHist[2];  // screen GI filtered + accumulated (half resolution)
+    uint32_t giIndex = 0;
+    bool giValid = false;
     // glass / transparency
     Image sceneColor, opaqueDepth, backDepth, backNormal;
     // Lumen-style traced reflections: half-res rays, full-res resolved history (double buffered)
@@ -421,7 +425,7 @@ private:
     uint32_t voxRound = 0;
     VkSampler volumeSampler = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
-    ComputePass reflTracePass, reflResolvePass, brdfLutPass, scenePyramidPass, giDiffusePass, fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+    ComputePass sgiTracePass, sgiFilterPass, reflTracePass, reflResolvePass, brdfLutPass, scenePyramidPass, giDiffusePass, fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
         bloomUpPass;
 
     // Last rendered state of each cascade (far cascades are refreshed less often).
