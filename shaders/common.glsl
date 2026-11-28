@@ -23,6 +23,7 @@
 #define GI_DIFFUSE        1u
 #define GI_SPECULAR       2u
 #define GI_SSR            4u
+#define GI_MULTIBOUNCE    8u
 
 #define DEBUG_LIT       0u
 #define DEBUG_MESHLETS  1u
@@ -57,7 +58,7 @@ struct FrameData {
     uint frameIndex;   float projScale; float envMips; float shadowMapSize;
     vec3 lodCamPos;    float lodScale;      // LOD is always chosen from the main camera
     float lodThreshold; float znear; float pad0; float pad1;
-    vec3 voxelMin;     float voxelExtent;   // world-space GI volume (snapped to the voxel grid)
+    uint voxLevels;    float voxPad0; float voxPad1; float voxPad2;  // number of GI clipmap levels
     float voxelRes;    float giIntensity; uint giFlags; float ssrMaxRoughness;
     float hdriStrength; float hdriRotation; uint hdriEnabled; float pad2;
     uint lightCount;   uint fogCount; float fogNear; float fogFar;
@@ -65,6 +66,8 @@ struct FrameData {
     vec4 fogMax[4];    // xyz = box max, w = anisotropy
     vec4 fogColor[4];  // rgb = scattering colour
     vec3 fogGrid;      float pad3;
+    vec4 voxLevel[4];  // GI clipmap levels: xyz = min corner, w = extent (where the stored data is)
+    vec4 voxPrev[4];   // the same before this frame's updates (multi-bounce reads last frame's radiance)
 };
 
 struct Light {

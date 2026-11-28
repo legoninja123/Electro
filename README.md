@@ -14,7 +14,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Occlusion | Two-pass Hi-Z: draw last frame's visible clusters, build a depth pyramid, test everything else; per-cluster visibility bits. Verified pixel-identical to no culling under camera motion |
 | Shading | Deferred G-buffer, GGX + Smith + Schlick with multi-scatter energy compensation, geometric specular AA |
 | Shadows | 4 cascaded sun shadow maps, texel-snapped (no swimming), 4x4 bilinear PCF (soft, noise-free), cascade blending, light-space caster culling, cached far cascades |
-| Global illumination | Voxel cone tracing (Lumen-style fallback chain): scene voxelized each frame around the camera from coarse LOD clusters (deterministic atomics), sun + emission injected with shadows, 3D mips; 6-cone diffuse bounce + sky occlusion, roughness-driven glossy cone; screen-space reflections with crossing detection; sky as last fallback. Deterministic = no noise, no flicker |
+| Global illumination | Voxel cone tracing on a 4-level clipmap (Lumen-style fallback chain): nested 128^3 volumes around the camera, each twice the size of the last (default 32 m with 25 cm voxels up to 256 m), stacked in one mipmapped 3D texture. Level 0 is rebuilt every frame, the coarser levels take turns. Voxelization runs once per level from coarse LOD clusters (the mesh shader rasterizes along X, Y and Z, deterministic atomics). Sun, local lights and emission are injected with shadows. Multi-bounce: voxels gather the previous frame's radiance and sky, so bounces build up over time. 6-cone diffuse GI at half resolution with depth/normal-aware upsampling; roughness-driven glossy cone, skipped where screen-space reflections are confident; sky as the last fallback. Deterministic: no noise, no flicker |
 | Lights | Blender point / spot / area lights (watts, spot cone + blend, area size, custom distance), sphere/area highlight widening, 4096^2 shadow atlas (spot/area 1 tile, point = 6-face cube), cached while nothing changes; lights feed voxel GI |
 | Volumetric fog | UE-style froxel fog (160x90x128) from Blender Principled Volume boxes or manual fog; lit by the sun (cascaded shadows), local lights (atlas shadows), the voxel GI volume (emissive surfaces glow in fog) and the world; temporal reprojection |
 | Textures | Bindless (one descriptor array, any number of textures), mipmaps, 8x anisotropic; base colour, roughness, metallic (incl. packed ORM via Separate Color), normal maps (tangent-free, derivative-based TBN, Toksvig AA), emission; multi-material objects |
@@ -27,7 +27,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | UI | Dear ImGui dark theme, Blender-style properties editor with icon tabs (Render, Camera, Light, GI, Shadows, Fog, Effects, Color, Geometry, Scene, Performance), Low/Medium/High/Epic presets, settings saved to `blender_rt_settings.ini`, PNG screenshots, toasts, frame-time graph, per-pass GPU timings, debug views |
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
-Roadmap: GI clipmaps (fine near, coarse far) + multi-bounce, half-resolution GI with bilateral upsample, cluster hierarchy (BVH) traversal,
+Roadmap: cluster hierarchy (BVH) traversal,
 software rasterizer for tiny triangles, transparency / alpha clip, texture compression (BC7), FSR 3.1.
 
 ### Measured (GTX 1660 Super)
@@ -35,7 +35,7 @@ software rasterizer for tiny triangles, transparency / alpha clip, texture compr
 | Scene | Frame (GPU) |
 |---|---|
 | Blender test scene, 1600x900, everything incl. GI | 4.7 ms |
-| 47M-triangle benchmark, 1600x900, everything incl. GI + SSR | 10.7 ms |
+| 47M-triangle benchmark, 1600x900, everything incl. clipmap GI + multi-bounce + SSR | 11-13 ms |
 | 189M-triangle benchmark, 1600x900, everything incl. GI + SSR | ~15.5 ms |
 
 Temporal stability (static camera, consecutive frames, all effects incl. GI + SSR + textures): mean change 0.33/255,

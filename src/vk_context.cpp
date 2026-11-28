@@ -450,7 +450,7 @@ VkImageView VkContext::createView(VkImage image, VkFormat format, VkImageViewTyp
     return v;
 }
 
-Image VkContext::createImage3D(VkFormat format, uint32_t size, uint32_t mips, VkImageUsageFlags usage) {
+Image VkContext::createImage3D(VkFormat format, uint32_t size, uint32_t mips, VkImageUsageFlags usage, uint32_t depth) {
     Image img;
     img.format = format;
     img.extent = {size, size};
@@ -458,7 +458,7 @@ Image VkContext::createImage3D(VkFormat format, uint32_t size, uint32_t mips, Vk
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_3D;
     ici.format = format;
-    ici.extent = {size, size, size};
+    ici.extent = {size, size, depth ? depth : size};
     ici.mipLevels = mips;
     ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;

@@ -16,13 +16,13 @@ layout(set = 0, binding = 2, r32ui) uniform coherent uimage3D uVoxNormal;
 layout(set = 0, binding = 3, r32ui) uniform coherent uimage3D uVoxEmission;
 
 void main() {
-    vec3 rel = (vWorldPos - pc.frame.f.voxelMin) / pc.frame.f.voxelExtent;
+    vec4 box = pc.view.v.frustum[0];  // clipmap level being voxelized: xyz = min, w = extent
+    vec3 rel = (vWorldPos - box.xyz) / box.w;
     if (any(lessThan(rel, vec3(0.0))) || any(greaterThanEqual(rel, vec3(1.0)))) return;
     ivec3 v = ivec3(rel * pc.frame.f.voxelRes);
     Instance inst = pc.instances.i[vInstance];
     // Light that bounces diffusely: metals reflect mostly specularly, keep a little of their tint.
     vec3 base = inst.baseColor.rgb;
-    // A blurry mip is the right footprint for a 0.5 m voxel and is cheap.
     if (inst.texBase >= 0) base *= textureLod(uTextures[nonuniformEXT(inst.texBase)], vUV, 5.0).rgb;
     vec3 albedo = base * mix(1.0, 0.35, clamp(inst.metallic, 0.0, 1.0));
     imageAtomicMax(uVoxAlbedo, v, packUnorm4x8(vec4(albedo, 1.0)));

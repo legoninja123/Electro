@@ -25,7 +25,7 @@ std::vector<SettingRef> settingRegistry(App& a) {
         {"overrideworld", T::Bool, &r.overrideBlenderWorld},
         {"lod", T::Bool, &r.lod}, {"lodpx", T::Float, &r.lodPixels}, {"occlusion", T::Bool, &r.occlusionCulling},
         {"gi", T::Bool, &r.gi}, {"gispec", T::Bool, &r.giSpecular}, {"ssr", T::Bool, &r.ssr},
-        {"giint", T::Float, &r.giIntensity}, {"girange", T::Float, &r.giRange}, {"ssrrough", T::Float, &r.ssrMaxRoughness},
+        {"giint", T::Float, &r.giIntensity}, {"gicoverage", T::Float, &r.giRange}, {"gibounce", T::Bool, &r.giMultiBounce}, {"ssrrough", T::Float, &r.ssrMaxRoughness},
         {"fog", T::Bool, &r.fog}, {"fogdensity", T::Float, &r.fogDensityScale}, {"fogdistance", T::Float, &r.fogDistance},
         {"manualfog", T::Bool, &r.manualFog}, {"manualfogdensity", T::Float, &r.manualFogDensity},
         {"manualfogcolor", T::Vec3, &r.manualFogColor},
@@ -109,19 +109,19 @@ void applyQualityPreset(App& app, int preset) {
     switch (preset) {
         case PRESET_LOW:
             r.shadowResolution = 1024; r.shadowDistance = 60.0f; r.lodPixels = 2.0f; r.ao = false;
-            r.gi = false; r.giSpecular = false; r.ssr = false; r.fog = true; r.bloom = true; r.localShadows = false;
+            r.gi = false; r.giSpecular = false; r.ssr = false; r.giMultiBounce = false; r.fog = true; r.bloom = true; r.localShadows = false;
             break;
         case PRESET_MEDIUM:
             r.shadowResolution = 2048; r.shadowDistance = 90.0f; r.lodPixels = 1.5f; r.ao = true;
-            r.gi = true; r.giSpecular = false; r.ssr = true; r.fog = true; r.bloom = true; r.localShadows = true;
+            r.gi = true; r.giSpecular = false; r.ssr = true; r.giMultiBounce = true; r.fog = true; r.bloom = true; r.localShadows = true;
             break;
         case PRESET_HIGH:
             r.shadowResolution = 2048; r.shadowDistance = 120.0f; r.lodPixels = 1.0f; r.ao = true;
-            r.gi = true; r.giSpecular = true; r.ssr = true; r.fog = true; r.bloom = true; r.localShadows = true;
+            r.gi = true; r.giSpecular = true; r.ssr = true; r.giMultiBounce = true; r.fog = true; r.bloom = true; r.localShadows = true;
             break;
         case PRESET_EPIC:
             r.shadowResolution = 4096; r.shadowDistance = 200.0f; r.lodPixels = 0.75f; r.ao = true;
-            r.gi = true; r.giSpecular = true; r.ssr = true; r.fog = true; r.bloom = true; r.localShadows = true;
+            r.gi = true; r.giSpecular = true; r.ssr = true; r.giMultiBounce = true; r.fog = true; r.bloom = true; r.localShadows = true;
             break;
         default: break;
     }

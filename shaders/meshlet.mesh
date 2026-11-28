@@ -29,7 +29,14 @@ uint readByte(UintRef buf, uint index) {
 
 void main() {
     uint instIndex = payload.instance;
-    uint meshletIndex = payload.meshlets[gl_WorkGroupID.x];
+    bool voxelView = (pc.view.v.flags & VIEW_VOXEL) != 0u;
+    uint group = gl_WorkGroupID.x, axis = 0u;
+    if (voxelView) {  // three groups per cluster: one per projection axis
+        uint count = gl_NumWorkGroups.x / 3u;
+        axis = group / count;
+        group -= axis * count;
+    }
+    uint meshletIndex = payload.meshlets[group];
     Instance inst = pc.instances.i[instIndex];
     MeshInfo mi = pc.meshes.m[inst.meshIndex];
     Meshlet m = MeshletRef(mi.meshlets).m[meshletIndex];
@@ -49,7 +56,16 @@ void main() {
     for (uint i = gl_LocalInvocationID.x; i < vertexCount; i += 32) {
         Vertex v = verts.v[mverts.u[m.vertexOffset + i]];
         vec4 wp = inst.model * vec4(v.pos, 1.0);
-        vec4 clip = viewProj * wp;
+        vec4 clip;
+        if (voxelView) {
+            // Orthographic projection of the clipmap level's box along `axis`: (u, v) -> clip xy, axis -> depth.
+            vec4 box = pc.view.v.frustum[0];
+            vec3 rel = (wp.xyz - box.xyz) / box.w;
+            vec3 q = axis == 0u ? rel.yzx : (axis == 1u ? rel.zxy : rel.xyz);
+            clip = vec4(q.xy * 2.0 - 1.0, q.z, 1.0);
+        } else {
+            clip = viewProj * wp;
+        }
         gl_MeshVerticesEXT[i].gl_Position = clip;
         sClip[i] = clip;
 #ifndef SHADOW_PASS

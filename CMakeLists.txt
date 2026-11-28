@@ -57,6 +57,7 @@ set(SHADERS
   "meshlet.mesh|meshlet_shadow.mesh.spv|-DSHADOW_PASS"
   "gbuffer.frag|gbuffer.frag.spv|"
   "lighting.comp|lighting.comp.spv|"
+    "gi_diffuse.comp|gi_diffuse.comp.spv|"
   "ao.comp|ao.comp.spv|"
   "ao_blur.comp|ao_blur.comp.spv|"
   "sky.comp|sky.comp.spv|"
@@ -91,7 +92,7 @@ foreach(entry ${SHADERS})
     OUTPUT ${SHADER_OUT}/${out}
     COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -I${SHADER_SRC} ${defs}
             ${SHADER_SRC}/${src} -o ${SHADER_OUT}/${out}
-    DEPENDS ${SHADER_SRC}/${src} ${SHADER_SRC}/common.glsl ${SHADER_SRC}/sky.glsl ${SHADER_SRC}/lights.glsl ${SHADER_SRC}/post.glsl
+    DEPENDS ${SHADER_SRC}/${src} ${SHADER_SRC}/common.glsl ${SHADER_SRC}/sky.glsl ${SHADER_SRC}/lights.glsl ${SHADER_SRC}/post.glsl ${SHADER_SRC}/voxel.glsl ${SHADER_SRC}/gi_common.glsl
     COMMENT "Compiling shader ${out}"
     VERBATIM)
   list(APPEND SPV_FILES ${SHADER_OUT}/${out})

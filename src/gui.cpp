@@ -333,8 +333,12 @@ void giPage(App& app) {
     helpMarker("Sharp reflections of what is on screen. Needs temporal anti-aliasing.");
     ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
     ImGui::SliderFloat("Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
-    ImGui::SliderFloat("Range", &rs.giRange, 8.0f, 512.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-    helpMarker("Size of the voxel volume (placed ahead of the camera). Smaller = finer detail.");
+    ImGui::Checkbox("Multi-bounce", &rs.giMultiBounce);
+    helpMarker("Bounced light lights the scene again (infinite bounces, built up over a few frames). Brighter, more natural interiors.");
+    ImGui::SliderFloat("Coverage", &rs.giRange, 32.0f, 2048.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    helpMarker("Size of the largest of the 4 nested GI volumes around the camera. The finest one is 1/8 of it "
+               "(voxel = coverage / 1024): smaller coverage = finer detail near you.");
+    ImGui::TextDisabled("Finest voxel: %.0f cm", rs.giRange / 8.0f / 128.0f * 100.0f);
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!rs.ssr);
     ImGui::SliderFloat("SSR max roughness", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");

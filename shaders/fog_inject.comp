@@ -21,6 +21,10 @@ layout(push_constant, scalar) uniform Push {
     ShadowViewRef shadowViews;
     float historyWeight;
 } pcs;
+#define VOX_LV(k) pcs.frame.f.voxLevel[k]
+#define VOX_COUNT int(pcs.frame.f.voxLevels)
+#define VOX_RES pcs.frame.f.voxelRes
+#include "voxel.glsl"
 
 #include "lights.glsl"
 
@@ -84,12 +88,11 @@ vec4 evaluateFroxel(vec3 P, float d, vec3 rayDir) {
         // Global illumination in the fog (like Lumen): light from emissive surfaces and lit geometry nearby,
         // gathered from blurry mips of the voxel radiance volume and treated as isotropic.
         if ((pcs.frame.f.giFlags & GI_DIFFUSE) != 0u) {
-            vec3 uvw = (P - pcs.frame.f.voxelMin) / pcs.frame.f.voxelExtent;
-            if (all(greaterThan(uvw, vec3(0.0))) && all(lessThan(uvw, vec3(1.0)))) {
-                vec3 edge = min(uvw, 1.0 - uvw);
-                float w = clamp(min(edge.x, min(edge.y, edge.z)) * 8.0, 0.0, 1.0);
-                vec3 gi = textureLod(uRadiance, uvw, 2.0).rgb + textureLod(uRadiance, uvw, 3.0).rgb +
-                          textureLod(uRadiance, uvw, 4.0).rgb;
+            float w = voxCoverage(P);
+            if (w > 0.0) {
+                // Blurry footprints of 2, 4 and 8 m, like the single-volume version (0.5 m voxels, mips 2-4).
+                vec3 gi = vec3(0.0);
+                for (int i = 0; i < 3; i++) gi += max(voxSample(uRadiance, P, 2.0 * exp2(float(i)), 0.0), vec4(0.0)).rgb;
                 inLight += gi * (w * pcs.frame.f.giIntensity * (1.0 / (4.0 * PI)) * 4.0);
             }
         }

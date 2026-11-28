@@ -1,5 +1,6 @@
 #include "renderer.h"
 
+#include <cassert>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
@@ -22,9 +23,10 @@ static constexpr uint32_t kIrrSize = 16;
 static constexpr uint32_t FRAME_ORTHO = 1u, FRAME_SHADOWS = 2u, FRAME_AO = 4u, FRAME_LOD = 8u;
 static constexpr uint32_t VIEW_ORTHO = 1u, VIEW_SHADOW = 2u, VIEW_SINGLE_SIDED = 4u, VIEW_EARLY = 8u, VIEW_LATE = 16u,
                           VIEW_VOXEL = 32u;
-static constexpr uint32_t GI_DIFFUSE = 1u, GI_SPECULAR = 2u, GI_SSR = 4u;
+static constexpr uint32_t GI_DIFFUSE = 1u, GI_SPECULAR = 2u, GI_SSR = 4u, GI_MULTIBOUNCE = 8u;
 struct VoxelMipPush {
     int32_t dstSize;
+    int32_t level;
 };
 
 struct DrawPush {
@@ -217,8 +219,9 @@ void Renderer::destroyCompute(ComputePass& p) {
 
 void Renderer::dispatch(VkCommandBuffer cmd, ComputePass& p, std::initializer_list<Binding> bindings, const void* push,
                         uint32_t pushSize, uint32_t x, uint32_t y, uint32_t z) {
-    VkDescriptorImageInfo infos[16];
-    VkWriteDescriptorSet writes[16];
+    VkDescriptorImageInfo infos[32];
+    VkWriteDescriptorSet writes[32];
+    assert(bindings.size() <= 32);
     uint32_t i = 0;
     for (const Binding& b : bindings) {
         infos[i] = {b.sampler, b.view, b.layout};
@@ -347,8 +350,12 @@ void Renderer::init(VkContext* c, TextureManager* t) {
         voxEmission = ctx->createImage3D(VK_FORMAT_R32_UINT, kVoxelRes, 1, u);
         uint32_t mips = 1;
         while ((kVoxelRes >> mips) > 0) mips++;
+        // All clipmap levels stacked along Z (128 x 128 x 128*levels): one binding, mips stay per level.
         voxRadiance = ctx->createImage3D(VK_FORMAT_R16G16B16A16_SFLOAT, kVoxelRes, mips,
-                                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                         kVoxelRes * kVoxLevels);
+        voxRadianceUpper = ctx->createView(voxRadiance.image, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_VIEW_TYPE_3D,
+                                           VK_IMAGE_ASPECT_COLOR_BIT, 1, mips - 1, 0, 1);
         for (uint32_t m = 0; m < mips; m++)
             voxRadianceMipViews.push_back(ctx->createView(voxRadiance.image, VK_FORMAT_R16G16B16A16_SFLOAT,
                                                           VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
@@ -531,8 +538,9 @@ void Renderer::createPipelines() {
 
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S}, sizeof(FramePush));
-    voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I, S}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S}, sizeof(FramePush));
+    giDiffusePass = makeCompute("gi_diffuse.comp.spv", {S, S, S, S, I}, sizeof(FramePush));
+    voxelInjectPass = makeCompute("voxel_inject.comp.spv", {I, I, I, S, I, S, S, S}, sizeof(FramePush));
     fogInjectPass = makeCompute("fog_inject.comp.spv", {S, S, S, I, S, S}, sizeof(FramePush));
     fogIntegratePass = makeCompute("fog_integrate.comp.spv", {S, I}, sizeof(FramePush));
     voxelMipPass = makeCompute("voxel_mip.comp.spv", {S, I}, sizeof(VoxelMipPush));
@@ -636,6 +644,7 @@ void Renderer::createTargets() {
         hzbMipViews.push_back(
             ctx->createView(hzb.image, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1));
     aoRaw = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
+    giHalf = ctx->createImage(kHdrFormat, {(e.width + 1) / 2, (e.height + 1) / 2}, st, VK_IMAGE_ASPECT_COLOR_BIT);
     ao = ctx->createImage(kAoFormat, e, st, VK_IMAGE_ASPECT_COLOR_BIT);
     for (auto& h : history) h = ctx->createImage(kHdrFormat, e, st | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
 
@@ -649,7 +658,7 @@ void Renderer::createTargets() {
 
     // Compute-written images live in GENERAL for their whole life.
     ctx->immediateSubmit([&](VkCommandBuffer cmd) {
-        for (VkImage img : {hdr.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
+        for (VkImage img : {hdr.image, giHalf.image, aoRaw.image, ao.image, history[0].image, history[1].image, bloom.image, hzb.image,
                             post[0].image, post[1].image, dofHalf[0].image, dofHalf[1].image})
             imageBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -665,7 +674,7 @@ void Renderer::createTargets() {
 }
 
 void Renderer::destroyTargets() {
-    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
+    for (Image* img : {&gBase, &gNormal, &gEmission, &velocity, &depth, &hdr, &giHalf, &aoRaw, &ao, &history[0], &history[1], &bloom, &hzb,
                        &post[0], &post[1], &dofHalf[0], &dofHalf[1]})
         ctx->destroyImage(*img);
     for (auto v : hzbMipViews) vkDestroyImageView(ctx->device, v, nullptr);
@@ -767,7 +776,7 @@ void Renderer::destroy() {
     ctx->destroyBuffer(exposureReadback);
     ctx->destroyBuffer(visibility);
     vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
-    for (ComputePass* p : {&histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
+    for (ComputePass* p : {&giDiffusePass, &histogramPass, &adaptPass, &dofPass, &motionBlurPass, &fogInjectPass, &fogIntegratePass, &voxelInjectPass, &voxelMipPass, &hzbPass, &lightingPass, &aoPass, &aoBlurPass, &taaPass, &skyPass, &prefilterPass, &irradiancePass,
                            &bloomDownPass, &bloomUpPass})
         destroyCompute(*p);
     vkDestroyPipeline(dev, gbufferPipeline, nullptr);
@@ -777,6 +786,7 @@ void Renderer::destroy() {
     for (Image* img : {&shadowAtlas, &fogScatter[0], &fogScatter[1], &fogIntegrated}) ctx->destroyImage(*img);
     for (Image* img : {&voxAlbedo, &voxNormal, &voxEmission, &voxRadiance}) ctx->destroyImage(*img);
     for (auto v : voxRadianceMipViews) vkDestroyImageView(dev, v, nullptr);
+    vkDestroyImageView(dev, voxRadianceUpper, nullptr);
     vkDestroySampler(dev, volumeSampler, nullptr);
     vkDestroyPipeline(dev, tonemapPipeline, nullptr);
     vkDestroyPipelineLayout(dev, drawLayout, nullptr);
@@ -1016,20 +1026,35 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     if (rs.lod) fd.flags |= FRAME_LOD;
     computeCascades(cam, fd.sunDir, rs, fd, views);
 
-    // ---- GI volume around the camera, snapped to 8 voxels so the grid (and the GI) never swims.
+    // ---- GI clipmap around the camera: kVoxLevels nested volumes, each snapped to 8 of its voxels so
+    // the grid (and the GI) never swims. Level 0 is rebuilt every frame, the coarser ones take turns.
     bool doGi = rs.gi || rs.giSpecular;
+    bool giUpdate[kVoxLevels] = {};
     {
-        float extent = std::max(rs.giRange, 4.0f);
-        float voxel = extent / (float)kVoxelRes;
-        float snap = voxel * 8.0f;
-        // Centre the volume ahead of the camera: what is behind you matters much less for GI.
-        glm::vec3 ahead = camPos + camFwd * (extent * 0.35f);
-        glm::vec3 center = glm::floor(ahead / snap + 0.5f) * snap;
-        fd.voxelMin = center - glm::vec3(extent * 0.5f);
-        fd.voxelExtent = extent;
+        float extent0 = std::max(rs.giRange, 16.0f) / (float)(1u << (kVoxLevels - 1));
+        if (extent0 != voxExtent0) {
+            voxExtent0 = extent0;
+            for (bool& v : voxLevelValid) v = false;
+        }
+        if (doGi) voxRound = voxRound % (kVoxLevels - 1) + 1;
+        for (uint32_t k = 0; k < kVoxLevels; k++) {
+            giUpdate[k] = doGi && (k == 0 || k == voxRound || !voxLevelValid[k]);
+            fd.voxPrev[k] = voxLevelBox[k];
+            if (giUpdate[k]) {
+                float extent = extent0 * (float)(1u << k);
+                float snap = extent / (float)kVoxelRes * 8.0f;
+                // Centred a little ahead of the camera: what is behind you matters less for GI.
+                glm::vec3 ahead = camPos + camFwd * (extent * 0.25f);
+                glm::vec3 center = glm::floor(ahead / snap + 0.5f) * snap;
+                voxLevelBox[k] = glm::vec4(center - glm::vec3(extent * 0.5f), extent);
+            }
+            fd.voxLevel[k] = voxLevelBox[k];
+        }
+        fd.voxLevels = kVoxLevels;
         fd.voxelRes = (float)kVoxelRes;
         fd.giIntensity = rs.giIntensity;
-        fd.giFlags = (rs.gi ? GI_DIFFUSE : 0u) | (rs.giSpecular ? GI_SPECULAR : 0u) | (rs.ssr && rs.taa ? GI_SSR : 0u);
+        fd.giFlags = (rs.gi ? GI_DIFFUSE : 0u) | (rs.giSpecular ? GI_SPECULAR : 0u) | (rs.ssr && rs.taa ? GI_SSR : 0u) |
+                     (rs.giMultiBounce ? GI_MULTIBOUNCE : 0u);
         fd.ssrMaxRoughness = rs.ssrMaxRoughness;
         fd.hdriEnabled = textures->slot(light.hdriTexture) >= 0 ? 1u : 0u;
         fd.hdriStrength = light.hdriStrength;
@@ -1127,28 +1152,30 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     fd.fogGrid = {(float)kFogW, (float)kFogH, (float)kFogD};
     bool doFog = fd.fogCount > 0;
     {
-        // Voxel views (continued from the GI volume setup above).
-        const float extent = fd.voxelExtent;
-        const float voxel = extent / (float)kVoxelRes;
-        const glm::vec3 o = fd.voxelMin;
-        const float E = extent;
-        for (int axis = 0; axis < 3; axis++) {
-            // Orthographic projection along one axis covering the volume: (u, v) -> clip xy, w -> depth.
-            int u = (axis + 1) % 3, v = (axis + 2) % 3, wAxis = axis;
-            glm::mat4 M(0.0f);
-            M[u][0] = 2.0f / E;
-            M[3][0] = -o[u] * 2.0f / E - 1.0f;
-            M[v][1] = 2.0f / E;
-            M[3][1] = -o[v] * 2.0f / E - 1.0f;
-            M[wAxis][2] = 1.0f / E;
-            M[3][2] = -o[wAxis] / E;
-            M[3][3] = 1.0f;
-            GpuViewData& vv = views[2 + kCascades + axis];
-            vv.viewProj = M;
-            vv.flags = VIEW_ORTHO | VIEW_VOXEL;
-            vv.resolution = {(float)kVoxelRes, (float)kVoxelRes};
-            vv.pad0 = 1.0f / voxel;  // LOD: cluster error measured in voxels
-            vv.pad1 = 0.5f;          // keep clusters within half a voxel of the true surface
+        // Voxel views: three orthographic projections per clipmap level.
+        for (uint32_t k = 0; k < kVoxLevels; k++) {
+            const glm::vec3 o = glm::vec3(voxLevelBox[k]);
+            const float E = std::max(voxLevelBox[k].w, 1e-3f);
+            const float voxel = E / (float)kVoxelRes;
+            for (int axis = 0; axis < 3; axis++) {
+                // (u, v) -> clip xy, w -> depth.
+                int u = (axis + 1) % 3, v = (axis + 2) % 3, wAxis = axis;
+                glm::mat4 M(0.0f);
+                M[u][0] = 2.0f / E;
+                M[3][0] = -o[u] * 2.0f / E - 1.0f;
+                M[v][1] = 2.0f / E;
+                M[3][1] = -o[v] * 2.0f / E - 1.0f;
+                M[wAxis][2] = 1.0f / E;
+                M[3][2] = -o[wAxis] / E;
+                M[3][3] = 1.0f;
+                GpuViewData& vv = views[kViewVoxel0 + k * 3 + axis];
+                vv.viewProj = M;
+                vv.flags = VIEW_ORTHO | VIEW_VOXEL;
+                vv.resolution = {(float)kVoxelRes, (float)kVoxelRes};
+                vv.frustum[0] = voxLevelBox[k];  // the level's box (box culling, voxelization)
+                vv.pad0 = 1.0f / voxel;  // LOD: cluster error measured in voxels
+                vv.pad1 = 0.5f;          // keep clusters within half a voxel of the true surface
+            }
         }
     }
 
@@ -1410,51 +1437,63 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     uint32_t gx = (ext.width + 7) / 8, gy = (ext.height + 7) / 8;
     FramePush fp{fs.frameData.address, fs.lights.address, fs.shadowViews.address, 0.0f, 0.0f};
 
-    // ---- 2b. voxel GI: voxelize (coarse LOD) -> inject sun + emission -> 3D mips
+    // ---- 2b. voxel GI clipmap, per updated level: voxelize (coarse LOD) -> inject light -> 3D mips
     if (doGi && sv.taskCount > 0) {
         VkClearColorValue zero{};
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        for (VkImage img : {voxAlbedo.image, voxNormal.image, voxEmission.image})
-            vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
-        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        ri.renderArea = {{0, 0}, {kVoxelRes, kVoxelRes}};
-        ri.layerCount = 1;
-        vkCmdBeginRendering(cmd, &ri);
-        VkViewport vvp{0, 0, (float)kVoxelRes, (float)kVoxelRes, 0, 1};
-        VkRect2D vsc{{0, 0}, {kVoxelRes, kVoxelRes}};
-        vkCmdSetViewport(cmd, 0, 1, &vvp);
-        vkCmdSetScissor(cmd, 0, 1, &vsc);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelPipeline);
-        pushHzb();
-        for (uint32_t axis = 0; axis < 3; axis++) {
-            DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (2 + kCascades + axis), sv.meshes,
-                          sv.instances, sv.tasks, stats.address, visibility.address};
-            vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(push), &push);
-            ctx->cmdDrawMeshTasks(cmd, groupsX, groupsY, 1);
-        }
-        vkCmdEndRendering(cmd);
-        memoryBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-        uint32_t vg = (kVoxelRes + 3) / 4;
-        dispatch(cmd, voxelInjectPass,
-                 {{VK_NULL_HANDLE, voxAlbedo.view, GEN},
-                  {VK_NULL_HANDLE, voxNormal.view, GEN},
-                  {VK_NULL_HANDLE, voxEmission.view, GEN},
-                  {shadowSampler, shadowMap.view, RO},
-                  {VK_NULL_HANDLE, voxRadianceMipViews[0], GEN},
-                  {shadowSampler, shadowAtlas.view, RO}},
-                 &fp, sizeof(fp), vg, vg, vg);
-        computeToCompute(cmd);
-        for (uint32_t m = 1; m < (uint32_t)voxRadianceMipViews.size(); m++) {
-            int32_t size = (int32_t)(kVoxelRes >> m);
-            VoxelMipPush mp{size};
-            uint32_t g = (uint32_t)(size + 3) / 4;
-            dispatch(cmd, voxelMipPass,
-                     {{pointSampler, voxRadianceMipViews[m - 1], GEN}, {VK_NULL_HANDLE, voxRadianceMipViews[m], GEN}}, &mp,
-                     sizeof(mp), g, g, g);
+        for (uint32_t k = 0; k < kVoxLevels; k++) {
+            if (!giUpdate[k]) continue;
+            // The previous level's inject (or last frame's) still reads the scratch volumes.
+            memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            for (VkImage img : {voxAlbedo.image, voxNormal.image, voxEmission.image})
+                vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            memoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {kVoxelRes, kVoxelRes}};
+            ri.layerCount = 1;
+            vkCmdBeginRendering(cmd, &ri);
+            VkViewport vvp{0, 0, (float)kVoxelRes, (float)kVoxelRes, 0, 1};
+            VkRect2D vsc{{0, 0}, {kVoxelRes, kVoxelRes}};
+            vkCmdSetViewport(cmd, 0, 1, &vvp);
+            vkCmdSetScissor(cmd, 0, 1, &vsc);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelPipeline);
+            pushHzb();
+            {
+                // One draw per level: the mesh shader rasterizes each selected cluster along X, Y and Z.
+                DrawPush push{fs.frameData.address, fs.viewData.address + sizeof(GpuViewData) * (kViewVoxel0 + k * 3),
+                              sv.meshes, sv.instances, sv.tasks, stats.address, visibility.address};
+                vkCmdPushConstants(cmd, drawLayout, drawStages, 0, sizeof(push), &push);
+                ctx->cmdDrawMeshTasks(cmd, groupsX, groupsY, 1);
+            }
+            vkCmdEndRendering(cmd);
+            memoryBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            FramePush ip = fp;
+            ip.historyWeight = (float)k;  // level index
+            uint32_t vg = (kVoxelRes + 3) / 4;
+            dispatch(cmd, voxelInjectPass,
+                     {{VK_NULL_HANDLE, voxAlbedo.view, GEN},
+                      {VK_NULL_HANDLE, voxNormal.view, GEN},
+                      {VK_NULL_HANDLE, voxEmission.view, GEN},
+                      {shadowSampler, shadowMap.view, RO},
+                      {VK_NULL_HANDLE, voxRadianceMipViews[0], GEN},
+                      {shadowSampler, shadowAtlas.view, RO},
+                      {cubeSampler, envSpec.view, GEN},
+                      {volumeSampler, voxRadianceUpper, GEN}},
+                     &ip, sizeof(ip), vg, vg, vg);
             computeToCompute(cmd);
+            for (uint32_t m = 1; m < (uint32_t)voxRadianceMipViews.size(); m++) {
+                int32_t size = (int32_t)(kVoxelRes >> m);
+                VoxelMipPush mp{size, (int32_t)k};
+                uint32_t g = (uint32_t)(size + 3) / 4;
+                dispatch(cmd, voxelMipPass,
+                         {{pointSampler, voxRadianceMipViews[m - 1], GEN}, {VK_NULL_HANDLE, voxRadianceMipViews[m], GEN}}, &mp,
+                         sizeof(mp), g, g, g);
+                computeToCompute(cmd);
+            }
+            voxLevelValid[k] = true;
         }
     }
     stamp(5);
@@ -1499,7 +1538,17 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     }
     stamp(7);
 
-    // ---- 4. deferred lighting
+    // ---- 4. deferred lighting (diffuse GI traced at half resolution first)
+    if (rs.gi) {
+        dispatch(cmd, giDiffusePass,
+                 {{pointSampler, depth.view, RO},
+                  {pointSampler, gNormal.view, RO},
+                  {cubeSampler, envSpec.view, GEN},
+                  {volumeSampler, voxRadiance.view, GEN},
+                  {VK_NULL_HANDLE, giHalf.view, GEN}},
+                 &fp, sizeof(fp), (giHalf.extent.width + 7) / 8, (giHalf.extent.height + 7) / 8);
+        computeToCompute(cmd);
+    }
     dispatch(cmd, lightingPass,
              {{pointSampler, depth.view, RO},
               {pointSampler, gBase.view, RO},
@@ -1516,7 +1565,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {pointSampler, velocity.view, RO},
               {textures->sampler, textures->view(light.hdriTexture), RO},
               {shadowSampler, shadowAtlas.view, RO},
-              {linearSampler, fogIntegrated.view, GEN}},
+              {linearSampler, fogIntegrated.view, GEN},
+              {pointSampler, giHalf.view, GEN}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
     stamp(8);

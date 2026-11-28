@@ -3,19 +3,31 @@
 #define NO_DRAW_PUSH
 #include "common.glsl"
 
-// Direct light per voxel: sun (with cascaded shadows) + emission. Output alpha = occupancy.
+// Light leaving each voxel of one clipmap level: sun (with cascaded shadows) + local lights + emission
+// + (multi-bounce) the light arriving from the rest of the scene and the sky, gathered with cones from
+// last frame's radiance. Repeated every frame this converges to infinite bounces. Output alpha = occupancy.
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 0, binding = 0, r32ui) uniform readonly uimage3D uVoxAlbedo;
 layout(set = 0, binding = 1, r32ui) uniform readonly uimage3D uVoxNormal;
 layout(set = 0, binding = 2, r32ui) uniform readonly uimage3D uVoxEmission;
 layout(set = 0, binding = 3) uniform sampler2DArrayShadow uShadow;
-layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D uRadiance;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D uRadiance;  // mip 0 of all levels (stacked)
 layout(set = 0, binding = 5) uniform sampler2DShadow uShadowAtlas;
+layout(set = 0, binding = 6) uniform samplerCube uEnvSpec;
+layout(set = 0, binding = 7) uniform sampler3D uPrevRadiance;  // mips 1+ of the same image (last update)
 layout(push_constant, scalar) uniform Push {
     FrameRef frame;
     LightRef lights;
     ShadowViewRef shadowViews;
+    float level;  // clipmap level being updated
+    float pad;
 } pcs;
+// Levels already updated this frame (finer ones) are read where they are now, the others where their
+// data was built (multi-bounce reads last frame's radiance).
+#define VOX_LV(k) ((k) < int(pcs.level) ? pcs.frame.f.voxLevel[k] : pcs.frame.f.voxPrev[k])
+#define VOX_COUNT int(pcs.frame.f.voxLevels)
+#define VOX_RES pcs.frame.f.voxelRes
+#include "voxel.glsl"
 
 const float PI = 3.14159265359;
 #include "lights.glsl"
@@ -37,17 +49,44 @@ float shadowAt(vec3 P) {
     return s * 0.25;
 }
 
+// Irradiance (E/pi) arriving at a voxel from one side (hemisphere around n): 4 wide cones through last
+// frame's radiance (mips 1+, coarse enough to skip the voxel itself), sky where nothing is hit.
+vec3 bounce(vec3 P, vec3 n, float vs) {
+    vec3 up = abs(n.z) < 0.999 ? vec3(0, 0, 1) : vec3(1, 0, 0);
+    vec3 T = normalize(cross(up, n)), B = cross(n, T);
+    float skyMip = pcs.frame.f.envMips - 1.0;
+    float maxDist = VOX_LV(VOX_COUNT - 1).w * 0.25;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 4; i++) {
+        vec3 d;
+        float w;
+        if (i == 0) { d = n; w = 0.4; }
+        else {
+            float phi = float(i - 1) * (2.0 * PI / 3.0);
+            d = normalize(n * 0.5 + (T * cos(phi) + B * sin(phi)) * 0.866);
+            w = 0.2;
+        }
+        vec4 c = voxConeTrace(uPrevRadiance, P + n * vs, d, 0.577, 1.5 * vs, maxDist, 8, 1.0, 1.0);
+        vec3 sky = textureLod(uEnvSpec, d, skyMip).rgb * pcs.frame.f.iblIntensity;
+        sum += w * (c.rgb + (1.0 - c.a) * sky);
+    }
+    return sum;
+}
+
 void main() {
     ivec3 v = ivec3(gl_GlobalInvocationID);
     int res = int(pcs.frame.f.voxelRes);
     if (any(greaterThanEqual(v, ivec3(res)))) return;
+    int level = int(pcs.level);
+    ivec3 dst = ivec3(v.xy, v.z + level * res);
     uint a = imageLoad(uVoxAlbedo, v).r;
-    if (a == 0u) { imageStore(uRadiance, v, vec4(0.0)); return; }
+    if (a == 0u) { imageStore(uRadiance, dst, vec4(0.0)); return; }
     vec3 albedo = unpackUnorm4x8(a).rgb;
     vec3 N = octDecode(unpackUnorm2x16(imageLoad(uVoxNormal, v).r));
     vec3 emission = decodeRGB9E5(imageLoad(uVoxEmission, v).r);
-    float voxelSize = pcs.frame.f.voxelExtent / pcs.frame.f.voxelRes;
-    vec3 P = pcs.frame.f.voxelMin + (vec3(v) + 0.5) * voxelSize;
+    vec4 box = pcs.frame.f.voxLevel[level];
+    float voxelSize = box.w / pcs.frame.f.voxelRes;
+    vec3 P = box.xyz + (vec3(v) + 0.5) * voxelSize;
     vec3 L = -pcs.frame.f.sunDir;
     // Test from the lit side of the voxel so its own surface does not shadow it.
     float NoL = abs(dot(N, L));
@@ -63,5 +102,11 @@ void main() {
         vec3 Pv = P + Ll * voxelSize * 0.9 + N * sign(dot(N, Ll)) * voxelSize * 0.5;
         direct += albedo / PI * E * nl * localShadow(l, Pv, vec3(0.0), dist, 1);
     }
-    imageStore(uRadiance, v, vec4(direct + emission, 1.0));
+    if ((pcs.frame.f.giFlags & GI_MULTIBOUNCE) != 0u) {
+        // Voxels have one normal but stand for both sides of thin surfaces: take the brighter side.
+        vec3 e1 = bounce(P, N, voxelSize), e2 = bounce(P, -N, voxelSize);
+        vec3 e = dot(e1, vec3(0.2126, 0.7152, 0.0722)) >= dot(e2, vec3(0.2126, 0.7152, 0.0722)) ? e1 : e2;
+        direct += albedo * e * min(pcs.frame.f.giIntensity, 1.0);  // <= 1: the feedback loop must lose energy
+    }
+    imageStore(uRadiance, dst, vec4(direct + emission, 1.0));
 }

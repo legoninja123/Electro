@@ -53,7 +53,8 @@ struct RenderSettings {
     bool giSpecular = true;        // glossy reflections of the scene from the voxel volume
     bool ssr = true;               // sharp screen-space reflections (needs TAA history)
     float giIntensity = 1.0f;
-    float giRange = 64.0f;         // size of the GI volume around the camera (meters)
+    float giRange = 256.0f;        // GI clipmap coverage: size of the coarsest level (meters); finest = 1/8 of it
+    bool giMultiBounce = true;     // voxels are lit by the previous GI too (infinite bounces over time)
     float ssrMaxRoughness = 0.5f;
     bool localShadows = true;          // shadows for point / spot / area lights
     bool fog = true;                   // volumetric fog from Blender volumes (or manual fog)
@@ -203,8 +204,8 @@ struct GpuFrameData {
     float lodThreshold;
     float znear;
     float pad0, pad1;
-    glm::vec3 voxelMin;
-    float voxelExtent;
+    uint32_t voxLevels;
+    float voxPad0, voxPad1, voxPad2;
     float voxelRes;
     float giIntensity;
     uint32_t giFlags;
@@ -222,6 +223,8 @@ struct GpuFrameData {
     glm::vec4 fogColor[4];
     glm::vec3 fogGrid;
     float pad3;
+    glm::vec4 voxLevel[4];
+    glm::vec4 voxPrev[4];
 };
 
 // Matches ViewData in shaders/common.glsl.
@@ -249,8 +252,9 @@ public:
     static constexpr uint32_t kShadowTileSize = 1024;
     static constexpr uint32_t kMaxLights = 256;
     static constexpr uint32_t kViewVoxel0 = 2 + kCascades;
-    static constexpr uint32_t kViewTile0 = kViewVoxel0 + 3;
-    static constexpr uint32_t kViews = kViewTile0 + kShadowTiles;  // main early/late, cascades, voxel X/Y/Z, light tiles
+    static constexpr uint32_t kVoxLevels = 4;  // GI clipmap levels (each twice the size of the previous)
+    static constexpr uint32_t kViewTile0 = kViewVoxel0 + 3 * kVoxLevels;
+    static constexpr uint32_t kViews = kViewTile0 + kShadowTiles;  // main early/late, cascades, voxel X/Y/Z per level, light tiles
     static constexpr uint32_t kVoxelRes = 128;
     static constexpr uint32_t kFogW = 160, kFogH = 90, kFogD = 128;
     static constexpr uint32_t kTimers = 13;
@@ -330,6 +334,7 @@ private:
 
     // render targets
     Image gBase, gNormal, gEmission, velocity, depth, hdr, aoRaw, ao, history[2];
+    Image giHalf;  // half-resolution diffuse GI
     Image bloom;
     std::vector<VkImageView> bloomMipViews;
     uint32_t historyIndex = 0;
@@ -382,10 +387,15 @@ private:
     std::vector<GpuShadowView> cpuShadowViews;
     // voxel GI
     Image voxAlbedo, voxNormal, voxEmission, voxRadiance;
-    std::vector<VkImageView> voxRadianceMipViews;
+    std::vector<VkImageView> voxRadianceMipViews;  // one view per mip (all levels)
+    VkImageView voxRadianceUpper = VK_NULL_HANDLE;  // mips 1+ (multi-bounce reads them while mip 0 is written)
+    glm::vec4 voxLevelBox[kVoxLevels]{};  // where each level's stored data is (min corner, extent)
+    bool voxLevelValid[kVoxLevels]{};
+    float voxExtent0 = 0.0f;
+    uint32_t voxRound = 0;
     VkSampler volumeSampler = VK_NULL_HANDLE;
     VkFormat tonemapFormat = VK_FORMAT_UNDEFINED;
-    ComputePass fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
+    ComputePass giDiffusePass, fogInjectPass, fogIntegratePass, voxelInjectPass, voxelMipPass, hzbPass, lightingPass, aoPass, aoBlurPass, taaPass, skyPass, prefilterPass, irradiancePass, bloomDownPass,
         bloomUpPass;
 
     // Last rendered state of each cascade (far cascades are refreshed less often).

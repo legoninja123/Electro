@@ -78,7 +78,7 @@ void main() {
         vec4 bs = pc.instances.i[instIndex].boundsSphere;
         bool objectVisible = true;
         if ((viewFlags & VIEW_VOXEL) != 0u) {
-            vec3 lo = pc.frame.f.voxelMin, hi = lo + pc.frame.f.voxelExtent;
+            vec3 lo = pc.view.v.frustum[0].xyz, hi = lo + pc.view.v.frustum[0].w;  // voxel views: box of the level
             objectVisible = all(greaterThan(bs.xyz + bs.w, lo)) && all(lessThan(bs.xyz - bs.w, hi));
         } else {
             for (int i = 0; objectVisible && i < 5; i++)
@@ -114,7 +114,7 @@ void main() {
             centerW = (model * vec4(m.center, 1.0)).xyz;
             radiusW = m.radius * maxScale;
             if ((viewFlags & VIEW_VOXEL) != 0u) {
-                vec3 lo = pc.frame.f.voxelMin, hi = lo + pc.frame.f.voxelExtent;
+                vec3 lo = pc.view.v.frustum[0].xyz, hi = lo + pc.view.v.frustum[0].w;  // voxel views: box of the level
                 selected = selected && all(greaterThan(centerW + radiusW, lo)) && all(lessThan(centerW - radiusW, hi));
             } else {
                 for (int i = 0; selected && i < 5; i++)
@@ -156,5 +156,7 @@ void main() {
         payload.instance = instIndex;
         if (count > 0 && (viewFlags & (VIEW_SHADOW | VIEW_VOXEL)) == 0u) atomicAdd(pc.stats.meshlets, count);
     }
-    EmitMeshTasksEXT(count, 1, 1);
+    // Voxelization: the cluster choice is the same for all three axis projections, so select once and
+    // let three mesh workgroups per cluster rasterize it along X, Y and Z.
+    EmitMeshTasksEXT((viewFlags & VIEW_VOXEL) != 0u ? count * 3u : count, 1, 1);
 }
