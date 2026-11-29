@@ -30,6 +30,7 @@ struct Options {
     bool ui = true;
     bool maximized = false;
     std::string view;  // "yaw,pitch,distance" in degrees/meters (test captures)
+    std::string pivot;  // "x,y,z": orbit pivot for test captures (default 0,0,1)
     int debugMode = 0;
     std::vector<std::string> sets;
     float spin = 0.0f;  // degrees per frame (tests)

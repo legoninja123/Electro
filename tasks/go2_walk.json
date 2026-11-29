@@ -1,0 +1,65 @@
+{
+  "name": "go2_walk",
+  "description": "Unitree Go2 follows commanded forward / sideways / turning speeds on flat ground.",
+  "robot": "third_party/menagerie/unitree_go2/scene.xml",
+  "keyframe": "home",
+
+  "control": {
+    "dt": 0.02,
+    "kp": 35.0,
+    "kd": 0.5,
+    "action_scale": 0.25,
+    "action_clip": 10.0,
+    "comment": "Actions are joint-angle offsets (rad / action_scale) around the keyframe pose. The motors become PD servos (kp, kd) limited to the file's torque range, run by MuJoCo at every physics step."
+  },
+
+  "commands": {
+    "lin_vel_x": [-0.6, 1.0],
+    "lin_vel_y": [-0.4, 0.4],
+    "ang_vel_z": [-1.0, 1.0],
+    "resample_s": 10.0,
+    "zero_prob": 0.1,
+    "comment": "Speeds in m/s and rad/s in the robot's heading frame. zero_prob: share of commands that ask the robot to stand still."
+  },
+
+  "observations": {
+    "terms": ["base_ang_vel", "projected_gravity", "command", "joint_pos", "joint_vel", "last_action"],
+    "scales": {"base_ang_vel": 0.25, "command": [2.0, 2.0, 0.25], "joint_pos": 1.0, "joint_vel": 0.05},
+    "noise": {"base_ang_vel": 0.2, "projected_gravity": 0.05, "joint_pos": 0.01, "joint_vel": 1.5},
+    "comment": "Joint positions are relative to the keyframe pose. No base linear velocity: a real robot cannot measure it directly. Noise is in physical units, added before scaling."
+  },
+
+  "rewards": {
+    "comment": "Each term is multiplied by its weight and by control.dt and summed every step. Negative weights are penalties.",
+    "track_lin_vel":   {"weight": 1.0,   "sigma": 0.25},
+    "track_ang_vel":   {"weight": 0.5,   "sigma": 0.25},
+    "lin_vel_z":       {"weight": -2.0},
+    "ang_vel_xy":      {"weight": -0.05},
+    "orientation":     {"weight": -1.0},
+    "torques":         {"weight": -0.0002},
+    "joint_acc":       {"weight": -2.5e-7},
+    "action_rate":     {"weight": -0.01},
+    "feet_air_time":   {"weight": 1.0, "target_s": 0.5, "min_command": 0.1},
+    "collision":       {"weight": -1.0, "bodies": ["thigh", "calf"]},
+    "joint_limits":    {"weight": -10.0, "soft_fraction": 0.9},
+    "termination":     {"weight": -0.0}
+  },
+
+  "termination": {
+    "episode_s": 20.0,
+    "base_contact": true,
+    "max_tilt_deg": 70.0,
+    "min_base_height": 0.12
+  },
+
+  "randomization": {
+    "model_variants": 16,
+    "friction": [0.4, 1.25],
+    "added_base_mass": [-1.0, 2.0],
+    "push_interval_s": [5.0, 8.0],
+    "push_speed": 0.5,
+    "init_joint_noise": 0.1,
+    "init_base_speed": 0.2,
+    "comment": "Friction and base mass are drawn per model variant (environments share variants round-robin)."
+  }
+}

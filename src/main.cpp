@@ -512,6 +512,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--no-ui") o.ui = false;
         else if (a == "--maximized") o.maximized = true;
         else if (a == "--view") o.view = next();
+        else if (a == "--pivot") o.pivot = next();
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
         else if (a == "--spin") o.spin = (float)atof(next());
@@ -641,6 +642,7 @@ int main(int argc, char** argv) {
                 }
                 app.opt.robots.clear();
                 app.physics.settings.walker = false;
+                if (app.opt.physNoSleep) app.physics.settings.sleep = false;
                 if (!physStartFrame) physStartFrame = frameIndex;
             }
             if (app.opt.physStress > 0) {  // tests: a grid of small boxes raining down
@@ -768,6 +770,7 @@ int main(int argc, char** argv) {
         // Frame the procedural test scene nicely once it has been built.
         if (!framedTestScene && !app.bridge.connected() && app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0) {
             app.camera.pivot = glm::vec3(0.0f, 0.0f, 1.0f);
+            if (glm::vec3 pv; !app.opt.pivot.empty() && sscanf(app.opt.pivot.c_str(), "%f,%f,%f", &pv.x, &pv.y, &pv.z) == 3) app.camera.pivot = pv;
             app.camera.distance = 26.0f;
             float yaw, pitch, dist;
             if (!app.opt.view.empty() && sscanf(app.opt.view.c_str(), "%f,%f,%f", &yaw, &pitch, &dist) == 3) {
@@ -843,6 +846,16 @@ int main(int argc, char** argv) {
                         maxSpeed = std::max(maxSpeed, glm::length(app.physics.velocity(o.id)));
                         minZ = std::min(minZ, p.z);
                         maxZ = std::max(maxZ, p.z);
+                    }
+                    for (const RobotDesc& r : app.physics.robots()) {  // robots: how high their parts reach (fallen or standing)
+                        float lo = 1e9f, hi = -1e9f;
+                        for (const RobotVisual& v : app.physics.robotVisuals()) {
+                            glm::mat4 m;
+                            if (v.robotId != r.id || !app.physics.geomPose(v.geom, m)) continue;
+                            lo = std::min(lo, m[3].z);
+                            hi = std::max(hi, m[3].z);
+                        }
+                        printf("ROBOT %s t=%.3f parts_z=[%.3f %.3f]%c", r.name.c_str(), app.physics.simTime(), lo, hi, 10);
                     }
                     if (!app.physics.objects().empty())
                         printf("PHYS objects=%zu t=%.3f contacts=%d max_speed=%.4f z=[%.3f %.3f] step_ms=%.3f steps=%d pieces=%zu compile_ms=%.1f err='%s'\n",

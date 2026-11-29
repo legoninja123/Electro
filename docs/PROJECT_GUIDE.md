@@ -50,6 +50,9 @@ the control panel are done, training is not started.
 | Blender | 5.2 at `E:\bd\blender.exe` |
 | User test scene | `E:\BD8PROJECT\untitled.blend` (tunnel, ~600 objects, 0.4 M triangles, 18 emissive strips). Read-only, never save |
 | MuJoCo | 4.0.1 prebuilt, in `third_party/mujoco` (not in git; fetched by `tools/get_mujoco.ps1`, SHA-256 checked) |
+| Real robots | MuJoCo Menagerie `unitree_go2` + `unitree_h1` (BSD-3), sparse clone in `third_party/menagerie` (git-ignored), commit `79a68d4` |
+| Training Python | `.venv` (git-ignored), made from the ESP-IDF Python 3.11 on PATH (do **not** pip-install into that one): torch 2.14.1+cu126, mujoco 4.0.1, gymnasium, tensorboard |
+| CPU | Intel i5-9400F, 6 cores / 6 threads, 16 GB RAM |
 | Shell | The Claude Code Bash tool runs Git Bash; PowerShell is also available |
 
 Commit identity used for this repo: `git -c user.name=blender_rt -c user.email=noreply@localhost commit ...`.
@@ -91,6 +94,9 @@ tools/
   get_mujoco.ps1      downloads + verifies MuJoCo 4.0.1 into third_party/mujoco
   tests/              standalone physics / robot tests + benchmark script (section 6)
 third_party/mujoco/   (git-ignored) MuJoCo include/lib/bin + sample models (model/humanoid, car, tendon_arm...)
+tasks/                training tasks (JSON): robot, control (PD gains, action scale, rate), commands, observations,
+                      rewards (weights), terminations, randomization. Shared by the trainer and the engine
+tools/train/          Python training side: brt_env.py (vectorized env), test_env.py (M1 checks), check_env.py
 docs/PROJECT_GUIDE.md this file
 ```
 
@@ -152,7 +158,8 @@ build\blender_rt.exe --no-test-scene    # empty, waits for Blender
 | `--phys-script walk / walkcam / grab / add / addnone / wave / gizmo / gears` | scripted tests (walker; walker spawning from the camera; grab spring; add shapes during Play + hitch measure; same without adds; render-path stress; gizmo drags through the real input path, prints `GIZMO` lines, `BRT_GIZMO_ROTATE=1` leaves the rotate tool on for the capture; an upright motor-driven train of four gears, prints `GEARS` rpm per gear) |
 | `--phys-stress N` | drop N small boxes (stress test) |
 | `--phys-nosleep` | disable MuJoCo sleeping for the stress test |
-| `--robot path` (repeatable) | load robot files (test placement: `(0, -2.5 - 2k, 0)`) |
+| `--robot path` (repeatable) | load robot files (test placement: `(0, -2.5 - 2k, 0)`); capture prints `ROBOT name t= parts_z=[lo hi]` |
+| `--pivot x,y,z` | orbit pivot for test captures (with `--view`) |
 
 Environment variables:
 - `BLENDER_RT_PAGE=n` opens properties tab n. The order is Render 0, Camera 1, Light 2, GI 3, Shadows 4, Fog 5,
@@ -239,6 +246,25 @@ Gotchas:
 - **Robots spawn where the view centre hits** (often on the test rock). The test hook places them at fixed positions instead.
 
 ---
+
+### Training side (Python, `tools/train`)
+
+```bash
+cd /e/blender_rt && .venv/Scripts/python -I tools/train/check_env.py   # GPU + MuJoCo speed
+.venv/Scripts/python -I tools/train/test_env.py                         # environment checks (~1 min)
+# Menagerie on a fresh checkout:
+cd third_party && git clone --depth 1 --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git menagerie
+cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
+```
+
+- `BrtEnv(task, num_envs)`: N robots stepped on a thread pool (`mj_step(m, d, nstep=decimation)` releases the GIL),
+  NumPy for observations / rewards / resets. The file's motors become torque-limited PD servos (`set_to_position`
+  + `forcerange` = the motor's ctrlrange), so the PD runs in C at the physics rate; actions are joint offsets
+  around the keyframe pose x `action_scale`. Visual-only geoms are removed from the training model. Domain
+  randomization uses `model_variants` model copies (friction, base mass) shared round-robin.
+- Feet / base / limb contacts come from the contact list against the geom named `floor`.
+- Measured (Go2, 512-1024 envs, 6 threads): ~12,500 env steps/s = ~125k physics steps/s (~250x real time); 1 thread
+  3,600. Zero action stands at 0.22-0.24 m.
 
 ## 7. Architecture
 
@@ -574,6 +600,12 @@ gizmo; toasts; help window.
    armature, actuators and sensors; a parent/child tree view; joint axis and limit overlays.
 
 ### B. Training milestone
+
+Decided: **Option A**: the trainer is Python (official `mujoco` + PyTorch); Blender RT is the studio / viewer and
+plays policies back. Milestones: **M1** task file + vectorized env (**done**), **M2** PPO (rsl_rl) + TensorBoard
+per-term logging + clips, **M3** Go2 walks on flat ground (local run, measures whether renting is needed),
+**M4** engine: Training tab, live pose streaming over TCP, C++ policy playback with WASD commands, Python/C++
+observation parity test, **M5** the same scripts on a rented GPU (RunPod / Vast.ai).
 
 1. **Vectorized environments on CPU threads:** one shared `mjModel` with N `mjData`, MuJoCo's thread pool
    (`mju_threadpool`) or our own, robots laid out in a grid, and environments that reset themselves.
