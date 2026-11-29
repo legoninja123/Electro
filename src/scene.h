@@ -139,7 +139,7 @@ public:
     // Corner (unindexed triangle list) positions and normals: 3 floats per corner.
     void submitMesh(uint32_t meshId, const Material& mat, std::vector<float> positions, std::vector<float> normals,
                     std::vector<float> uvs = {});
-    void markDirty() { version_++; }
+    void markDirty() { bump(); }
     void removeMesh(uint32_t meshId);
     void setInstances(std::vector<InstanceDesc> instances);
     // App-owned objects (physics bodies) moving every frame, drawn on top of the bridge instances.
@@ -165,7 +165,15 @@ public:
     size_t meshCount() const { return meshes.size(); }
     size_t instanceCount() const { return instances.size(); }
     int pendingBuilds() const { return pending; }
-    uint64_t version() const { return version_; }
+    // Changes of what is in the scene (meshes, materials, static instances, the set of moving objects). Moving
+    // objects that only change their transforms do not count: see takeMovedSpheres().
+    uint64_t version() const { return structVersion_; }
+    // World bounding spheres (old and new positions) of app objects that moved since the last call.
+    std::vector<glm::vec4> takeMovedSpheres() {
+        std::vector<glm::vec4> out;
+        out.swap(movedSpheres);
+        return out;
+    }
     uint64_t clearCount() const { return clears_; }
 
     // Static collision geometry (simplified, built with the meshes). Ids >= kAppMeshBase are app-owned and skipped.
@@ -231,7 +239,14 @@ private:
     std::vector<std::pair<uint64_t, Buffer>> garbage;
     uint64_t currentFrame = 0;
 
-    uint64_t version_ = 1;
+    uint64_t version_ = 1;        // anything that needs the GPU arrays rebuilt
+    uint64_t structVersion_ = 1;  // see version()
+    std::vector<glm::vec4> movedSpheres;
+    void bump() {
+        version_++;
+        structVersion_++;
+    }
+    glm::vec4 worldSphere(const InstanceDesc& i) const;
     uint64_t clears_ = 0;
     uint64_t collisionVersion_ = 1;
     std::unordered_map<uint32_t, std::shared_ptr<const CollisionShape>> collisions;

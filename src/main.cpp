@@ -611,7 +611,7 @@ int main(int argc, char** argv) {
         if (physReady) {
             if (app.opt.physDemo > 0) {  // tests: a pyramid of boxes, a few shapes, then Play after N frames
                 if (!app.opt.waitBridge) app.camera.pivot = glm::vec3(0, 0, 0.8f);
-                app.physics.settings.walker = app.opt.physScript == "walk";
+                app.physics.settings.walker = app.opt.physScript.rfind("walk", 0) == 0;
                 physapp::addStack(app, app.opt.physDemo);
                 const ShapeType shapes[3] = {ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder};
                 for (int k = 0; k < 3; k++) {
@@ -628,10 +628,10 @@ int main(int argc, char** argv) {
                 physPlayFrame = frameIndex;
             }
             // Scripted interaction tests (no mouse / keyboard needed).
-            if (physPlayFrame && app.opt.physScript == "walk") {
+            if (physPlayFrame && app.opt.physScript.rfind("walk", 0) == 0) {  // "walk": respawn mid-scene, "walkcam": spawn from the camera
                 uint64_t f = frameIndex - physPlayFrame;
                 app.physics.walkerInput(glm::normalize(glm::vec2(1.0f, 0.6f)), false, f == 200);  // walk diagonally, jump once
-                if (f == 0 && app.opt.waitBridge) {  // Blender scene: start in the middle of it, standing on its floor
+                if (f == 0 && app.opt.waitBridge && app.opt.physScript == "walk") {  // Blender scene: start in the middle of it, standing on its floor
                     glm::vec3 c;
                     float r;
                     app.scene.bounds(c, r);

@@ -1064,10 +1064,21 @@ void Renderer::computeCascades(const CameraInput& cam, const glm::vec3& sunDir, 
     float tanH = std::tan(cam.fovY * 0.5f);
     bool sunMoved = glm::length(L - lastSunDir) > 1e-5f;
     lastSunDir = L;
+    glm::vec3 camPos(invView[3]), camFwd = -glm::normalize(glm::vec3(invView[2]));
     for (uint32_t c = 0; c < kCascades; c++) {
         // Cascades 0-1 every frame, 2 every 2nd frame, 3 every 4th frame (different phases).
         bool due = c < 2 || !rs.shadowCache || (c == 2 && (frameIndex & 1) == 0) || (c == 3 && (frameIndex & 3) == 1);
-        cascadeRender[c] = due || !cascadeValid[c] || sunMoved;
+        // A moving object refreshes the cached cascades whose depth slice it is in (plus a margin for its shadow).
+        bool moved = false;
+        float lo = c == 0 ? 0.0f : splits[c - 1], hi = splits[c];
+        for (const glm::vec4& sp : movedSpheres) {
+            float d = glm::dot(glm::vec3(sp) - camPos, camFwd), m = sp.w + 3.0f;
+            if (d + m >= lo && d - m <= hi) {
+                moved = true;
+                break;
+            }
+        }
+        cascadeRender[c] = due || !cascadeValid[c] || sunMoved || moved;
         fd.cascadeSplits[c] = splits[c];
         if (!cascadeRender[c]) {
             fd.shadowMatrices[c] = cascadeMatrix[c];
@@ -1161,6 +1172,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         lastSceneVersion = scene.version();
         memcpy(lastShadowSettings, curSettings, sizeof(curSettings));
     }
+
+    movedSpheres = scene.takeMovedSpheres();
 
     float wantScale = rs.taa ? upscaleFactor(rs.upscaleMode) : 1.0f;
     if (wantScale != renderScale) {
@@ -1291,6 +1304,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     // ---- local lights (Blender units -> W/sr) and their shadow tiles
     cpuLights.clear();
     cpuShadowViews.clear();
+    tileSpheres.clear();
     uint32_t tilesUsed = 0;
     std::vector<uint32_t> tileLight;  // which light each tile belongs to (for culling flags)
     for (const LocalLight& ll : light.lights) {
@@ -1340,6 +1354,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                 float lightSize = ll.type == LIGHT_AREA ? 0.5f * std::max(ll.areaSize.x, ll.areaSize.y) : ll.radius;
                 sv.params = glm::vec4(nearZ, g.range, rs.softShadows ? lightSize : 0.0f, 0.0f);
                 cpuShadowViews.push_back(sv);
+                tileSpheres.push_back(glm::vec4(ll.position, g.range));
                 GpuViewData& v = views[kViewTile0 + t];
                 v.viewProj = M;
                 extractFrustum(M, v.frustum, true);
@@ -1364,8 +1379,19 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         const uint32_t* w = (const uint32_t*)&sv;
         for (size_t i = 0; i < sizeof(sv) / 4; i++) atlasHash = (atlasHash ^ w[i]) * 1099511628211ull;
     }
-    bool renderAtlas = tilesUsed > 0 && atlasHash != atlasKey;
+    bool renderAtlas = tilesUsed > 0 && atlasHash != atlasKey;  // everything changed: all tiles
     atlasKey = atlasHash;
+    // Otherwise only the tiles of lights whose range a moving object touched.
+    std::vector<uint8_t> tileDirty(tilesUsed, renderAtlas ? 1 : 0);
+    bool anyTile = renderAtlas;
+    if (!renderAtlas)
+        for (uint32_t t = 0; t < tilesUsed; t++)
+            for (const glm::vec4& sp : movedSpheres)
+                if (glm::length(glm::vec3(sp) - glm::vec3(tileSpheres[t])) < sp.w + tileSpheres[t].w) {
+                    tileDirty[t] = 1;
+                    anyTile = true;
+                    break;
+                }
 
     // ---- volumetric fog parameters
     std::vector<FogVolume> fogs = rs.fog ? light.fogs : std::vector<FogVolume>{};
@@ -1569,14 +1595,14 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
-    if (renderAtlas && sv.taskCount > 0) {
+    if (anyTile && sv.taskCount > 0) {
         imageBarrier(cmd, shadowAtlas.image, VK_IMAGE_ASPECT_DEPTH_BIT, kFragCompute, 0, kDepthStages, kDepthRW,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
         const uint32_t atlasSize = kShadowTileSize * kShadowGrid;
         VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         da.imageView = shadowAtlas.view;
         da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.loadOp = renderAtlas ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         da.clearValue.depthStencil = {1.0f, 0};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -1587,7 +1613,14 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, localShadowPipeline);
         pushHzb();
         for (uint32_t t = 0; t < tilesUsed; t++) {
+            if (!tileDirty[t]) continue;
             float x = (float)((t % kShadowGrid) * kShadowTileSize), y = (float)((t / kShadowGrid) * kShadowTileSize);
+            if (!renderAtlas) {  // partial update: clear just this tile
+                VkClearAttachment ca{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}};
+                ca.clearValue.depthStencil = {1.0f, 0};
+                VkClearRect cr{{{(int32_t)x, (int32_t)y}, {kShadowTileSize, kShadowTileSize}}, 0, 1};
+                vkCmdClearAttachments(cmd, 1, &ca, 1, &cr);
+            }
             VkViewport vp{x, y, (float)kShadowTileSize, (float)kShadowTileSize, 0, 1};
             VkRect2D sc{{(int32_t)x, (int32_t)y}, {kShadowTileSize, kShadowTileSize}};
             vkCmdSetViewport(cmd, 0, 1, &vp);

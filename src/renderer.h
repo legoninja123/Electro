@@ -414,6 +414,8 @@ private:
     // local light shadows
     Image shadowAtlas;
     uint64_t atlasKey = 0;
+    std::vector<glm::vec4> movedSpheres;  // moving objects this frame (old + new bounds)
+    std::vector<glm::vec4> tileSpheres;   // light range of each shadow atlas tile
     // volumetric fog
     Image fogScatter[2], fogIntegrated;
     uint32_t fogIndex = 0;

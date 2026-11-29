@@ -1371,5 +1371,6 @@ void build(App& app) {
 void render(VkCommandBuffer cmd) { ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd); }
 bool wantMouse() { return ImGui::GetIO().WantCaptureMouse; }
 bool wantKeyboard() { return ImGui::GetIO().WantCaptureKeyboard; }
+bool wantTextInput() { return ImGui::GetIO().WantTextInput || ImGui::GetIO().WantCaptureKeyboard && ImGui::GetCurrentContext()->ActiveIdUsingAllKeyboardKeys; }
 
 }  // namespace gui

@@ -225,26 +225,55 @@ void Scene::removeMesh(uint32_t meshId) {
     if (it != meshes.end()) {
         retire(it->second);
         meshes.erase(it);
-        version_++;
+        bump();
     }
     if (collisions.erase(meshId)) collisionVersion_++;
 }
 
 void Scene::setInstances(std::vector<InstanceDesc> list) {
+    // Blender re-sends the full list on many edits: nothing to do when it did not change.
+    if (list.size() == instances.size()) {
+        bool same = true;
+        for (size_t i = 0; same && i < list.size(); i++)
+            same = list[i].id == instances[i].id && list[i].meshId == instances[i].meshId &&
+                   memcmp(&list[i].model, &instances[i].model, sizeof(glm::mat4)) == 0;
+        if (same) return;
+    }
     prevModels.clear();
     for (auto& i : instances) prevModels[i.id] = i.model;
     instances = std::move(list);
     collisionVersion_++;
     motionSettleFrames = 2;  // update() of this frame -> 1 (render with prev), next frame -> 0 (settle)
-    version_++;
+    bump();
+}
+
+glm::vec4 Scene::worldSphere(const InstanceDesc& i) const {
+    auto it = meshes.find(i.meshId);
+    if (it == meshes.end()) return glm::vec4(glm::vec3(i.model[3]), 1.0f);
+    glm::vec4 sp = it->second.sphere;
+    glm::mat3 m3(i.model);
+    float s = std::max(glm::length(m3[0]), std::max(glm::length(m3[1]), glm::length(m3[2])));
+    return glm::vec4(glm::vec3(i.model * glm::vec4(glm::vec3(sp), 1.0f)), std::max(sp.w * s, 0.01f));
 }
 
 void Scene::setDynamicInstances(std::vector<InstanceDesc> list) {
+    bool sameSet = list.size() == dynInstances.size();
+    for (size_t i = 0; sameSet && i < list.size(); i++)
+        sameSet = list[i].id == dynInstances[i].id && list[i].meshId == dynInstances[i].meshId;
     dynPrev.clear();
-    for (auto& i : dynInstances) dynPrev[i.id] = i.model;
+    for (size_t i = 0; i < dynInstances.size(); i++) {
+        dynPrev[dynInstances[i].id] = dynInstances[i].model;
+        if (!sameSet || memcmp(&dynInstances[i].model, &list[i].model, sizeof(glm::mat4)) != 0) {
+            movedSpheres.push_back(worldSphere(dynInstances[i]));
+            if (sameSet) movedSpheres.push_back(worldSphere(list[i]));
+        }
+    }
+    if (!sameSet)
+        for (const InstanceDesc& i : list) movedSpheres.push_back(worldSphere(i));
     dynInstances = std::move(list);
     dynSettleFrames = 2;
-    version_++;
+    if (sameSet && movedSpheres.size() < 8192) version_++;  // transforms only: shadows / culling caches stay valid
+    else bump();
 }
 
 void Scene::clear() {
@@ -258,7 +287,7 @@ void Scene::clear() {
     collisions.clear();
     collisionVersion_++;
     clears_++;
-    version_++;
+    bump();
 }
 
 void Scene::update(uint64_t frameIndex) {
@@ -291,7 +320,7 @@ void Scene::update(uint64_t frameIndex) {
             collisionVersion_++;
         }
         if (bm.meshlets.empty()) {
-            version_++;
+            bump();
             continue;
         }
         const VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -305,7 +334,7 @@ void Scene::update(uint64_t frameIndex) {
         m.meshletCount = (uint32_t)bm.meshlets.size();
         m.sphere = bm.sphere;
         m.triangleCount = bm.triangleCount;
-        version_++;
+        bump();
     }
 
     // Free buffers no frame in flight can still reference.

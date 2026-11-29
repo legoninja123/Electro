@@ -237,16 +237,41 @@ void play(App& a) {
         a.physSavedFollow = a.followBlender;
         a.physCameraSaved = true;
         if (w.settings.walker) {
-            // Stand where the camera is when it is close to the ground, else a few metres in front of the pivot.
+            // Find a place to stand: a walkable floor under the point with head room above it. Tried in order:
+            // under the camera (when it is not high up), in front of the orbit pivot, at the pivot, scene centre.
             glm::vec3 eye = viewEye(a);
             glm::vec2 f, r;
             flatAxes(a, f, r);
-            glm::vec3 base = eye;
-            if (eye.z - groundZ(a) > 6.0f) base = glm::vec3(glm::vec2(a.camera.pivot) - f * 4.0f, a.camera.pivot.z + 1.5f);
-            RayHit h;
-            float feet = w.settings.ground ? w.settings.groundHeight : base.z - w.settings.walkerHeight;
-            if (w.raycast(base + glm::vec3(0, 0, 0.5f), glm::vec3(0, 0, -1), 200.0f, h)) feet = h.point.z;
-            w.spawnWalker(glm::vec3(base.x, base.y, feet));
+            float hgt = w.settings.walkerHeight;
+            auto stand = [&](const glm::vec3& from, glm::vec3& feet, bool sceneFloor) {
+                RayHit h, up;
+                up.distance = 0.0f;
+                bool hit = w.raycast(from, glm::vec3(0, 0, -1), 60.0f, h);
+                if (!hit || h.normal.z < 0.6f) return false;
+                if (w.raycast(h.point + glm::vec3(0, 0, 0.05f), glm::vec3(0, 0, 1), 60.0f, up) && up.distance < hgt + 0.1f)
+                    return false;  // no head room
+                // First choice: indoors (a roof of the scene above), so you start inside rooms / tunnels.
+                if (sceneFloor && !(up.distance > 0.0f && up.scene && up.distance < 40.0f)) return false;
+                feet = h.point;
+                return true;
+            };
+            glm::vec3 pv = a.camera.pivot, bc(0.0f);
+            float br = 0.0f;
+            std::vector<glm::vec3> tries;
+            RayHit below;
+            bool eyeLow = w.raycast(eye, glm::vec3(0, 0, -1), 60.0f, below) && below.distance < 6.0f;
+            if (eyeLow) tries.push_back(eye);
+            tries.push_back(glm::vec3(glm::vec2(pv) - f * 4.0f, pv.z + 1.5f));
+            tries.push_back(pv + glm::vec3(0, 0, 1.5f));
+            if (a.scene.bounds(bc, br)) tries.push_back(bc + glm::vec3(0, 0, 1.0f));
+            if (!eyeLow) tries.push_back(eye);
+            glm::vec3 feet(0.0f);
+            bool found = false;
+            for (int pass = 0; pass < 2 && !found; pass++)
+                for (const glm::vec3& t : tries)
+                    if ((found = stand(t, feet, pass == 0))) break;
+            if (!found) feet = glm::vec3(eye.x, eye.y, w.settings.ground ? w.settings.groundHeight : eye.z - hgt);
+            w.spawnWalker(feet);
             a.followBlender = false;
             OrbitCamera& c = a.camera;
             c.ortho = false;
@@ -454,7 +479,8 @@ bool handleKey(App& a, int key, int mods) {
 bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     PhysicsWorld& w = a.physics;
     GLFWwindow* win = a.window;
-    bool uiMouse = gui::wantMouse(), uiKeys = gui::wantKeyboard();
+    // Keys only stay with the UI while a text field is being edited.
+    bool uiMouse = gui::wantMouse(), uiKeys = gui::wantTextInput();
     bool lmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
     bool rmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
     bool mmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;

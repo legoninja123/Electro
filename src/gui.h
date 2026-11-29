@@ -11,4 +11,5 @@ void build(App& app);  // builds all windows, ends with ImGui::Render()
 void render(VkCommandBuffer cmd);
 bool wantMouse();
 bool wantKeyboard();
+bool wantTextInput();  // a text field is being edited
 }  // namespace gui
