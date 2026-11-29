@@ -132,8 +132,7 @@ add_executable(blender_rt
   src/physics_app.cpp
   src/physics_io.cpp
   src/vma_impl.cpp)
-target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo
-  ${CMAKE_SOURCE_DIR}/third_party/mujoco/include)
+target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo)
 target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32
   ${CMAKE_SOURCE_DIR}/third_party/mujoco/lib/mujoco.lib)
 target_compile_definitions(blender_rt PRIVATE
@@ -143,6 +142,8 @@ if(MINGW)
   target_link_options(blender_rt PRIVATE -static)
 endif()
 add_dependencies(blender_rt shaders)
+# MuJoCo's include folder also ships its own (different) Dear ImGui headers: only the physics backend sees it.
+set_source_files_properties(src/physics.cpp PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/third_party/mujoco/include)
 # MuJoCo (physics) is a DLL: keep it next to the executable.
 add_custom_command(TARGET blender_rt POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/third_party/mujoco/bin/mujoco.dll $<TARGET_FILE_DIR:blender_rt>)

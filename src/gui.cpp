@@ -21,91 +21,292 @@
 namespace {
 
 VkFormat g_swapFormat = VK_FORMAT_UNDEFINED;
-const ImVec4 kAccent(0.29f, 0.56f, 1.00f, 1.00f);
+const ImVec4 kAccent(0.34f, 0.55f, 1.00f, 1.00f);
+const ImVec4 kSection(0.50f, 0.56f, 0.68f, 1.00f);
 
 void applyTheme(float scale) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 10.0f;
-    s.ChildRounding = 8.0f;
-    s.FrameRounding = 6.0f;
-    s.PopupRounding = 8.0f;
-    s.GrabRounding = 6.0f;
-    s.TabRounding = 6.0f;
+    s.WindowRounding = 12.0f;
+    s.ChildRounding = 10.0f;
+    s.FrameRounding = 7.0f;
+    s.PopupRounding = 10.0f;
+    s.GrabRounding = 7.0f;
+    s.TabRounding = 7.0f;
     s.ScrollbarRounding = 8.0f;
     s.WindowBorderSize = 1.0f;
+    s.ChildBorderSize = 0.0f;
     s.FrameBorderSize = 0.0f;
     s.PopupBorderSize = 1.0f;
-    s.WindowPadding = ImVec2(14, 12);
-    s.FramePadding = ImVec2(9, 5);
+    s.WindowPadding = ImVec2(16, 14);
+    s.FramePadding = ImVec2(10, 6);
     s.ItemSpacing = ImVec2(8, 7);
-    s.ItemInnerSpacing = ImVec2(7, 5);
+    s.ItemInnerSpacing = ImVec2(6, 5);
     s.IndentSpacing = 14.0f;
-    s.ScrollbarSize = 11.0f;
+    s.ScrollbarSize = 8.0f;
     s.GrabMinSize = 10.0f;
     s.WindowTitleAlign = ImVec2(0.0f, 0.5f);
     s.SeparatorTextBorderSize = 1.0f;
+    s.DisabledAlpha = 0.38f;
+    s.WindowMenuButtonPosition = ImGuiDir_None;
+    s.DockingSeparatorSize = 1.0f;
 
     ImVec4* c = s.Colors;
-    c[ImGuiCol_Text] = ImVec4(0.92f, 0.93f, 0.95f, 1.00f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.52f, 0.55f, 0.61f, 1.00f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.085f, 0.09f, 0.11f, 0.94f);
+    c[ImGuiCol_Text] = ImVec4(0.93f, 0.94f, 0.96f, 1.00f);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.53f, 0.60f, 1.00f);
+    c[ImGuiCol_WindowBg] = ImVec4(0.075f, 0.080f, 0.096f, 0.96f);
     c[ImGuiCol_ChildBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.10f, 0.11f, 0.13f, 0.98f);
-    c[ImGuiCol_Border] = ImVec4(1.0f, 1.0f, 1.0f, 0.07f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.15f, 0.16f, 0.19f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.19f, 0.21f, 0.25f, 1.00f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.23f, 0.26f, 0.31f, 1.00f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.075f, 0.09f, 1.00f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.09f, 0.10f, 0.12f, 1.00f);
-    c[ImGuiCol_MenuBarBg] = ImVec4(0.07f, 0.075f, 0.09f, 0.97f);
+    c[ImGuiCol_PopupBg] = ImVec4(0.095f, 0.10f, 0.12f, 0.98f);
+    c[ImGuiCol_Border] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
+    c[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    c[ImGuiCol_FrameBg] = ImVec4(0.135f, 0.145f, 0.172f, 1.00f);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.165f, 0.178f, 0.210f, 1.00f);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.195f, 0.210f, 0.250f, 1.00f);
+    c[ImGuiCol_TitleBg] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
+    c[ImGuiCol_TitleBgActive] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
+    c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
+    c[ImGuiCol_MenuBarBg] = ImVec4(0.060f, 0.064f, 0.078f, 1.00f);
     c[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.25f, 0.27f, 0.32f, 1.00f);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.18f);
+    c[ImGuiCol_ScrollbarGrabActive] = ImVec4(1.0f, 1.0f, 1.0f, 0.26f);
     c[ImGuiCol_CheckMark] = kAccent;
     c[ImGuiCol_SliderGrab] = kAccent;
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.45f, 0.67f, 1.00f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.18f, 0.20f, 0.24f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.28f, 0.34f, 1.00f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.22f, 0.42f, 0.80f, 1.00f);
-    c[ImGuiCol_Header] = ImVec4(0.15f, 0.165f, 0.20f, 1.00f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.21f, 0.23f, 0.28f, 1.00f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.24f, 0.27f, 0.33f, 1.00f);
-    c[ImGuiCol_Separator] = ImVec4(1.0f, 1.0f, 1.0f, 0.08f);
-    c[ImGuiCol_ResizeGrip] = ImVec4(0.29f, 0.56f, 1.00f, 0.15f);
-    c[ImGuiCol_ResizeGripHovered] = ImVec4(0.29f, 0.56f, 1.00f, 0.6f);
-    c[ImGuiCol_Tab] = ImVec4(0.12f, 0.13f, 0.16f, 1.00f);
-    c[ImGuiCol_TabHovered] = ImVec4(0.25f, 0.28f, 0.34f, 1.00f);
-    c[ImGuiCol_TabSelected] = ImVec4(0.18f, 0.20f, 0.25f, 1.00f);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(0.50f, 0.68f, 1.00f, 1.00f);
+    c[ImGuiCol_Button] = ImVec4(0.150f, 0.162f, 0.192f, 1.00f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.200f, 0.216f, 0.256f, 1.00f);
+    c[ImGuiCol_ButtonActive] = ImVec4(0.26f, 0.42f, 0.82f, 1.00f);
+    c[ImGuiCol_Header] = ImVec4(0.34f, 0.55f, 1.00f, 0.20f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
+    c[ImGuiCol_HeaderActive] = ImVec4(0.34f, 0.55f, 1.00f, 0.30f);
+    c[ImGuiCol_Separator] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
+    c[ImGuiCol_SeparatorHovered] = ImVec4(0.34f, 0.55f, 1.00f, 0.6f);
+    c[ImGuiCol_SeparatorActive] = kAccent;
+    c[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ResizeGripHovered] = ImVec4(0.34f, 0.55f, 1.00f, 0.5f);
+    c[ImGuiCol_ResizeGripActive] = kAccent;
+    c[ImGuiCol_Tab] = ImVec4(0.10f, 0.11f, 0.13f, 1.00f);
+    c[ImGuiCol_TabHovered] = ImVec4(0.20f, 0.22f, 0.26f, 1.00f);
+    c[ImGuiCol_TabSelected] = ImVec4(0.15f, 0.16f, 0.19f, 1.00f);
     c[ImGuiCol_PlotLines] = kAccent;
     c[ImGuiCol_PlotHistogram] = kAccent;
-    c[ImGuiCol_DockingPreview] = ImVec4(0.29f, 0.56f, 1.00f, 0.5f);
-    c[ImGuiCol_NavHighlight] = kAccent;
+    c[ImGuiCol_TextSelectedBg] = ImVec4(0.34f, 0.55f, 1.00f, 0.35f);
+    c[ImGuiCol_DockingPreview] = ImVec4(0.34f, 0.55f, 1.00f, 0.4f);
+    c[ImGuiCol_DockingEmptyBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_NavCursor] = kAccent;
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
     s.ScaleAllSizes(scale);
 }
 
+namespace ui {
+bool SliderFloat(const char* label, float* v, float lo, float hi, const char* fmt, ImGuiSliderFlags flags);
+}
 bool sliderDeg(const char* label, float* radians, float lo, float hi) {
     float deg = *radians * 57.29578f;
-    bool changed = ImGui::SliderFloat(label, &deg, lo, hi, "%.1f°");
+    bool changed = ui::SliderFloat(label, &deg, lo, hi, "%.1f°", 0);
     if (changed) *radians = deg / 57.29578f;
     return changed;
 }
 
+ImFont* g_headingFont = nullptr;  // semibold, for page titles
+
+ImU32 col32(const ImVec4& c, float alphaMul = 1.0f) { return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alphaMul)); }
+
+// Help text: shown when hovering the control it follows (no "(?)" clutter).
 void helpMarker(const char* text) {
-    ImGui::SameLine();
-    ImGui::TextDisabled("(?)");
-    if (ImGui::BeginItemTooltip()) {
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
         ImGui::TextUnformatted(text);
         ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
     }
 }
 
+// Section header: small caps-style label, faint rule.
 void sectionLabel(const char* text) {
-    ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.62f, 0.75f, 1.0f));
-    ImGui::SeparatorText(text);
+    ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.55f));
+    char upper[96];
+    size_t n = 0;
+    for (; text[n] && n + 1 < sizeof(upper); n++) upper[n] = (char)((text[n] >= 'a' && text[n] <= 'z') ? text[n] - 32 : text[n]);
+    upper[n] = 0;
+    ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 0.78f);
+    ImGui::PushStyleColor(ImGuiCol_Text, kSection);
+    ImGui::TextUnformatted(upper);
     ImGui::PopStyleColor();
+    ImGui::PopFont();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x;
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y - 2), ImVec2(p.x + w, p.y - 2), IM_COL32(255, 255, 255, 14));
+    ImGui::Dummy(ImVec2(0, 2));
 }
+
+// Segmented control: one rounded track, the selected segment filled with the accent.
+void segmented(const char* const* labels, int count, int* value) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFrameHeight();
+    float r = ImGui::GetStyle().FrameRounding;
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(ImGuiCol_FrameBg), r);
+    float sw = w / count;
+    for (int i = 0; i < count; i++) {
+        ImGui::PushID(i);
+        ImGui::SetCursorScreenPos(ImVec2(p.x + sw * i, p.y));
+        bool pressed = ImGui::InvisibleButton("##seg", ImVec2(sw, h));
+        bool hov = ImGui::IsItemHovered();
+        ImVec2 a(p.x + sw * i + 2, p.y + 2), b(p.x + sw * (i + 1) - 2, p.y + h - 2);
+        if (*value == i) dl->AddRectFilled(a, b, col32(kAccent), r - 1);
+        else if (hov) dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 14), r - 1);
+        ImVec2 ts = ImGui::CalcTextSize(labels[i], nullptr, true);
+        ImVec4 tc = *value == i ? ImVec4(1, 1, 1, 1) : ImGui::GetStyleColorVec4(hov ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+        dl->PushClipRect(a, b, true);
+        dl->AddText(ImVec2(p.x + sw * i + (sw - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), col32(tc), labels[i],
+                    ImGui::FindRenderedTextEnd(labels[i]));
+        dl->PopClipRect();
+        if (pressed) *value = i;
+        ImGui::PopID();
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h));
+    ImGui::Dummy(ImVec2(w, 0));
+}
+
+namespace ui {
+// Property rows: label on the left (muted), control filling the right column.
+float labelWidth() { return std::max(ImGui::GetContentRegionAvail().x * 0.40f, ImGui::GetFontSize() * 6.5f); }
+
+template <typename F>
+bool row(const char* label, F&& control) {
+    const char* end = ImGui::FindRenderedTextEnd(label);
+    if (end == label) {  // no visible label: full width (unless the caller set a width)
+        if (!(ImGui::GetCurrentContext()->NextItemData.HasFlags & ImGuiNextItemDataFlags_HasWidth)) ImGui::SetNextItemWidth(-FLT_MIN);
+        return control(label);
+    }
+    ImGui::PushID(label);
+    float lw = labelWidth();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float h = ImGui::GetFrameHeight();
+    ImVec4 tc = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    tc.w *= 0.72f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 ts = ImGui::CalcTextSize(label, end);
+    float ty = p.y + (h - ts.y) * 0.5f;
+    ImGui::PushStyleColor(ImGuiCol_Text, tc);
+    ImGui::RenderTextEllipsis(dl, ImVec2(p.x, ty), ImVec2(p.x + lw - 10, ty + ts.y), p.x + lw - 10, label, end, &ts);
+    ImGui::PopStyleColor();
+    ImGui::SetCursorScreenPos(ImVec2(p.x + lw, p.y));
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    bool r = control("##v");
+    ImGui::PopID();
+    return r;
+}
+
+float sliderFraction(float v, float lo, float hi, ImGuiSliderFlags flags) {
+    if (hi == lo) return 0.0f;
+    if ((flags & ImGuiSliderFlags_Logarithmic) && lo > 0.0f && hi > 0.0f && v > 0.0f)
+        return std::clamp(std::log(v / lo) / std::log(hi / lo), 0.0f, 1.0f);
+    return std::clamp((v - lo) / (hi - lo), 0.0f, 1.0f);
+}
+
+// Slider drawn as a filled bar (value text on top), like Blender / modern design tools.
+template <typename T>
+bool filledSlider(const char* id, ImGuiDataType type, T* v, T lo, T hi, const char* fmt, ImGuiSliderFlags flags) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->ChannelsSplit(2);
+    dl->ChannelsSetCurrent(1);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0, 0, 0, 0));
+    bool r = ImGui::SliderScalar(id, type, v, &lo, &hi, fmt, flags);
+    ImGui::PopStyleColor(5);
+    ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+    dl->ChannelsSetCurrent(0);
+    float rr = ImGui::GetStyle().FrameRounding;
+    dl->AddRectFilled(a, b, ImGui::GetColorU32(act ? ImGuiCol_FrameBgActive : hov ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), rr);
+    float t = sliderFraction((float)*v, (float)lo, (float)hi, flags);
+    if (t > 0.0f) {
+        float x = a.x + (b.x - a.x) * t;
+        dl->AddRectFilled(a, ImVec2(std::max(x, a.x + rr * 2.0f), b.y), col32(kAccent, act ? 0.55f : hov ? 0.45f : 0.36f), rr);
+    }
+    dl->ChannelsMerge();
+    return r;
+}
+
+bool SliderFloat(const char* label, float* v, float lo, float hi, const char* fmt, ImGuiSliderFlags flags) {
+    return row(label, [&](const char* id) { return filledSlider<float>(id, ImGuiDataType_Float, v, lo, hi, fmt, flags); });
+}
+bool SliderFloat(const char* label, float* v, float lo, float hi, const char* fmt = "%.3f") {
+    return SliderFloat(label, v, lo, hi, fmt, 0);
+}
+bool SliderInt(const char* label, int* v, int lo, int hi, const char* fmt = "%d", ImGuiSliderFlags flags = 0) {
+    return row(label, [&](const char* id) { return filledSlider<int>(id, ImGuiDataType_S32, v, lo, hi, fmt, flags); });
+}
+bool DragFloat(const char* label, float* v, float speed = 1.0f, float lo = 0.0f, float hi = 0.0f, const char* fmt = "%.3f",
+               ImGuiSliderFlags flags = 0) {
+    return row(label, [&](const char* id) { return ImGui::DragFloat(id, v, speed, lo, hi, fmt, flags); });
+}
+bool DragFloat3(const char* label, float* v, float speed = 1.0f, float lo = 0.0f, float hi = 0.0f, const char* fmt = "%.3f",
+                ImGuiSliderFlags flags = 0) {
+    return row(label, [&](const char* id) { return ImGui::DragFloat3(id, v, speed, lo, hi, fmt, flags); });
+}
+bool Combo(const char* label, int* current, const char* const items[], int count, int popupMax = -1) {
+    return row(label, [&](const char* id) { return ImGui::Combo(id, current, items, count, popupMax); });
+}
+bool InputText(const char* label, char* buf, size_t size) {
+    return row(label, [&](const char* id) { return ImGui::InputText(id, buf, size); });
+}
+// Colour: a wide swatch that opens a picker.
+bool ColorEdit3(const char* label, float* c, ImGuiColorEditFlags flags = 0) {
+    return row(label, [&](const char* id) {
+        bool changed = false;
+        ImVec4 col(c[0], c[1], c[2], 1.0f);
+        if (ImGui::ColorButton(id, col, ImGuiColorEditFlags_NoTooltip | (flags & ImGuiColorEditFlags_HDR),
+                               ImVec2(ImGui::GetContentRegionAvail().x, ImGui::GetFrameHeight())))
+            ImGui::OpenPopup("##picker");
+        if (ImGui::BeginPopup("##picker")) {
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13.0f);
+            changed = ImGui::ColorPicker3("##p", c, (flags & (ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float)) |
+                                                        ImGuiColorEditFlags_PickerHueWheel | ImGuiColorEditFlags_DisplayRGB);
+            ImGui::EndPopup();
+        }
+        return changed;
+    });
+}
+
+// Toggle switch row: label on the left, an animated switch on the right; the whole row is clickable.
+bool Checkbox(const char* label, bool* v) {
+    const char* end = ImGui::FindRenderedTextEnd(label);
+    ImGui::PushID(label);
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFrameHeight();
+    bool pressed = ImGui::InvisibleButton("##toggle", ImVec2(w, h));
+    if (pressed) *v = !*v;
+    bool hov = ImGui::IsItemHovered();
+    ImGuiStorage* st = ImGui::GetStateStorage();
+    ImGuiID key = ImGui::GetID("##anim");
+    float t = st->GetFloat(key, *v ? 1.0f : 0.0f);
+    t += (*v ? 1.0f : -1.0f) * ImGui::GetIO().DeltaTime * 9.0f;
+    t = std::clamp(t, 0.0f, 1.0f);
+    st->SetFloat(key, t);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hov) dl->AddRectFilled(ImVec2(p.x - 4, p.y), ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 8), 6.0f);
+    ImVec2 ts = ImGui::CalcTextSize(label, end);
+    dl->AddText(ImVec2(p.x, p.y + (h - ts.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), label, end);
+    float sh = h * 0.72f, sw2 = sh * 1.8f;
+    ImVec2 a(p.x + w - sw2 - 2, p.y + (h - sh) * 0.5f), b(a.x + sw2, a.y + sh);
+    ImVec4 off = ImGui::GetStyleColorVec4(ImGuiCol_FrameBgActive), on = kAccent;
+    ImVec4 track(off.x + (on.x - off.x) * t, off.y + (on.y - off.y) * t, off.z + (on.z - off.z) * t, 1.0f);
+    dl->AddRectFilled(a, b, col32(track), sh * 0.5f);
+    float kr = sh * 0.5f - 2.5f;
+    ImVec2 kc(a.x + sh * 0.5f + (sw2 - sh) * t, a.y + sh * 0.5f);
+    dl->AddCircleFilled(kc, kr, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.55f + 0.45f * t)), 20);
+    ImGui::PopID();
+    return pressed;
+}
+
+bool RadioButton(const char* label, bool active) { return ImGui::RadioButton(label, active); }
+}  // namespace ui
 
 // ------------------------------------------------------------------ viewport gizmo
 void drawGizmo(App& app, ImVec2 center, float radius) {
@@ -203,16 +404,6 @@ const CategoryInfo kCategories[CAT_COUNT] = {
     {0xE7FC, "Physics"}};
 int g_category = CAT_RENDER;
 
-void segmented(const char* const* labels, int count, int* value) {
-    float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * (count - 1)) / count;
-    for (int i = 0; i < count; i++) {
-        if (i) ImGui::SameLine();
-        bool on = *value == i;
-        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.42f, 0.80f, 1.0f));
-        if (ImGui::Button(labels[i], ImVec2(w, 0))) *value = i;
-        if (on) ImGui::PopStyleColor();
-    }
-}
 
 void renderPage(App& app) {
     RenderSettings& rs = app.settings;
@@ -229,22 +420,22 @@ void renderPage(App& app) {
     const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only",
                            "Shadow Cascades", "LOD Levels", "Indirect Light (GI)", "GI Voxels"};
     int mode = (int)rs.debugMode;
-    if (ImGui::Combo("Debug view", &mode, modes, IM_ARRAYSIZE(modes))) {
+    if (ui::Combo("Debug view", &mode, modes, IM_ARRAYSIZE(modes))) {
         rs.debugMode = (uint32_t)mode;
         app.renderer.resetHistory();
     }
     sectionLabel("Anti-aliasing & upscaling");
-    ImGui::Checkbox("Temporal anti-aliasing", &rs.taa);
+    ui::Checkbox("Temporal anti-aliasing", &rs.taa);
     ImGui::BeginDisabled(!rs.taa);
     const char* ups[] = {"Native (TAA)", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2x)", "Ultra Performance (3x)"};
     int um = (int)rs.upscaleMode;
-    if (ImGui::Combo("Upscaling", &um, ups, IM_ARRAYSIZE(ups))) rs.upscaleMode = (uint32_t)um;
+    if (ui::Combo("Upscaling", &um, ups, IM_ARRAYSIZE(ups))) rs.upscaleMode = (uint32_t)um;
     ImGui::EndDisabled();
     helpMarker("Temporal upscaling (FSR 2-style): the scene is rendered at a lower resolution and rebuilt at full "
                "resolution from the jittered samples of several frames. Big speed-up; Quality is close to native.");
     if (rs.taa && rs.upscaleMode > 0)
         ImGui::TextDisabled("Rendering at %u x %u", app.renderer.renderExtent.width, app.renderer.renderExtent.height);
-    ImGui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f");
+    ui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f", 0);
     sectionLabel("Settings");
     if (ImGui::Button("Save settings")) {
         saveSettings(app, "blender_rt_settings.ini");
@@ -262,19 +453,19 @@ void renderPage(App& app) {
 void cameraPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Projection");
-    bool persp = !app.camera.ortho;
-    if (ImGui::RadioButton("Perspective", persp)) app.camera.ortho = false;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Orthographic", !persp)) app.camera.ortho = true;
+    const char* proj[] = {"Perspective", "Orthographic"};
+    int pj = app.camera.ortho ? 1 : 0;
+    segmented(proj, 2, &pj);
+    app.camera.ortho = pj == 1;
     sliderDeg("Field of View", &app.camera.fovY, 10.0f, 120.0f);
     sectionLabel("Navigation");
-    if (ImGui::Checkbox("Follow Blender camera", &app.followBlender)) app.renderer.resetHistory();
+    if (ui::Checkbox("Follow Blender camera", &app.followBlender)) app.renderer.resetHistory();
     helpMarker("Mirror Blender's 3D viewport (or scene camera). Navigating here turns it off; Numpad 0 turns it back on.");
-    ImGui::Checkbox("Auto perspective", &app.camera.autoPerspective);
+    ui::Checkbox("Auto perspective", &app.camera.autoPerspective);
     helpMarker("Like Blender: axis views switch to orthographic, orbiting switches back.");
-    ImGui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
+    ui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
     helpMarker("Alt + Left mouse = orbit (Shift = pan, Ctrl = zoom). For laptops/trackpads.");
-    ImGui::Checkbox("Emulate numpad", &app.emulateNumpad);
+    ui::Checkbox("Emulate numpad", &app.emulateNumpad);
     helpMarker("Top-row number keys act as the numpad (1/3/7 views, 5 ortho, 0 camera...).");
     if (ImGui::Button("Frame All")) app.frameAll();
     ImGui::SameLine();
@@ -286,23 +477,23 @@ void cameraPage(App& app) {
 
     sectionLabel("Depth of field");
     bool blenderDof = rs.dofFromBlender && app.followBlender && app.hasBlenderCamera && app.blenderHasDof;
-    ImGui::Checkbox("Enabled##dof", &rs.dof);
-    ImGui::Checkbox("Use Blender camera DOF", &rs.dofFromBlender);
+    ui::Checkbox("Enabled##dof", &rs.dof);
+    ui::Checkbox("Use Blender camera DOF", &rs.dofFromBlender);
     helpMarker("When you look through a Blender camera that has Depth of Field enabled, its focus distance, f-stop and lens are used.");
     if (blenderDof) ImGui::TextColored(kAccent, "Blender camera: f/%.1f, focus %.2f m", app.blenderDof[1], app.blenderDof[0]);
     ImGui::BeginDisabled(blenderDof);
-    ImGui::Checkbox("Auto focus (screen centre)", &rs.dofAutoFocus);
+    ui::Checkbox("Auto focus (screen centre)", &rs.dofAutoFocus);
     ImGui::BeginDisabled(rs.dofAutoFocus);
-    ImGui::SliderFloat("Focus distance", &rs.dofFocusDistance, 0.1f, 500.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
+    ui::SliderFloat("Focus distance", &rs.dofFocusDistance, 0.1f, 500.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
     ImGui::EndDisabled();
-    ImGui::SliderFloat("F-stop", &rs.dofFStop, 0.7f, 22.0f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
+    ui::SliderFloat("F-stop", &rs.dofFStop, 0.7f, 22.0f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
     ImGui::EndDisabled();
-    ImGui::SliderFloat("Max blur radius", &rs.dofMaxRadius, 4.0f, 48.0f, "%.0f px");
+    ui::SliderFloat("Max blur radius", &rs.dofMaxRadius, 4.0f, 48.0f, "%.0f px");
 
     sectionLabel("Motion blur");
-    ImGui::Checkbox("Enabled##mb", &rs.motionBlur);
+    ui::Checkbox("Enabled##mb", &rs.motionBlur);
     ImGui::BeginDisabled(!rs.motionBlur);
-    ImGui::SliderFloat("Shutter", &rs.motionBlurShutter, 0.05f, 1.0f, "%.2f frames");
+    ui::SliderFloat("Shutter", &rs.motionBlurShutter, 0.05f, 1.0f, "%.2f frames");
     helpMarker("0.5 = 180 degree shutter (film look).");
     ImGui::EndDisabled();
 }
@@ -311,111 +502,111 @@ void lightPage(App& app) {
     RenderSettings& rs = app.settings;
     bool blenderLit = app.bridge.connected() && app.blenderHasLighting;
     sectionLabel("Sun");
-    if (blenderLit) ImGui::Checkbox("Use Blender sun, lights & world", &app.useBlenderLighting);
+    if (blenderLit) ui::Checkbox("Use Blender sun, lights & world", &app.useBlenderLighting);
     bool manual = !(blenderLit && app.useBlenderLighting);
     ImGui::BeginDisabled(!manual);
-    ImGui::SliderFloat("Azimuth", &app.sunAzimuth, -180.0f, 180.0f, "%.0f°");
-    ImGui::SliderFloat("Elevation", &app.sunElevation, -10.0f, 90.0f, "%.1f°");
-    ImGui::SliderFloat("Angle", &app.sunAngleDeg, 0.0f, 20.0f, "%.2f°");
+    ui::SliderFloat("Azimuth", &app.sunAzimuth, -180.0f, 180.0f, "%.0f°");
+    ui::SliderFloat("Elevation", &app.sunElevation, -10.0f, 90.0f, "%.1f°");
+    ui::SliderFloat("Angle", &app.sunAngleDeg, 0.0f, 20.0f, "%.2f°");
     helpMarker("Apparent size of the sun (Blender's Sun Angle): larger = softer shadows. The real sun is 0.53°.");
-    ImGui::SliderFloat("Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
-    ImGui::ColorEdit3("Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
+    ui::SliderFloat("Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
+    ui::ColorEdit3("Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
     ImGui::EndDisabled();
     if (blenderLit && app.useBlenderLighting) {
         ImGui::TextDisabled("%zu lights, %zu fog volumes from Blender", app.blenderLighting.lights.size(),
                             app.blenderLighting.fogs.size());
-        ImGui::Checkbox("Emissive surfaces as lights", &rs.emitterLights);
+        ui::Checkbox("Emissive surfaces as lights", &rs.emitterLights);
         helpMarker("Bright, flat emissive surfaces (light panels, strips) are shaded as exact rectangle lights (LTC) "
                    "with soft shadows instead of through the GI: no noise, no leaks. Costs more with many of them.");
         if (!app.emitterLights.empty()) ImGui::TextDisabled("%zu emissive rectangles", app.emitterLights.size());
     }
     sectionLabel("Sky & world");
     if (blenderLit && app.useBlenderLighting) {
-        ImGui::Checkbox("Override Blender world", &rs.overrideBlenderWorld);
+        ui::Checkbox("Override Blender world", &rs.overrideBlenderWorld);
         helpMarker("Use the procedural sky instead of Blender's world colour / HDRI.");
     }
-    ImGui::Checkbox("Procedural sky", &rs.proceduralSky);
+    ui::Checkbox("Procedural sky", &rs.proceduralSky);
     helpMarker("Physically based atmosphere (Rayleigh + Mie).");
-    if (rs.proceduralSky) ImGui::SliderFloat("Sky strength", &rs.skyIntensity, 0.0f, 4.0f, "%.2f");
-    else if (manual) ImGui::ColorEdit3("World color", &app.worldColor.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
-    ImGui::SliderFloat("Environment light", &rs.iblIntensity, 0.0f, 4.0f, "%.2f");
+    if (rs.proceduralSky) ui::SliderFloat("Sky strength", &rs.skyIntensity, 0.0f, 4.0f, "%.2f");
+    else if (manual) ui::ColorEdit3("World color", &app.worldColor.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+    ui::SliderFloat("Environment light", &rs.iblIntensity, 0.0f, 4.0f, "%.2f");
     if (app.currentLighting().hdriTexture >= 0) ImGui::TextColored(kAccent, "World: Blender HDRI");
 }
 
 void giPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Global illumination");
-    ImGui::Checkbox("Bounce light (voxel GI)", &rs.gi);
+    ui::Checkbox("Bounce light (voxel GI)", &rs.gi);
     helpMarker("Light bounces between surfaces (colour bleeding) and enclosed areas get darker. No noise, no flicker.");
-    ImGui::Checkbox("Scene reflections (glossy)", &rs.giSpecular);
-    ImGui::Checkbox("Traced reflections", &rs.ssr);
+    ui::Checkbox("Scene reflections (glossy)", &rs.giSpecular);
+    ui::Checkbox("Traced reflections", &rs.ssr);
     helpMarker("Lumen-style reflections: rays sampled from each surface's roughness (GGX), traced on screen, then in "
                "the voxel scene, then the sky; shared between pixels and accumulated over frames. Needs TAA.");
     ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
-    ImGui::SliderFloat("Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
-    ImGui::Checkbox("Screen traces", &rs.screenGI);
+    ui::SliderFloat("Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
+    ui::Checkbox("Screen traces", &rs.screenGI);
     helpMarker("Lumen-style: GI rays first trace the screen (exact contact bounce and occlusion, no light through "
                "walls you can see), then continue in the voxel volume. Needs TAA.");
-    ImGui::Checkbox("Multi-bounce", &rs.giMultiBounce);
+    ui::Checkbox("Multi-bounce", &rs.giMultiBounce);
     helpMarker("Bounced light lights the scene again (infinite bounces, built up over a few frames). Brighter, more natural interiors.");
-    ImGui::SliderFloat("Coverage", &rs.giRange, 32.0f, 2048.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    ui::SliderFloat("Coverage", &rs.giRange, 32.0f, 2048.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
     helpMarker("Size of the largest of the 4 nested GI volumes around the camera. The finest one is 1/8 of it "
                "(voxel = coverage / 1024): smaller coverage = finer detail near you.");
     ImGui::TextDisabled("Finest voxel: %.0f cm", rs.giRange / 8.0f / 128.0f * 100.0f);
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!rs.ssr);
-    ImGui::SliderFloat("Max roughness to trace", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
+    ui::SliderFloat("Max roughness to trace", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
     helpMarker("Surfaces rougher than this use a cheaper blurred voxel reflection (Unreal Lumen default: 0.4).");
     ImGui::EndDisabled();
     sectionLabel("Ambient occlusion");
-    ImGui::Checkbox("Enabled##ao", &rs.ao);
+    ui::Checkbox("Enabled##ao", &rs.ao);
     ImGui::BeginDisabled(!rs.ao);
-    ImGui::SliderFloat("Radius", &rs.aoRadius, 0.05f, 5.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
-    ImGui::SliderFloat("Strength", &rs.aoStrength, 0.0f, 3.0f, "%.2f");
+    ui::SliderFloat("Radius", &rs.aoRadius, 0.05f, 5.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
+    ui::SliderFloat("Strength", &rs.aoStrength, 0.0f, 3.0f, "%.2f");
     ImGui::EndDisabled();
 }
 
 void shadowsPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Lights");
-    ImGui::Checkbox("Point / spot / area shadows", &rs.localShadows);
-    ImGui::Checkbox("Soft shadows (light size)", &rs.softShadows);
+    ui::Checkbox("Point / spot / area shadows", &rs.localShadows);
+    ui::Checkbox("Soft shadows (light size)", &rs.softShadows);
     helpMarker("Contact-hardening penumbrae sized by the light: Blender's Sun Angle and each light's Radius / Size. "
                "Sharp where objects touch, softer further away (like Unreal's shadow-map ray tracing).");
-    ImGui::Checkbox("Contact shadows", &rs.contactShadows);
+    ui::Checkbox("Contact shadows", &rs.contactShadows);
     helpMarker("Short screen-space rays towards each light add the fine contact detail shadow maps cannot resolve.");
     sectionLabel("Sun");
-    ImGui::Checkbox("Sun shadows", &rs.shadows);
+    ui::Checkbox("Sun shadows", &rs.shadows);
     ImGui::BeginDisabled(!rs.shadows);
     const char* res[] = {"1024", "2048", "4096"};
     int ri = rs.shadowResolution >= 4096 ? 2 : rs.shadowResolution >= 2048 ? 1 : 0;
     segmented(res, 3, &ri);
     rs.shadowResolution = 1024u << ri;
-    ImGui::SliderFloat("Distance", &rs.shadowDistance, 10.0f, 1000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-    ImGui::SliderFloat("Softness", &rs.shadowSoftness, 0.5f, 4.0f, "%.2f");
+    ui::SliderFloat("Distance", &rs.shadowDistance, 10.0f, 1000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    ui::SliderFloat("Softness", &rs.shadowSoftness, 0.5f, 4.0f, "%.2f");
     helpMarker("Minimum blur of shadow edges (anti-aliasing). The real penumbra comes from the light size.");
-    ImGui::SliderFloat("Cascade split", &rs.cascadeLambda, 0.0f, 1.0f, "%.2f");
+    ui::SliderFloat("Cascade split", &rs.cascadeLambda, 0.0f, 1.0f, "%.2f");
     ImGui::EndDisabled();
     sectionLabel("Bias & optimisation");
-    ImGui::SliderFloat("Normal bias", &rs.shadowBias, 0.0f, 4.0f, "%.2f");
-    ImGui::SliderFloat("Slope bias", &rs.shadowSlopeBias, 0.0f, 6.0f, "%.2f");
-    ImGui::Checkbox("Cull caster backfaces", &rs.shadowSingleSided);
+    ui::SliderFloat("Normal bias", &rs.shadowBias, 0.0f, 4.0f, "%.2f");
+    ui::SliderFloat("Slope bias", &rs.shadowSlopeBias, 0.0f, 6.0f, "%.2f");
+    ui::Checkbox("Cull caster backfaces", &rs.shadowSingleSided);
     helpMarker("Faster. Correct for closed meshes; turn off if thin open surfaces let light through.");
-    ImGui::Checkbox("Cache far cascades", &rs.shadowCache);
+    ui::Checkbox("Cache far cascades", &rs.shadowCache);
 }
 
 void fogPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Volumetric fog");
-    ImGui::Checkbox("Enabled##fog", &rs.fog);
+    ui::Checkbox("Enabled##fog", &rs.fog);
     helpMarker("Froxel fog lit by the sun, all lights and GI, with shadows (light beams). Uses Blender Principled Volume boxes or the manual fog.");
     ImGui::BeginDisabled(!rs.fog);
-    ImGui::SliderFloat("Density scale", &rs.fogDensityScale, 0.0f, 5.0f, "%.2f");
-    ImGui::SliderFloat("Distance", &rs.fogDistance, 20.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-    ImGui::Checkbox("Manual fog", &rs.manualFog);
+    ui::SliderFloat("Density scale", &rs.fogDensityScale, 0.0f, 5.0f, "%.2f");
+    ui::SliderFloat("Distance", &rs.fogDistance, 20.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    ui::Checkbox("Manual fog", &rs.manualFog);
     ImGui::BeginDisabled(!rs.manualFog);
-    ImGui::SliderFloat("Density", &rs.manualFogDensity, 0.0001f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
-    ImGui::ColorEdit3("Color##fog", &rs.manualFogColor.x, ImGuiColorEditFlags_Float);
+    ui::SliderFloat("Density", &rs.manualFogDensity, 0.0001f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+    ui::ColorEdit3("Color##fog", &rs.manualFogColor.x, ImGuiColorEditFlags_Float);
     ImGui::EndDisabled();
     ImGui::EndDisabled();
 }
@@ -423,29 +614,29 @@ void fogPage(App& app) {
 void effectsPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Exposure");
-    ImGui::Checkbox("Auto exposure (eye adaptation)", &rs.autoExposure);
+    ui::Checkbox("Auto exposure (eye adaptation)", &rs.autoExposure);
     if (rs.autoExposure) {
-        ImGui::SliderFloat("Compensation", &rs.exposureCompensation, -5.0f, 5.0f, "%+.2f EV");
-        ImGui::SliderFloat("Min EV", &rs.aeMinEV, -12.0f, 0.0f, "%.1f");
-        ImGui::SliderFloat("Max EV", &rs.aeMaxEV, 0.0f, 16.0f, "%.1f");
-        ImGui::SliderFloat("Adapt to bright", &rs.aeSpeedUp, 0.2f, 10.0f, "%.1f");
-        ImGui::SliderFloat("Adapt to dark", &rs.aeSpeedDown, 0.2f, 10.0f, "%.1f");
+        ui::SliderFloat("Compensation", &rs.exposureCompensation, -5.0f, 5.0f, "%+.2f EV");
+        ui::SliderFloat("Min EV", &rs.aeMinEV, -12.0f, 0.0f, "%.1f");
+        ui::SliderFloat("Max EV", &rs.aeMaxEV, 0.0f, 16.0f, "%.1f");
+        ui::SliderFloat("Adapt to bright", &rs.aeSpeedUp, 0.2f, 10.0f, "%.1f");
+        ui::SliderFloat("Adapt to dark", &rs.aeSpeedDown, 0.2f, 10.0f, "%.1f");
         ImGui::TextDisabled("Current exposure: %+.2f EV", app.renderer.currentEV);
     }
     ImGui::BeginDisabled(rs.useBlenderColor && app.blenderHasView && app.bridge.connected());
-    ImGui::SliderFloat("Exposure", &rs.exposure, -10.0f, 10.0f, "%+.2f EV");
+    ui::SliderFloat("Exposure", &rs.exposure, -10.0f, 10.0f, "%+.2f EV");
     ImGui::EndDisabled();
     sectionLabel("Bloom");
-    ImGui::Checkbox("Enabled##bloom", &rs.bloom);
+    ui::Checkbox("Enabled##bloom", &rs.bloom);
     ImGui::BeginDisabled(!rs.bloom);
-    ImGui::SliderFloat("Intensity", &rs.bloomIntensity, 0.0f, 0.4f, "%.3f");
-    ImGui::ColorEdit3("Tint", &rs.bloomTint.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
-    ImGui::SliderFloat("Lens dirt", &rs.lensDirt, 0.0f, 4.0f, "%.2f");
+    ui::SliderFloat("Intensity", &rs.bloomIntensity, 0.0f, 0.4f, "%.3f");
+    ui::ColorEdit3("Tint", &rs.bloomTint.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+    ui::SliderFloat("Lens dirt", &rs.lensDirt, 0.0f, 4.0f, "%.2f");
     ImGui::EndDisabled();
     sectionLabel("Lens");
-    ImGui::SliderFloat("Vignette", &rs.vignette, 0.0f, 1.0f, "%.2f");
-    ImGui::SliderFloat("Chromatic aberration", &rs.chromaticAberration, 0.0f, 2.0f, "%.2f");
-    ImGui::SliderFloat("Film grain", &rs.filmGrain, 0.0f, 1.0f, "%.2f");
+    ui::SliderFloat("Vignette", &rs.vignette, 0.0f, 1.0f, "%.2f");
+    ui::SliderFloat("Chromatic aberration", &rs.chromaticAberration, 0.0f, 2.0f, "%.2f");
+    ui::SliderFloat("Film grain", &rs.filmGrain, 0.0f, 1.0f, "%.2f");
     helpMarker("Animated grain is intentional noise; leave at 0 for a perfectly stable image.");
 }
 
@@ -453,30 +644,30 @@ void colorPage(App& app) {
     RenderSettings& rs = app.settings;
     bool blender = app.blenderHasView && app.bridge.connected();
     sectionLabel("Color management");
-    if (blender) ImGui::Checkbox("Use Blender color management", &rs.useBlenderColor);
+    if (blender) ui::Checkbox("Use Blender color management", &rs.useBlenderColor);
     ImGui::BeginDisabled(blender && rs.useBlenderColor);
     const char* vts[] = {"AgX", "Filmic", "Standard", "Khronos PBR Neutral"};
     int vt = (int)rs.viewTransform;
-    if (ImGui::Combo("View transform", &vt, vts, 4)) rs.viewTransform = (uint32_t)vt;
+    if (ui::Combo("View transform", &vt, vts, 4)) rs.viewTransform = (uint32_t)vt;
     const char* looks[] = {"None", "Punchy", "Golden", "Greyscale", "Very High Contrast", "High Contrast",
                            "Medium High Contrast", "Medium Low Contrast", "Low Contrast", "Very Low Contrast"};
     int lk = (int)rs.look;
     ImGui::BeginDisabled(rs.viewTransform != 0);
-    if (ImGui::Combo("Look", &lk, looks, IM_ARRAYSIZE(looks))) rs.look = (uint32_t)lk;
+    if (ui::Combo("Look", &lk, looks, IM_ARRAYSIZE(looks))) rs.look = (uint32_t)lk;
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     sectionLabel("White balance");
-    ImGui::SliderFloat("Temperature", &rs.temperature, -100.0f, 100.0f, "%.0f");
-    ImGui::SliderFloat("Tint", &rs.tint, -100.0f, 100.0f, "%.0f");
+    ui::SliderFloat("Temperature", &rs.temperature, -100.0f, 100.0f, "%.0f");
+    ui::SliderFloat("Tint", &rs.tint, -100.0f, 100.0f, "%.0f");
     sectionLabel("Grading");
-    ImGui::SliderFloat("Contrast", &rs.contrast, 0.5f, 2.0f, "%.2f");
-    ImGui::SliderFloat("Saturation", &rs.saturation, 0.0f, 2.0f, "%.2f");
-    ImGui::ColorEdit3("Lift", &rs.lift.x, ImGuiColorEditFlags_Float);
-    ImGui::SliderFloat("Lift amount", &rs.lift.w, -0.2f, 0.2f, "%.3f");
-    ImGui::ColorEdit3("Gamma", &rs.gammaGrade.x, ImGuiColorEditFlags_Float);
-    ImGui::SliderFloat("Gamma amount", &rs.gammaGrade.w, 0.5f, 2.0f, "%.2f");
-    ImGui::ColorEdit3("Gain", &rs.gain.x, ImGuiColorEditFlags_Float);
-    ImGui::SliderFloat("Gain amount", &rs.gain.w, 0.5f, 2.0f, "%.2f");
+    ui::SliderFloat("Contrast", &rs.contrast, 0.5f, 2.0f, "%.2f");
+    ui::SliderFloat("Saturation", &rs.saturation, 0.0f, 2.0f, "%.2f");
+    ui::ColorEdit3("Lift", &rs.lift.x, ImGuiColorEditFlags_Float);
+    ui::SliderFloat("Lift amount", &rs.lift.w, -0.2f, 0.2f, "%.3f");
+    ui::ColorEdit3("Gamma", &rs.gammaGrade.x, ImGuiColorEditFlags_Float);
+    ui::SliderFloat("Gamma amount", &rs.gammaGrade.w, 0.5f, 2.0f, "%.2f");
+    ui::ColorEdit3("Gain", &rs.gain.x, ImGuiColorEditFlags_Float);
+    ui::SliderFloat("Gain amount", &rs.gain.w, 0.5f, 2.0f, "%.2f");
     if (ImGui::Button("Reset grading")) {
         RenderSettings d;
         rs.temperature = d.temperature; rs.tint = d.tint; rs.contrast = d.contrast; rs.saturation = d.saturation;
@@ -487,12 +678,12 @@ void colorPage(App& app) {
 void geometryPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Nanite-style geometry");
-    ImGui::Checkbox("Cluster LOD", &rs.lod);
+    ui::Checkbox("Cluster LOD", &rs.lod);
     helpMarker("Far geometry automatically uses coarser clusters with the error kept under the pixel threshold.");
     ImGui::BeginDisabled(!rs.lod);
-    ImGui::SliderFloat("Max error", &rs.lodPixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
+    ui::SliderFloat("Max error", &rs.lodPixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
     ImGui::EndDisabled();
-    ImGui::Checkbox("Occlusion culling (Hi-Z)", &rs.occlusionCulling);
+    ui::Checkbox("Occlusion culling (Hi-Z)", &rs.occlusionCulling);
     ImGui::Text("%.2f M clusters, %.2f M triangles", app.scene.totalClusters() / 1e6, app.scene.totalTriangles() / 1e6);
 }
 
@@ -519,7 +710,7 @@ void scenePage(App& app) {
     ImGui::Text("%zu textures   %.0f MB", app.textures.count(), app.textures.bytes() / 1048576.0);
     if (app.scene.pendingBuilds() > 0) ImGui::TextColored(kAccent, "Building %d meshes...", app.scene.pendingBuilds());
     sectionLabel("Test scene");
-    ImGui::SliderInt("Grid", &app.testGrid, 1, 64);
+    ui::SliderInt("Grid", &app.testGrid, 1, 64);
     if (ImGui::Button("Load test scene")) app.requestTestScene = true;
     ImGui::SameLine();
     if (ImGui::Button("Clear")) app.requestClearScene = true;
@@ -537,7 +728,7 @@ void perfPage(App& app) {
         app.opt.present = modes[cur];
         app.swapchainDirty = true;
     }
-    ImGui::Checkbox("Freeze culling", &rs.freezeCulling);
+    ui::Checkbox("Freeze culling", &rs.freezeCulling);
     helpMarker("Keeps the current culling result; fly around to see what is not drawn.");
     sectionLabel("GPU time per pass");
     ImGui::Text("%.2f ms total   (%.0f fps)", app.renderer.gpuMs, app.fps);
@@ -560,7 +751,42 @@ void perfPage(App& app) {
 void simButtons(App& app, bool compact) {
     PhysicsWorld& w = app.physics;
     SimState st = w.state();
-    ImVec2 sz = compact ? ImVec2(0, 0) : ImVec2((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3) / 4, 0);
+    if (compact) {  // toolbar in the menu bar: flat icon buttons in a pill
+        float bh = ImGui::GetWindowHeight(), bw2 = bh * 1.3f;
+        ImVec2 p(ImGui::GetCursorScreenPos().x, ImGui::GetWindowPos().y);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw2 * 4, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
+        struct B { uint32_t ic; const char* tip; bool on; ImVec4 col; int action; } bs[4] = {
+            {0xE768, "Play (P)", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
+            {0xE769, "Pause (P)", st == SimState::Paused, ImVec4(1.0f, 0.78f, 0.30f, 1), 1},
+            {0xE893, "Step one frame", false, ImVec4(), 2},
+            {0xE71A, "Stop and reset (Esc)", false, ImVec4(), 3}};
+        for (int i = 0; i < 4; i++) {
+            ImGui::PushID(i);
+            ImVec2 a(p.x + bw2 * i, p.y);
+            ImGui::SetCursorScreenPos(a);
+            bool pressed = ImGui::InvisibleButton("##tb", ImVec2(bw2, bh));
+            bool hov = ImGui::IsItemHovered();
+            if (bs[i].on) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw2 - 2, a.y + bh - 5), col32(bs[i].col, 0.18f), bh);
+            else if (hov) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw2 - 2, a.y + bh - 5), IM_COL32(255, 255, 255, 18), bh);
+            std::string t = icon(bs[i].ic);
+            ImVec2 ts = ImGui::CalcTextSize(t.c_str());
+            ImVec4 tc = bs[i].on ? bs[i].col : hov ? ImVec4(1, 1, 1, 1) : ImVec4(0.72f, 0.75f, 0.82f, 1);
+            dl->AddText(ImVec2(a.x + (bw2 - ts.x) * 0.5f, a.y + (bh - ts.y) * 0.5f - 2), col32(tc), t.c_str());
+            if (hov) ImGui::SetTooltip("%s", bs[i].tip);
+            if (pressed) {
+                if (bs[i].action == 0) physapp::play(app);
+                else if (bs[i].action == 1) physapp::pause(app);
+                else if (bs[i].action == 2) physapp::stepFrame(app);
+                else physapp::stop(app);
+            }
+            ImGui::PopID();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p.x + bw2 * 4 + 8, ImGui::GetCursorScreenPos().y));
+        return;
+    }
+    ImVec2 sz = compact ? ImVec2(ImGui::GetFrameHeight() * 1.35f, ImGui::GetFrameHeight() - 4)
+                        : ImVec2((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3) / 4, ImGui::GetFrameHeight() * 1.15f);
     auto button = [&](uint32_t ic, const char* label, const char* tip, bool on, ImVec4 col) {
         std::string t = icon(ic) + (compact ? std::string("##") + label : std::string(" ") + label);
         if (on) ImGui::PushStyleColor(ImGuiCol_Button, col);
@@ -600,7 +826,7 @@ void physicsPage(App& app) {
     if (ImGui::Button("Box pyramid")) physapp::addStack(app, stackRows);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
-    ImGui::SliderInt("##rows", &stackRows, 2, 12, "%d rows");
+    ui::SliderInt("##rows", &stackRows, 2, 12, "%d rows");
     ImGui::SameLine();
     if (ImGui::Button("Clear all")) {
         w.clear();
@@ -629,10 +855,10 @@ void physicsPage(App& app) {
         sectionLabel("Selected");
         char name[64];
         snprintf(name, sizeof(name), "%s", o->name.c_str());
-        if (ImGui::InputText("Name", name, sizeof(name))) o->name = name;
+        if (ui::InputText("Name", name, sizeof(name))) o->name = name;
         int shape = (int)o->shape;
         const char* sn[] = {"Box", "Sphere", "Capsule", "Cylinder"};
-        if (ImGui::Combo("Shape", &shape, sn, 4)) {
+        if (ui::Combo("Shape", &shape, sn, 4)) {
             o->shape = (ShapeType)shape;
             changed = true;
         }
@@ -647,66 +873,66 @@ void physicsPage(App& app) {
         helpMarker("Dynamic: moved by gravity, forces and collisions.  Static: never moves.  Kinematic: moved only by "
                    "you (drag it during Play) and pushes everything with unlimited strength.");
         switch (o->shape) {
-            case ShapeType::Box: changed |= ImGui::DragFloat3("Half size", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
-            case ShapeType::Sphere: changed |= ImGui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
+            case ShapeType::Box: changed |= ui::DragFloat3("Half size", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
+            case ShapeType::Sphere: changed |= ui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
             default:
-                changed |= ImGui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m");
-                changed |= ImGui::DragFloat("Half length", &o->size.z, 0.01f, 0.01f, 50.0f, "%.3f m");
+                changed |= ui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m");
+                changed |= ui::DragFloat("Half length", &o->size.z, 0.01f, 0.01f, 50.0f, "%.3f m");
                 break;
         }
-        changed |= ImGui::DragFloat3("Position", &o->position.x, 0.01f, -1e4f, 1e4f, "%.2f");
+        changed |= ui::DragFloat3("Position", &o->position.x, 0.01f, -1e4f, 1e4f, "%.2f");
         glm::vec3 e = glm::degrees(glm::eulerAngles(o->rotation));
-        if (ImGui::DragFloat3("Rotation", &e.x, 0.5f, -360.0f, 360.0f, "%.1f°")) {
+        if (ui::DragFloat3("Rotation", &e.x, 0.5f, -360.0f, 360.0f, "%.1f°")) {
             o->rotation = glm::quat(glm::radians(e));
             changed = true;
         }
         if (w.simulating()) ImGui::TextDisabled("Position / rotation edits apply on Stop.");
         if (o->type == BodyType::Dynamic) {
-            changed |= ImGui::DragFloat("Mass", &o->mass, 0.05f, 0.01f, 10000.0f, "%.2f kg", ImGuiSliderFlags_Logarithmic);
-            changed |= ImGui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
-            changed |= ImGui::SliderFloat("Damping", &o->damping, 0.0f, 2.0f, "%.3f");
+            changed |= ui::DragFloat("Mass", &o->mass, 0.05f, 0.01f, 10000.0f, "%.2f kg", ImGuiSliderFlags_Logarithmic);
+            changed |= ui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
+            changed |= ui::SliderFloat("Damping", &o->damping, 0.0f, 2.0f, "%.3f");
         }
-        changed |= ImGui::SliderFloat("Friction", &o->friction, 0.0f, 2.0f, "%.2f");
-        changed |= ImGui::SliderFloat("Bounciness", &o->bounciness, 0.0f, 1.0f, "%.2f");
-        changed |= ImGui::Checkbox("Collisions", &o->collide);
-        ImGui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
-        ImGui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
+        changed |= ui::SliderFloat("Friction", &o->friction, 0.0f, 2.0f, "%.2f");
+        changed |= ui::SliderFloat("Bounciness", &o->bounciness, 0.0f, 1.0f, "%.2f");
+        changed |= ui::Checkbox("Collisions", &o->collide);
+        ui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
+        ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
+        ui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
         if (ImGui::Button("Duplicate  (Shift+D)")) physapp::duplicateSelected(app);
         ImGui::SameLine();
         if (ImGui::Button("Delete  (Del)")) physapp::deleteSelected(app);
     }
 
     sectionLabel("World");
-    changed |= ImGui::DragFloat3("Gravity", &ps.gravity.x, 0.05f, -100.0f, 100.0f, "%.2f");
-    ImGui::SliderFloat("Time scale", &ps.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+    changed |= ui::DragFloat3("Gravity", &ps.gravity.x, 0.05f, -100.0f, 100.0f, "%.2f");
+    ui::SliderFloat("Time scale", &ps.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
     float hz = 1.0f / ps.timestep;
-    if (ImGui::SliderFloat("Solver rate", &hz, 100.0f, 2000.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic)) {
+    if (ui::SliderFloat("Solver rate", &hz, 100.0f, 2000.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic)) {
         ps.timestep = 1.0f / hz;
         changed = true;
     }
-    changed |= ImGui::SliderInt("Iterations", &ps.iterations, 4, 200);
-    changed |= ImGui::Checkbox("Ground plane", &ps.ground);
+    changed |= ui::SliderInt("Iterations", &ps.iterations, 4, 200);
+    changed |= ui::Checkbox("Ground plane", &ps.ground);
     if (ps.ground) {
         ImGui::SameLine();
-        ImGui::Checkbox("Visible", &ps.showGround);
-        changed |= ImGui::DragFloat("Ground height", &ps.groundHeight, 0.01f, -1000.0f, 1000.0f, "%.2f m");
-        changed |= ImGui::SliderFloat("Ground friction", &ps.groundFriction, 0.0f, 2.0f, "%.2f");
+        ui::Checkbox("Visible", &ps.showGround);
+        changed |= ui::DragFloat("Ground height", &ps.groundHeight, 0.01f, -1000.0f, 1000.0f, "%.2f m");
+        changed |= ui::SliderFloat("Ground friction", &ps.groundFriction, 0.0f, 2.0f, "%.2f");
     }
 
     sectionLabel("Player");
-    ImGui::Checkbox("Walk during Play", &ps.walker);
+    ui::Checkbox("Walk during Play", &ps.walker);
     helpMarker("Play puts you in the scene as a capsule body: arrows / WASD walk, Shift runs, Space jumps, right or "
                "middle mouse drag looks around, left mouse grabs objects, the wheel pushes / pulls them. Esc stops.");
     if (ps.walker) {
-        changed |= ImGui::SliderFloat("Height", &ps.walkerHeight, 0.5f, 3.0f, "%.2f m");
-        changed |= ImGui::SliderFloat("Radius", &ps.walkerRadius, 0.1f, 0.8f, "%.2f m");
-        changed |= ImGui::SliderFloat("Body mass", &ps.walkerMass, 10.0f, 300.0f, "%.0f kg");
-        ImGui::SliderFloat("Walk speed", &ps.walkSpeed, 0.5f, 12.0f, "%.1f m/s");
-        ImGui::SliderFloat("Jump speed", &ps.jumpSpeed, 0.0f, 12.0f, "%.1f m/s");
-        ImGui::SliderFloat("Push strength", &ps.pushStrength, 0.0f, 1.0f, "%.2f");
+        changed |= ui::SliderFloat("Height", &ps.walkerHeight, 0.5f, 3.0f, "%.2f m");
+        changed |= ui::SliderFloat("Radius", &ps.walkerRadius, 0.1f, 0.8f, "%.2f m");
+        changed |= ui::SliderFloat("Body mass", &ps.walkerMass, 10.0f, 300.0f, "%.0f kg");
+        ui::SliderFloat("Walk speed", &ps.walkSpeed, 0.5f, 12.0f, "%.1f m/s");
+        ui::SliderFloat("Jump speed", &ps.jumpSpeed, 0.0f, 12.0f, "%.1f m/s");
+        ui::SliderFloat("Push strength", &ps.pushStrength, 0.0f, 1.0f, "%.2f");
     }
-    ImGui::SliderFloat("Grab stiffness", &ps.dragStiffness, 2.0f, 60.0f, "%.0f");
+    ui::SliderFloat("Grab stiffness", &ps.dragStiffness, 2.0f, 60.0f, "%.0f");
     sectionLabel("Backend");
     ImGui::TextDisabled("%s, %.0f Hz fixed step, %d steps last frame", w.backendName().c_str(), 1.0f / ps.timestep,
                         w.stepsLastFrame());
@@ -754,49 +980,98 @@ void physicsOverlay(App& app) {
     }
 }
 
+float g_panelWidth = 0.0f;
+
 void propertiesPanel(App& app) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     float scale = ImGui::GetStyle().FontScaleDpi;
-    float width = 400.0f * scale;
-    float top = ImGui::GetFrameHeight();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - width - 10, vp->WorkPos.y + 10), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(width, vp->WorkSize.y - 20 - top), ImGuiCond_FirstUseEver);
+    if (g_panelWidth <= 0.0f) g_panelWidth = 410.0f * scale;
+    float statusH = ImGui::GetFrameHeight();
+    float margin = 8.0f * scale;
+    float height = vp->WorkSize.y - statusH - margin * 2;
+    // Docked to the right edge, full height; only its width can be changed (drag the left edge).
+    g_panelWidth = std::clamp(g_panelWidth, 320.0f * scale, vp->WorkSize.x * 0.6f);
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - g_panelWidth - margin, vp->WorkPos.y + margin), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(g_panelWidth, height), ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    bool open = ImGui::Begin("Properties", &app.showProperties, ImGuiWindowFlags_NoScrollbar);
+    ImGui::Begin("Properties", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoResize);
     ImGui::PopStyleVar();
-    if (!open) {
-        ImGui::End();
-        return;
+    ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+    ImDrawList* wdl = ImGui::GetWindowDrawList();
+
+    // ---- resize handle on the left edge
+    {
+        ImGui::SetCursorScreenPos(ImVec2(wp.x - 3, wp.y + 12));
+        ImGui::InvisibleButton("##resize", ImVec2(6, ws.y - 24));
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        if (ImGui::IsItemActive()) g_panelWidth -= ImGui::GetIO().MouseDelta.x;
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+            wdl->AddLine(ImVec2(wp.x + 1, wp.y + 14), ImVec2(wp.x + 1, wp.y + ws.y - 14), col32(kAccent, 0.8f), 2.0f);
+        ImGui::SetCursorScreenPos(wp);
     }
-    // ---- vertical icon tab strip (like Blender's Properties editor)
-    float tabW = ImGui::GetFontSize() * 2.6f;
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.065f, 0.08f, 1.0f));
-    ImGui::BeginChild("##tabs", ImVec2(tabW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-    ImGui::Dummy(ImVec2(0, 6));
+
+    // ---- vertical icon rail
+    float tabW = ImGui::GetFontSize() * 2.9f;
+    float rounding = ImGui::GetStyle().WindowRounding;
+    wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + ws.y), ImGui::GetColorU32(ImVec4(0.050f, 0.054f, 0.066f, 1.0f)), rounding,
+                       ImDrawFlags_RoundCornersLeft);
+    ImGui::BeginChild("##tabs", ImVec2(tabW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
+    ImGui::Dummy(ImVec2(0, 8));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float bs = tabW - 14;
     for (int i = 0; i < CAT_COUNT; i++) {
         bool active = g_category == i;
-        ImVec2 cp = ImGui::GetCursorScreenPos();
-        ImGui::SetCursorPosX(4);
+        if (i == CAT_PHYSICS || i == CAT_SCENE) {  // group separators
+            ImVec2 sp = ImGui::GetCursorScreenPos();
+            dl->AddLine(ImVec2(sp.x + 14, sp.y + 2), ImVec2(sp.x + tabW - 14, sp.y + 2), IM_COL32(255, 255, 255, 18));
+            ImGui::Dummy(ImVec2(0, 6));
+        }
+        ImGui::SetCursorPosX(7);
         ImGui::PushID(i);
-        ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.22f, 0.42f, 0.80f, 1.0f) : ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_Text, active ? ImVec4(1, 1, 1, 1) : ImVec4(0.65f, 0.68f, 0.75f, 1));
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##cat", ImVec2(bs, bs))) g_category = i;
+        bool hov = ImGui::IsItemHovered();
+        if (active) {
+            dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), col32(kAccent, 0.22f), 9.0f);
+            dl->AddRectFilled(ImVec2(p.x - 7, p.y + bs * 0.25f), ImVec2(p.x - 4, p.y + bs * 0.75f), col32(kAccent), 2.0f);
+        } else if (hov) {
+            dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 14), 9.0f);
+        }
         std::string label = icon(kCategories[i].icon);
-        if (ImGui::Button(label.c_str(), ImVec2(tabW - 8, tabW - 8))) g_category = i;
-        ImGui::PopStyleColor(2);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kCategories[i].name);
+        ImVec2 ts = ImGui::CalcTextSize(label.c_str());
+        ImVec4 tc = active ? ImVec4(0.62f, 0.76f, 1.0f, 1.0f) : hov ? ImVec4(0.9f, 0.92f, 0.96f, 1) : ImVec4(0.55f, 0.58f, 0.66f, 1);
+        dl->AddText(ImVec2(p.x + (bs - ts.x) * 0.5f, p.y + (bs - ts.y) * 0.5f - 2), col32(tc), label.c_str());
+        if (hov) {
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 5));
+            ImGui::SetTooltip("%s", kCategories[i].name);
+            ImGui::PopStyleVar();
+        }
         ImGui::PopID();
-        (void)cp;
     }
     ImGui::EndChild();
-    ImGui::PopStyleColor();
     ImGui::SameLine(0, 0);
-    // ---- page content
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
+
+    // ---- page
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 14));
     ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
-    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.25f);
-    ImGui::TextUnformatted(kCategories[g_category].name);
-    ImGui::PopFont();
-    ImGui::PushItemWidth(-ImGui::GetFontSize() * 8.5f);
+    {
+        ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 1.3f);
+        ImGui::TextColored(ImVec4(0.62f, 0.76f, 1.0f, 1.0f), "%s", icon(kCategories[g_category].icon).c_str());
+        ImGui::SameLine(0, 10);
+        ImGui::TextUnformatted(kCategories[g_category].name);
+        ImGui::PopFont();
+        // close button on the right
+        float bsz = ImGui::GetFrameHeight();
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - bsz + 4);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.58f, 0.66f, 1));
+        if (ImGui::Button((icon(0xE711) + "##close").c_str(), ImVec2(bsz, bsz))) app.showProperties = false;
+        ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide panel (N)");
+    }
     switch (g_category) {
         case CAT_RENDER: renderPage(app); break;
         case CAT_CAMERA: cameraPage(app); break;
@@ -812,7 +1087,7 @@ void propertiesPanel(App& app) {
         case CAT_PHYSICS: physicsPage(app); break;
         default: break;
     }
-    ImGui::PopItemWidth();
+    ImGui::Dummy(ImVec2(0, 12));
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::End();
@@ -841,19 +1116,24 @@ void toasts(App& app) {
 
 void statsOverlay(App& app, ImVec2 pos) {
     ImGui::SetNextWindowPos(pos);
-    ImGui::SetNextWindowBgAlpha(0.55f);
+    ImGui::SetNextWindowBgAlpha(0.72f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 9));
     ImGui::Begin("##stats", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
-    ImGui::Text("%.0f FPS", app.fps);
-    ImGui::PopStyleColor();
+    ImGui::PushFont(g_headingFont, 0.0f);
+    ImGui::TextColored(app.fps >= 55 ? ImVec4(0.45f, 0.92f, 0.6f, 1) : app.fps >= 28 ? ImVec4(1.0f, 0.8f, 0.35f, 1) : ImVec4(1.0f, 0.42f, 0.38f, 1),
+                       "%.0f FPS", app.fps);
+    ImGui::PopFont();
     ImGui::SameLine();
     ImGui::TextDisabled("  GPU %.2f ms   CPU %.2f ms", app.renderer.gpuMs, app.cpuMs);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1, 1, 1, 0.04f));
     ImGui::PlotLines("##ft", app.frameTimes, IM_ARRAYSIZE(app.frameTimes), app.frameTimeIndex, nullptr, 0.0f, 33.3f,
                      ImVec2(ImGui::GetFontSize() * 15.0f, ImGui::GetFontSize() * 2.2f));
+    ImGui::PopStyleColor();
     ImGui::TextDisabled("%.2f M tris drawn   %u meshlets", app.renderer.visibleTriangles / 1e6, app.renderer.visibleMeshlets);
     ImGui::End();
+    ImGui::PopStyleVar();
 }
 
 void helpWindow(App& app) {
@@ -910,17 +1190,25 @@ void init(App& app) {
     float xs = 1.0f, ys = 1.0f;
     glfwGetWindowContentScale(app.window, &xs, &ys);
     float scale = std::max(1.0f, xs);
-    ImFont* font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
-    if (!font) io.Fonts->AddFontDefault();
-    // Windows 11 / 10 icon fonts for the properties tabs (merged into the UI font).
-    ImFontConfig iconCfg;
-    iconCfg.MergeMode = true;
-    iconCfg.GlyphOffset = ImVec2(0, 3);
-    const char* iconFonts[] = {"C:/Windows/Fonts/SegoeIcons.ttf", "C:/Windows/Fonts/segmdl2.ttf"};
-    for (const char* f : iconFonts)
-        if (io.Fonts->AddFontFromFileTTF(f, 18.0f, &iconCfg)) break;
+    auto addIcons = [&]() {  // Windows 11 / 10 icon fonts, merged into the previous font
+        ImFontConfig iconCfg;
+        iconCfg.MergeMode = true;
+        iconCfg.GlyphOffset = ImVec2(0, 3);
+        const char* iconFonts[] = {"C:/Windows/Fonts/SegoeIcons.ttf", "C:/Windows/Fonts/segmdl2.ttf"};
+        for (const char* f : iconFonts)
+            if (io.Fonts->AddFontFromFileTTF(f, 17.0f, &iconCfg)) break;
+    };
+    ImFont* font = nullptr;
+    const char* textFonts[] = {"C:/Windows/Fonts/SegUIVar.ttf", "C:/Windows/Fonts/segoeui.ttf"};
+    for (const char* f : textFonts)
+        if ((font = io.Fonts->AddFontFromFileTTF(f, 16.0f))) break;
+    if (!font) font = io.Fonts->AddFontDefault();
+    addIcons();
+    g_headingFont = io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/seguisb.ttf", 16.0f);
+    if (g_headingFont) addIcons();
+    else g_headingFont = font;
     ImGuiStyle& style = ImGui::GetStyle();
-    style.FontSizeBase = 17.0f;
+    style.FontSizeBase = 16.0f;
     style.FontScaleDpi = scale;
     applyTheme(scale);
     if (const char* pg = getenv("BLENDER_RT_PAGE")) g_category = std::clamp(atoi(pg), 0, (int)CAT_COUNT - 1);  // for UI captures
@@ -1014,11 +1302,10 @@ void build(App& app) {
             }
             // simulation controls in the middle of the menu bar
             {
-                float bw = ImGui::GetFrameHeight() * 4.6f;
+                float bh = ImGui::GetWindowHeight();
+                float bw = bh * 1.3f * 4;
                 ImGui::SameLine(ImGui::GetWindowWidth() * 0.5f - bw * 0.5f);
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 0));
                 simButtons(app, true);
-                ImGui::PopStyleVar();
                 if (app.physics.simulating()) {
                     ImGui::SameLine();
                     bool playing = app.physics.state() == SimState::Playing;
