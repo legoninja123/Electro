@@ -202,6 +202,10 @@ void Scene::submitMesh(uint32_t meshId, const Material& mat, std::vector<float> 
         bm.generation = gen;
         bm.mat = mat;
         buildMesh(bm, p, n, u);
+        if (meshId < kAppMeshBase) {
+            bm.collision = std::make_shared<CollisionShape>();
+            buildCollisionShape(p, *bm.collision);
+        }
         std::lock_guard lock(doneMtx);
         done.push_back(std::move(bm));
     });
@@ -223,13 +227,23 @@ void Scene::removeMesh(uint32_t meshId) {
         meshes.erase(it);
         version_++;
     }
+    if (collisions.erase(meshId)) collisionVersion_++;
 }
 
 void Scene::setInstances(std::vector<InstanceDesc> list) {
     prevModels.clear();
     for (auto& i : instances) prevModels[i.id] = i.model;
     instances = std::move(list);
+    collisionVersion_++;
     motionSettleFrames = 2;  // update() of this frame -> 1 (render with prev), next frame -> 0 (settle)
+    version_++;
+}
+
+void Scene::setDynamicInstances(std::vector<InstanceDesc> list) {
+    dynPrev.clear();
+    for (auto& i : dynInstances) dynPrev[i.id] = i.model;
+    dynInstances = std::move(list);
+    dynSettleFrames = 2;
     version_++;
 }
 
@@ -239,6 +253,11 @@ void Scene::clear() {
     for (auto& [id, g] : generations) g++;
     instances.clear();
     prevModels.clear();
+    dynInstances.clear();
+    dynPrev.clear();
+    collisions.clear();
+    collisionVersion_++;
+    clears_++;
     version_++;
 }
 
@@ -248,6 +267,10 @@ void Scene::update(uint64_t frameIndex) {
     // After one frame with motion vectors for moved objects, settle prev = current.
     if (motionSettleFrames > 0 && --motionSettleFrames == 0) {
         prevModels.clear();
+        version_++;
+    }
+    if (dynSettleFrames > 0 && --dynSettleFrames == 0) {
+        dynPrev.clear();
         version_++;
     }
 
@@ -263,6 +286,10 @@ void Scene::update(uint64_t frameIndex) {
         if (it != meshes.end()) retire(it->second);
         MeshGpu& m = meshes[bm.meshId];
         m.mat = bm.mat;
+        if (bm.collision) {
+            collisions[bm.meshId] = bm.collision;
+            collisionVersion_++;
+        }
         if (bm.meshlets.empty()) {
             version_++;
             continue;
@@ -308,14 +335,18 @@ void Scene::rebuildCpuArrays() {
         cpuMeshes.push_back({m.vertices.address, m.meshletVertices.address, m.meshletTriangles.address,
                              m.meshlets.address, m.meshletCount, m.triangleCount});
     }
-    for (auto& inst : instances) {
+    size_t staticCount = instances.size();
+    for (size_t ii = 0; ii < staticCount + dynInstances.size(); ii++) {
+        bool dyn = ii >= staticCount;
+        const InstanceDesc& inst = dyn ? dynInstances[ii - staticCount] : instances[ii];
         auto ti = tableIndex.find(inst.meshId);
         if (ti == tableIndex.end()) continue;
         const MeshGpu& m = meshes[inst.meshId];
         GpuInstance g{};
         g.model = inst.model;
-        auto pm = prevModels.find(inst.id);
-        g.prevModel = pm != prevModels.end() ? pm->second : inst.model;
+        const auto& prevMap = dyn ? dynPrev : prevModels;
+        auto pm = prevMap.find(inst.id);
+        g.prevModel = pm != prevMap.end() ? pm->second : inst.model;
         glm::mat3 m3(inst.model);
         glm::mat3 nm = glm::transpose(glm::inverse(m3));
         memcpy(g.normalMatrix, &nm[0][0], sizeof(g.normalMatrix));
@@ -363,6 +394,7 @@ void Scene::rebuildCpuArrays() {
         }
         totalTris += m.triangleCount;
         totalClusterCount += m.meshletCount;
+        if (dyn) continue;  // physics objects (and their ground) stay out of the scene bounds
         glm::vec3 c = glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f));
         float r = m.sphere.w * smax;
         wmin = glm::min(wmin, c - r);

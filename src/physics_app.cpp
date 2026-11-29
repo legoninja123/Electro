@@ -1,0 +1,578 @@
+#include "physics_app.h"
+
+#include "app.h"
+#include "gui.h"
+
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#include <glm/gtc/matrix_transform.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_set>
+
+namespace physapp {
+namespace {
+
+uint64_t fnv(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+// Everything that changes the render mesh / material of an object.
+uint64_t meshKey(const PhysicsObject& o) {
+    struct K {
+        uint32_t shape;
+        float size[3], color[3], rough, metal;
+    } k{(uint32_t)o.shape, {o.size.x, o.size.y, o.size.z}, {o.color.r, o.color.g, o.color.b}, o.roughness, o.metallic};
+    if (o.shape == ShapeType::Sphere) k.size[1] = k.size[2] = 0.0f;
+    if (o.shape == ShapeType::Capsule || o.shape == ShapeType::Cylinder) k.size[1] = 0.0f;
+    return fnv(&k, sizeof(k));
+}
+
+glm::vec3 halfExtent(const PhysicsObject& o) {
+    switch (o.shape) {
+        case ShapeType::Box: return o.size;
+        case ShapeType::Sphere: return glm::vec3(o.size.x);
+        case ShapeType::Capsule: return glm::vec3(o.size.x, o.size.x, o.size.z + o.size.x);
+        case ShapeType::Cylinder: return glm::vec3(o.size.x, o.size.x, o.size.z);
+    }
+    return o.size;
+}
+
+bool keyDown(GLFWwindow* w, int k) { return glfwGetKey(w, k) == GLFW_PRESS; }
+
+glm::vec3 viewForward(const App& a) {
+    glm::mat4 inv = glm::inverse(a.currentCamera().view);
+    return -glm::normalize(glm::vec3(inv[2]));
+}
+
+glm::vec3 viewEye(const App& a) { return glm::vec3(glm::inverse(a.currentCamera().view)[3]); }
+
+// Horizontal forward / right of the camera (for walking and placing things).
+void flatAxes(const App& a, glm::vec2& fwd, glm::vec2& right) {
+    glm::vec3 f = viewForward(a);
+    fwd = glm::vec2(f.x, f.y);
+    if (glm::length(fwd) < 1e-4f) fwd = glm::vec2(std::cos(a.camera.yaw), std::sin(a.camera.yaw));
+    fwd = glm::normalize(fwd);
+    right = glm::vec2(fwd.y, -fwd.x);
+}
+
+float groundZ(const App& a) { return a.physics.settings.ground ? a.physics.settings.groundHeight : 0.0f; }
+
+// Where new objects go: where the view centre hits something, else the orbit pivot / in front of the walker.
+glm::vec3 spawnPoint(App& a, float halfHeight) {
+    PhysicsWorld& w = a.physics;
+    glm::vec3 p;
+    if (w.walkerActive()) {
+        glm::vec2 f, r;
+        flatAxes(a, f, r);
+        p = w.walkerEye() + glm::vec3(f * 1.6f, 0.2f);
+    } else {
+        glm::vec3 o = viewEye(a), d = viewForward(a);
+        RayHit h;
+        if (w.raycast(o, d, 500.0f, h) && h.distance < 60.0f) p = h.point + h.normal * halfHeight + glm::vec3(0, 0, 0.8f);
+        else p = a.camera.pivot + glm::vec3(0, 0, 0.8f);
+    }
+    if (w.settings.ground) p.z = std::max(p.z, w.settings.groundHeight + halfHeight + 0.01f);
+    return p;
+}
+
+bool rayPlane(const glm::vec3& o, const glm::vec3& d, const glm::vec3& pp, const glm::vec3& pn, glm::vec3& out) {
+    float den = glm::dot(d, pn);
+    if (std::fabs(den) < 1e-4f) return false;
+    float t = glm::dot(pp - o, pn) / den;
+    if (t < 0.0f || t > 2000.0f) return false;
+    out = o + d * t;
+    return true;
+}
+
+void uploadMesh(App& a, uint32_t meshId, ShapeType shape, const glm::vec3& size, const glm::vec3& color, float rough, float metal) {
+    std::vector<float> p, n;
+    buildPrimitiveMesh(shape, size, p, n);
+    Material m;
+    m.baseColor = glm::vec4(color, 1.0f);
+    m.roughness = rough;
+    m.metallic = metal;
+    a.scene.submitMesh(meshId, m, std::move(p), std::move(n));
+}
+// A convex hull needs volume: flat pieces get thickness (pushed back along their plane normal), points and
+// lines are dropped.
+bool sanitizePiece(std::vector<glm::vec3>& pts, float thick) {
+    if (pts.size() < 3) return false;
+    size_t i0 = 0, i1 = 0;
+    float best = 0.0f;
+    for (size_t i = 1; i < pts.size(); i++) {
+        float d = glm::length(pts[i] - pts[0]);
+        if (d > best) best = d, i1 = i;
+    }
+    for (size_t i = 0; i < pts.size(); i++) {
+        float d = glm::length(pts[i] - pts[i1]);
+        if (d > best) best = d, i0 = i;
+    }
+    if (best < 1e-4f) return false;
+    glm::vec3 a = pts[i0], ab = glm::normalize(pts[i1] - pts[i0]);
+    size_t i2 = 0;
+    best = 0.0f;
+    for (size_t i = 0; i < pts.size(); i++) {
+        glm::vec3 v = pts[i] - a;
+        float d = glm::length(v - ab * glm::dot(v, ab));
+        if (d > best) best = d, i2 = i;
+    }
+    if (best < 1e-4f) return false;  // a line
+    glm::vec3 n = glm::normalize(glm::cross(pts[i1] - a, pts[i2] - a));
+    float lo = 0.0f, hi = 0.0f;
+    for (const glm::vec3& p : pts) {
+        float d = glm::dot(p - a, n);
+        lo = std::min(lo, d);
+        hi = std::max(hi, d);
+    }
+    if (hi - lo < 1e-3f) {
+        if (n.z < 0.0f) n = -n;
+        size_t c = pts.size();
+        for (size_t i = 0; i < c; i++) pts.push_back(pts[i] - n * thick);
+    }
+    return true;
+}
+
+// Static scene meshes -> convex pieces in world space (hulls of convex meshes, thin prisms under the triangles
+// of the others).
+std::vector<std::vector<glm::vec3>> buildScenePieces(const App& a, size_t limit) {
+    std::vector<std::vector<glm::vec3>> pieces;
+    for (const InstanceDesc& inst : a.scene.staticInstances()) {
+        auto cs = a.scene.collision(inst.meshId);
+        if (!cs) continue;
+        glm::mat3 M3(inst.model);
+        glm::mat3 N = glm::transpose(glm::inverse(M3));
+        float s = std::max(glm::length(M3[0]), std::max(glm::length(M3[1]), glm::length(M3[2])));
+        auto xf = [&](const glm::vec3& v) { return glm::vec3(inst.model * glm::vec4(v, 1.0f)); };
+        for (const CollisionPart& part : cs->parts) {
+            float size = part.diag * s;
+            float thick = std::clamp(0.02f * size, 0.05f, 0.5f);
+            // Small concave details (handles, greebles, fittings) are fine as hulls.
+            bool hull = part.convex || size < 1.2f;
+            if (hull) {
+                std::vector<glm::vec3> piece;
+                piece.reserve(part.verts.size() * 2);
+                for (const glm::vec3& v : part.verts) piece.push_back(xf(v));
+                glm::vec3 n = N * part.flatNormal;
+                if (part.flat && glm::length(n) > 1e-12f) {
+                    n = glm::normalize(n);
+                    if (n.z < 0.0f) n = -n;  // floors / slabs: the thickness goes below the surface
+                    size_t k = piece.size();
+                    for (size_t i = 0; i < k; i++) piece.push_back(piece[i] - n * thick);
+                }
+                if (sanitizePiece(piece, thick)) pieces.push_back(std::move(piece));
+            } else {
+                // Slabs: each nearly flat patch with a copy pushed back along its normal (behind the surface).
+                for (size_t k = 0; k < part.patches.size(); k++) {
+                    glm::vec3 n = N * part.patchNormals[k];
+                    if (glm::length(n) < 1e-12f) continue;
+                    n = glm::normalize(n);
+                    std::vector<glm::vec3> piece;
+                    piece.reserve(part.patches[k].size() * 2);
+                    for (uint32_t vi : part.patches[k]) piece.push_back(xf(part.verts[vi]));
+                    size_t c = piece.size();
+                    for (size_t i = 0; i < c; i++) piece.push_back(piece[i] - n * thick);
+                    if (sanitizePiece(piece, thick)) pieces.push_back(std::move(piece));
+                }
+            }
+        }
+        if (pieces.size() >= limit) break;
+    }
+    return pieces;
+}
+}  // namespace
+
+// ------------------------------------------------------------------ camera rays
+bool cameraRay(const App& a, double mx, double my, glm::vec3& origin, glm::vec3& dir) {
+    int ww, wh;
+    glfwGetWindowSize(a.window, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return false;
+    CameraInput c = a.currentCamera();
+    float aspect = (float)a.ctx.swapExtent.width / std::max(1.0f, (float)a.ctx.swapExtent.height);
+    float x = 2.0f * (float)mx / ww - 1.0f, y = 1.0f - 2.0f * (float)my / wh;
+    glm::mat4 inv = glm::inverse(c.view);
+    if (c.ortho) {
+        dir = -glm::normalize(glm::vec3(inv[2]));
+        origin = glm::vec3(inv * glm::vec4(x * c.orthoHalfHeight * aspect, y * c.orthoHalfHeight, 0.0f, 1.0f)) - dir * 1000.0f;
+    } else {
+        float t = std::tan(c.fovY * 0.5f);
+        origin = glm::vec3(inv[3]);
+        dir = glm::normalize(glm::mat3(inv) * glm::vec3(x * t * aspect, y * t, -1.0f));
+    }
+    return true;
+}
+
+bool project(const App& a, const glm::vec3& p, glm::vec2& out) {
+    int ww, wh;
+    glfwGetWindowSize(a.window, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return false;
+    CameraInput c = a.currentCamera();
+    float aspect = (float)a.ctx.swapExtent.width / std::max(1.0f, (float)a.ctx.swapExtent.height);
+    glm::vec3 v = glm::vec3(c.view * glm::vec4(p, 1.0f));
+    float x, y;
+    if (c.ortho) {
+        x = v.x / (c.orthoHalfHeight * aspect);
+        y = v.y / c.orthoHalfHeight;
+    } else {
+        if (v.z > -1e-3f) return false;
+        float t = std::tan(c.fovY * 0.5f);
+        x = v.x / (-v.z * t * aspect);
+        y = v.y / (-v.z * t);
+    }
+    out = glm::vec2((x + 1.0f) * 0.5f * ww, (1.0f - y) * 0.5f * wh);
+    return true;
+}
+
+// ------------------------------------------------------------------ simulation control
+void play(App& a) {
+    PhysicsWorld& w = a.physics;
+    if (w.state() == SimState::Edit) {
+        a.physSavedCamera = a.camera;
+        a.physSavedFollow = a.followBlender;
+        a.physCameraSaved = true;
+        if (w.settings.walker) {
+            // Stand where the camera is when it is close to the ground, else a few metres in front of the pivot.
+            glm::vec3 eye = viewEye(a);
+            glm::vec2 f, r;
+            flatAxes(a, f, r);
+            glm::vec3 base = eye;
+            if (eye.z - groundZ(a) > 6.0f) base = glm::vec3(glm::vec2(a.camera.pivot) - f * 4.0f, a.camera.pivot.z + 1.5f);
+            RayHit h;
+            float feet = w.settings.ground ? w.settings.groundHeight : base.z - w.settings.walkerHeight;
+            if (w.raycast(base + glm::vec3(0, 0, 0.5f), glm::vec3(0, 0, -1), 200.0f, h)) feet = h.point.z;
+            w.spawnWalker(glm::vec3(base.x, base.y, feet));
+            a.followBlender = false;
+            OrbitCamera& c = a.camera;
+            c.ortho = false;
+            c.yaw = std::atan2(f.y, f.x);
+            c.pitch = 0.0f;
+            c.distance = 1.0f;
+        }
+    }
+    w.play();
+    a.renderer.resetHistory();
+}
+
+void pause(App& a) { a.physics.pause(); }
+
+void stop(App& a) {
+    a.physics.reset();
+    a.physDrag = {};
+    if (a.physCameraSaved) {
+        a.camera = a.physSavedCamera;
+        a.followBlender = a.physSavedFollow;
+        a.physCameraSaved = false;
+    }
+    a.renderer.resetHistory();
+}
+
+void stepFrame(App& a) {
+    if (a.physics.state() == SimState::Edit) {
+        play(a);
+        a.physics.pause();
+    }
+    a.physics.stepOnce();
+}
+
+uint32_t addShape(App& a, ShapeType shape) {
+    uint32_t id = a.physics.add(shape, glm::vec3(0.0f));
+    PhysicsObject* o = a.physics.find(id);
+    o->position = spawnPoint(a, halfExtent(*o).z);
+    a.physics.changed();
+    a.selectedBody = id;
+    return id;
+}
+
+void addStack(App& a, int rows) {
+    PhysicsWorld& w = a.physics;
+    const float h = 0.2f;  // half size of each box
+    glm::vec3 base = spawnPoint(a, h);
+    base.z = groundZ(a);
+    if (!w.settings.ground) base.z = spawnPoint(a, h).z - 0.8f - h;
+    glm::vec2 f, r;
+    flatAxes(a, f, r);
+    float yaw = std::atan2(r.y, r.x);
+    glm::quat q = glm::angleAxis(yaw, glm::vec3(0, 0, 1));
+    uint32_t last = 0;
+    for (int row = 0; row < rows; row++) {
+        int count = rows - row;
+        for (int i = 0; i < count; i++) {
+            float x = (i - (count - 1) * 0.5f) * (2.0f * h + 0.01f);
+            uint32_t id = w.add(ShapeType::Box, glm::vec3(0.0f));
+            PhysicsObject* o = w.find(id);
+            o->size = glm::vec3(h);
+            o->position = base + glm::vec3(r * x, h + row * (2.0f * h + 0.002f) + 0.001f);
+            o->rotation = q;
+            o->mass = 2.0f;
+            last = id;
+        }
+    }
+    w.changed();
+    a.selectedBody = last;
+}
+
+void deleteSelected(App& a) {
+    if (!a.selectedBody) return;
+    a.physics.remove(a.selectedBody);
+    if (a.physDrag.id == a.selectedBody) a.physDrag = {};
+    a.selectedBody = 0;
+}
+
+void duplicateSelected(App& a) {
+    if (!a.selectedBody) return;
+    uint32_t id = a.physics.duplicate(a.selectedBody);
+    if (id) a.selectedBody = id;
+}
+
+// ------------------------------------------------------------------ per frame
+void update(App& a, float dt) {
+    PhysicsWorld& w = a.physics;
+
+    // ---- static scene colliders (rebuilt once the scene has stopped changing for a moment)
+    double now = glfwGetTime();
+    uint64_t cv = a.scene.collisionVersion();
+    if (cv != a.physColSeen) {
+        a.physColSeen = cv;
+        a.physColTime = now;
+    }
+    bool want = w.settings.sceneCollision;
+    if ((a.physColApplied != a.physColSeen || want != a.physColEnabled) && now - a.physColTime > 0.3) {
+        a.physColApplied = a.physColSeen;
+        a.physColEnabled = want;
+        w.setSceneColliders(want ? buildScenePieces(a, 12000) : std::vector<std::vector<glm::vec3>>{});
+    }
+
+    w.update(dt);
+
+    // ---- first-person camera on the walker
+    if (w.walkerActive()) {
+        OrbitCamera& c = a.camera;
+        c.distance = 1.0f;
+        c.pivot = w.walkerEye() + c.forward() * c.distance;
+        a.followBlender = false;
+    }
+
+    // ---- render meshes (rebuilt only when shape / size / look change)
+    if (a.scene.clearCount() != a.physSceneEpoch) {  // the scene was cleared: our meshes are gone too
+        a.physSceneEpoch = a.scene.clearCount();
+        a.physMeshKeys.clear();
+        a.physLastInstances.clear();
+    }
+    std::unordered_set<uint32_t> alive;
+    for (const PhysicsObject& o : w.objects()) {
+        uint32_t mid = kMeshBase + o.id;
+        alive.insert(mid);
+        uint64_t key = meshKey(o);
+        auto it = a.physMeshKeys.find(mid);
+        if (it != a.physMeshKeys.end() && it->second == key) continue;
+        uploadMesh(a, mid, o.shape, o.size, o.color, o.roughness, o.metallic);
+        a.physMeshKeys[mid] = key;
+    }
+    // The visual ground only stands in for a floor when the scene has nothing of its own.
+    bool showGround = w.settings.ground && w.settings.showGround && a.scene.staticInstances().empty();
+    if (showGround) {
+        alive.insert(kGroundMesh);
+        if (!a.physMeshKeys.count(kGroundMesh)) {
+            std::vector<float> p, n;
+            buildPrimitiveMesh(ShapeType::Box, glm::vec3(60.0f, 60.0f, 0.05f), p, n);
+            for (size_t i = 2; i < p.size(); i += 3) p[i] -= 0.05f;  // top face at z = 0
+            Material m;
+            m.baseColor = glm::vec4(0.42f, 0.43f, 0.45f, 1.0f);
+            m.roughness = 0.85f;
+            a.scene.submitMesh(kGroundMesh, m, std::move(p), std::move(n));
+            a.physMeshKeys[kGroundMesh] = 1;
+        }
+    }
+    for (auto it = a.physMeshKeys.begin(); it != a.physMeshKeys.end();) {
+        if (!alive.count(it->first)) {
+            a.scene.removeMesh(it->first);
+            it = a.physMeshKeys.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // ---- transforms
+    std::vector<InstanceDesc> list;
+    list.reserve(w.objects().size() + 1);
+    for (const PhysicsObject& o : w.objects()) {
+        glm::vec3 p;
+        glm::quat q;
+        if (!w.pose(o.id, p, q)) continue;
+        glm::mat4 m = glm::translate(glm::mat4(1.0f), p) * glm::mat4_cast(q);
+        list.push_back({kMeshBase + o.id, kMeshBase + o.id, m});
+    }
+    if (showGround)
+        list.push_back({kGroundMesh, kGroundMesh, glm::translate(glm::mat4(1.0f), glm::vec3(0, 0, w.settings.groundHeight))});
+    bool same = list.size() == a.physLastInstances.size();
+    for (size_t i = 0; same && i < list.size(); i++)
+        same = list[i].id == a.physLastInstances[i].id && list[i].meshId == a.physLastInstances[i].meshId &&
+               memcmp(&list[i].model, &a.physLastInstances[i].model, sizeof(glm::mat4)) == 0;
+    if (!same) {
+        a.physLastInstances = list;
+        a.scene.setDynamicInstances(std::move(list));
+    }
+}
+
+// ------------------------------------------------------------------ input
+bool handleKey(App& a, int key, int mods) {
+    PhysicsWorld& w = a.physics;
+    bool shift = (mods & GLFW_MOD_SHIFT) != 0, ctrl = (mods & GLFW_MOD_CONTROL) != 0;
+    switch (key) {
+        case GLFW_KEY_P:
+            if (ctrl) return false;
+            if (w.state() == SimState::Playing) pause(a);
+            else play(a);
+            return true;
+        case GLFW_KEY_ESCAPE:
+            if (!w.simulating()) {
+                if (a.selectedBody) { a.selectedBody = 0; return true; }
+                return false;
+            }
+            stop(a);
+            return true;
+        case GLFW_KEY_DELETE:
+        case GLFW_KEY_X:
+            if (key == GLFW_KEY_X && w.walkerActive()) return false;
+            if (!a.selectedBody) return false;
+            deleteSelected(a);
+            return true;
+        case GLFW_KEY_D:
+            if (!shift || !a.selectedBody) return false;
+            duplicateSelected(a);
+            return true;
+        default: return false;
+    }
+}
+
+bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
+    PhysicsWorld& w = a.physics;
+    GLFWwindow* win = a.window;
+    bool uiMouse = gui::wantMouse(), uiKeys = gui::wantKeyboard();
+    bool lmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    bool rmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    bool mmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
+    bool shift = keyDown(win, GLFW_KEY_LEFT_SHIFT) || keyDown(win, GLFW_KEY_RIGHT_SHIFT);
+    bool ctrl = keyDown(win, GLFW_KEY_LEFT_CONTROL) || keyDown(win, GLFW_KEY_RIGHT_CONTROL);
+    bool alt = keyDown(win, GLFW_KEY_LEFT_ALT) || keyDown(win, GLFW_KEY_RIGHT_ALT);
+    bool pressed = lmb && !a.physLmbWasDown;
+    a.physLmbWasDown = lmb;
+    bool consumedScroll = false;
+
+    // ---- walker: arrows / WASD walk, Shift runs, Space jumps, RMB or MMB drag looks around
+    if (w.walkerActive()) {
+        bool lookButton = rmb || mmb;
+        if (lookButton && !a.physLooking && !uiMouse) a.physLooking = true;
+        if (!lookButton) a.physLooking = false;
+        OrbitCamera& c = a.camera;
+        if (a.physLooking) {
+            c.yaw -= dx * 0.0035f;
+            c.pitch = std::clamp(c.pitch - dy * 0.0035f, -1.5f, 1.5f);
+        }
+        glm::vec2 move(0.0f);
+        bool jump = false;
+        if (!uiKeys) {
+            if (keyDown(win, GLFW_KEY_UP) || keyDown(win, GLFW_KEY_W)) move.y += 1.0f;
+            if (keyDown(win, GLFW_KEY_DOWN) || keyDown(win, GLFW_KEY_S)) move.y -= 1.0f;
+            if (keyDown(win, GLFW_KEY_RIGHT) || keyDown(win, GLFW_KEY_D)) move.x += 1.0f;
+            if (keyDown(win, GLFW_KEY_LEFT) || keyDown(win, GLFW_KEY_A)) move.x -= 1.0f;
+            jump = keyDown(win, GLFW_KEY_SPACE) && !ctrl;
+        }
+        glm::vec2 fwd(std::cos(c.yaw), std::sin(c.yaw)), right(fwd.y, -fwd.x);
+        if (a.opt.physScript.empty()) w.walkerInput(fwd * move.y + right * move.x, shift, jump);  // (tests drive it)
+    } else if (!uiKeys) {
+        // ---- editor camera: arrows fly (Shift faster), Page Up / Down rise and sink
+        glm::vec3 m(0.0f);
+        if (keyDown(win, GLFW_KEY_UP)) m.y += 1;
+        if (keyDown(win, GLFW_KEY_DOWN)) m.y -= 1;
+        if (keyDown(win, GLFW_KEY_RIGHT)) m.x += 1;
+        if (keyDown(win, GLFW_KEY_LEFT)) m.x -= 1;
+        if (keyDown(win, GLFW_KEY_PAGE_UP)) m.z += 1;
+        if (keyDown(win, GLFW_KEY_PAGE_DOWN)) m.z -= 1;
+        if (m != glm::vec3(0.0f)) {
+            if (a.followBlender) {
+                a.followBlender = false;
+            }
+            float saved = a.camera.walkSpeed;
+            a.camera.walkSpeed = std::clamp(a.camera.distance * 0.6f, 1.5f, 40.0f);
+            a.camera.walkMove(m, dt, shift);
+            a.camera.walkSpeed = saved;
+        }
+    }
+
+    // ---- pick / grab with the left mouse button
+    double mx, my;
+    glfwGetCursorPos(win, &mx, &my);
+    glm::vec3 ro, rd;
+    bool haveRay = cameraRay(a, mx, my, ro, rd);
+    PhysDrag& g = a.physDrag;
+    if (pressed && haveRay && !uiMouse && !(a.emulate3Button && alt)) {
+        RayHit h;
+        if (w.raycast(ro, rd, 5000.0f, h) && h.objectId) {
+            a.selectedBody = h.objectId;
+            const PhysicsObject* o = w.find(h.objectId);
+            g = {};
+            g.id = h.objectId;
+            g.planePoint = h.point;
+            if (w.simulating()) {
+                if (o && o->type != BodyType::Static) {
+                    w.beginGrab(h.objectId, h.point);
+                    g.active = w.grabbing();
+                    g.sim = true;
+                }
+            } else if (o) {
+                g.active = true;
+                g.offset = o->position - h.point;
+                g.vertical = ctrl;
+            }
+        } else {
+            a.selectedBody = 0;
+        }
+    }
+    if (g.active) {
+        PhysicsObject* o = w.find(g.id);
+        if (!lmb || !o) {
+            if (g.sim) w.endGrab();
+            g.active = false;
+        } else if (haveRay) {
+            glm::vec3 fwd = viewForward(a);
+            if (scroll != 0.0f && !uiMouse) {  // wheel pushes the grabbed object away / pulls it closer
+                float d = glm::length(g.planePoint - ro);
+                g.planePoint += fwd * scroll * std::max(0.25f, d * 0.1f);
+                consumedScroll = true;
+            }
+            glm::vec3 normal;
+            if (g.sim) {
+                normal = -fwd;  // lift and throw in the view plane
+            } else {
+                if (ctrl != g.vertical) {  // Ctrl switches between sliding on the floor and moving up / down
+                    g.vertical = ctrl;
+                    g.planePoint = o->position - g.offset;
+                }
+                glm::vec3 hf(fwd.x, fwd.y, 0.0f);
+                normal = g.vertical ? (glm::length(hf) > 1e-3f ? -glm::normalize(hf) : glm::vec3(1, 0, 0)) : glm::vec3(0, 0, 1);
+            }
+            glm::vec3 p;
+            if (rayPlane(ro, rd, g.planePoint, normal, p)) {
+                if (g.sim) {
+                    w.grabTarget(p);
+                } else {
+                    glm::vec3 np = p + g.offset;
+                    if (np != o->position) {
+                        o->position = np;
+                        w.changed();
+                    }
+                }
+            }
+        }
+    }
+    return consumedScroll;
+}
+
+}  // namespace physapp

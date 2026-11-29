@@ -1,5 +1,6 @@
 #include "app.h"
 #include "gui.h"
+#include "physics_app.h"
 #include "settings.h"
 
 #define GLFW_INCLUDE_NONE
@@ -385,6 +386,7 @@ static void keyCallback(GLFWwindow* w, int key, int, int action, int mods) {
     if (key == GLFW_KEY_F11) { toggleFullscreen(a); return; }
     if (key == GLFW_KEY_F12) { a.screenshotRequest = shift ? 2 : 1; return; }
     if (gui::wantKeyboard()) return;
+    if (physapp::handleKey(a, key, mods)) return;
 
     if (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_9) { numpad(a, key - GLFW_KEY_KP_0, ctrl); return; }
     if (a.emulateNumpad && key >= GLFW_KEY_0 && key <= GLFW_KEY_9) { numpad(a, key - GLFW_KEY_0, ctrl); return; }
@@ -440,6 +442,13 @@ static void updateInput(App& a, float dt) {
             a.camera.endWalk(lmb);
             glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
         }
+        return;
+    }
+
+    // ---- physics: picking, dragging, walker (first person while simulating)
+    if (physapp::handleInput(a, dt, dx, dy, scroll)) scroll = 0.0f;
+    if (a.physics.walkerActive()) {
+        a.nav = NavMode::None;
         return;
     }
 
@@ -505,6 +514,9 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
         else if (a == "--spin") o.spin = (float)atof(next());
+        else if (a == "--phys-demo") o.physDemo = atoi(next());
+        else if (a == "--phys-play") o.physPlay = atoi(next());
+        else if (a == "--phys-script") o.physScript = next();
     }
     return o;
 }
@@ -513,7 +525,10 @@ int main(int argc, char** argv) {
     App app;
     app.opt = parseArgs(argc, argv);
     // Saved settings from the last session (not for automated captures, which must start from defaults).
-    if (app.opt.capture.empty()) loadSettings(app, "blender_rt_settings.ini");
+    if (app.opt.capture.empty()) {
+        loadSettings(app, "blender_rt_settings.ini");
+        app.physics.load("blender_rt_physics.txt");  // the shapes of the last session
+    }
     if (!app.opt.taa) app.settings.taa = false;
     app.settings.debugMode = (uint32_t)app.opt.debugMode;
     for (const std::string& kv : app.opt.sets) {  // --set name=value[,value...] (testing / scripting)
@@ -551,6 +566,8 @@ int main(int argc, char** argv) {
     double fpsTimer = 0;
     int fpsFrames = 0, readyFrames = 0;
     uint64_t frameIndex = 0;
+    uint64_t physStartFrame = 0, physPlayFrame = 0;
+    glm::vec3 physWalkStart(0.0f), physGrabTarget(0.0f);
     float cpuAccum = 0;
 
     while (!glfwWindowShouldClose(app.window)) {
@@ -575,6 +592,7 @@ int main(int argc, char** argv) {
 
         gui::newFrame();
         updateInput(app, dt);
+        physapp::update(app, dt);
         gui::build(app);
 
         if (app.swapchainDirty) {
@@ -588,6 +606,50 @@ int main(int argc, char** argv) {
         if (app.opt.spin != 0.0f && framedTestScene) {  // deterministic camera motion for tests
             app.camera.yaw += app.opt.spin * kDeg;
             app.camera.pivot += app.camera.right() * 0.05f;
+        }
+        bool physReady = app.opt.waitBridge ? app.bridgeHasScene && app.scene.pendingBuilds() == 0 : framedTestScene || !app.opt.testScene;
+        if (physReady) {
+            if (app.opt.physDemo > 0) {  // tests: a pyramid of boxes, a few shapes, then Play after N frames
+                if (!app.opt.waitBridge) app.camera.pivot = glm::vec3(0, 0, 0.8f);
+                app.physics.settings.walker = app.opt.physScript == "walk";
+                physapp::addStack(app, app.opt.physDemo);
+                const ShapeType shapes[3] = {ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder};
+                for (int k = 0; k < 3; k++) {
+                    uint32_t id = app.physics.add(shapes[k], glm::vec3(-1.5f + 1.5f * k, -1.2f, 2.0f + k));
+                    app.physics.find(id)->rotation = glm::angleAxis(0.4f * (k + 1), glm::normalize(glm::vec3(1, 0.3f, 0)));
+                }
+                app.physics.changed();
+                app.opt.physDemo = 0;
+                physStartFrame = frameIndex;
+            }
+            if (app.opt.physPlay > 0 && frameIndex >= physStartFrame + (uint64_t)app.opt.physPlay) {
+                physapp::play(app);
+                app.opt.physPlay = 0;
+                physPlayFrame = frameIndex;
+            }
+            // Scripted interaction tests (no mouse / keyboard needed).
+            if (physPlayFrame && app.opt.physScript == "walk") {
+                uint64_t f = frameIndex - physPlayFrame;
+                app.physics.walkerInput(glm::normalize(glm::vec2(1.0f, 0.6f)), false, f == 200);  // walk diagonally, jump once
+                if (f == 0 && app.opt.waitBridge) {  // Blender scene: start in the middle of it, standing on its floor
+                    glm::vec3 c;
+                    float r;
+                    app.scene.bounds(c, r);
+                    RayHit h;
+                    float feet = 0.0f;
+                    if (app.physics.raycast(glm::vec3(c.x, c.y, c.z + 1.5f), glm::vec3(0, 0, -1), 50.0f, h)) feet = h.point.z;
+                    app.physics.spawnWalker(glm::vec3(c.x, c.y, feet));
+                }
+                if (f == 2) physWalkStart = app.physics.walkerFeet();
+            }
+            if (physPlayFrame && app.opt.physScript == "grab" && frameIndex == physPlayFrame + 60 && app.selectedBody) {
+                glm::vec3 p;
+                glm::quat q;
+                app.physics.pose(app.selectedBody, p, q);
+                app.physics.beginGrab(app.selectedBody, p);
+                app.physics.grabTarget(p + glm::vec3(0.0f, 2.0f, 1.0f));
+                physGrabTarget = p + glm::vec3(0.0f, 2.0f, 1.0f);
+            }
         }
         app.frameCounter = frameIndex;
         app.textures.collect(frameIndex);
@@ -659,6 +721,31 @@ int main(int argc, char** argv) {
                 printf("STATS gpu_ms=%.3f visible_meshlets=%u visible_tris=%u scene_tris=%llu instances=%zu meshes=%zu\n",
                        app.renderer.gpuMs, app.renderer.visibleMeshlets, app.renderer.visibleTriangles,
                        (unsigned long long)app.scene.totalTriangles(), app.scene.instanceCount(), app.scene.meshCount());
+                {
+                    float maxSpeed = 0.0f, minZ = 1e9f, maxZ = -1e9f;
+                    for (const PhysicsObject& o : app.physics.objects()) {
+                        glm::vec3 p;
+                        glm::quat q;
+                        app.physics.pose(o.id, p, q);
+                        maxSpeed = std::max(maxSpeed, glm::length(app.physics.velocity(o.id)));
+                        minZ = std::min(minZ, p.z);
+                        maxZ = std::max(maxZ, p.z);
+                    }
+                    if (!app.physics.objects().empty())
+                        printf("PHYS objects=%zu t=%.3f contacts=%d max_speed=%.4f z=[%.3f %.3f] step_ms=%.3f steps=%d pieces=%zu compile_ms=%.1f err='%s'\n",
+                               app.physics.objects().size(), app.physics.simTime(), app.physics.contactCount(), maxSpeed, minZ,
+                               maxZ, app.physics.stepMs(), app.physics.stepsLastFrame(), app.physics.sceneColliderCount(), app.physics.compileMs(), app.physics.error().c_str());
+                }
+                if (app.physics.walkerActive()) {
+                    glm::vec3 f = app.physics.walkerFeet();
+                    printf("WALKER start=(%.2f %.2f %.2f) feet=(%.2f %.2f %.2f) grounded=%d\n", physWalkStart.x, physWalkStart.y,
+                           physWalkStart.z, f.x, f.y, f.z, (int)app.physics.walkerGrounded());
+                }
+                if (app.physics.grabbing()) {
+                    glm::vec3 g = app.physics.grabPoint();
+                    printf("GRAB target=(%.2f %.2f %.2f) point=(%.2f %.2f %.2f)\n", physGrabTarget.x, physGrabTarget.y,
+                           physGrabTarget.z, g.x, g.y, g.z);
+                }
                 printf("PASSES");
                 for (uint32_t i = 0; i < Renderer::kTimers - 1; i++)
                     printf(" %s=%.3f", Renderer::kTimerNames[i], app.renderer.passMs[i]);
@@ -670,7 +757,10 @@ int main(int argc, char** argv) {
     }
 
     vkDeviceWaitIdle(app.ctx.device);
-    if (app.opt.capture.empty()) saveSettings(app, "blender_rt_settings.ini");
+    if (app.opt.capture.empty()) {
+        saveSettings(app, "blender_rt_settings.ini");
+        app.physics.save("blender_rt_physics.txt");
+    }
     app.bridge.stop();
     gui::shutdown();
     app.scene.destroy();

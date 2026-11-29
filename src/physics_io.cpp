@@ -1,0 +1,78 @@
+// Physics scene persistence: a small line-based text file (objects in their editor poses + world settings).
+#include "physics.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+bool PhysicsWorld::save(const std::string& path) const {
+    FILE* f = fopen(path.c_str(), "w");
+    if (!f) return false;
+    const PhysicsSettings& s = settings;
+    fprintf(f, "# Blender RT physics scene v1\n");
+    fprintf(f, "world %.9g %.9g %.9g %.9g %.9g %d %d %.9g %d %.9g %d\n", s.gravity.x, s.gravity.y, s.gravity.z, s.timestep,
+            s.timeScale, s.iterations, (int)s.ground, s.groundHeight, (int)s.showGround, s.groundFriction, (int)s.sceneCollision);
+    fprintf(f, "player %d %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", (int)s.walker, s.walkerHeight, s.walkerRadius, s.walkerMass,
+            s.walkSpeed, s.jumpSpeed, s.pushStrength, s.dragStiffness);
+    for (const PhysicsObject& o : objects_) {
+        glm::quat q = glm::normalize(o.rotation);
+        fprintf(f, "object %u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %s\n",
+                (unsigned)o.shape, (unsigned)o.type, o.size.x, o.size.y, o.size.z, o.position.x, o.position.y, o.position.z, q.w,
+                q.x, q.y, q.z, o.initialVelocity.x, o.initialVelocity.y, o.initialVelocity.z, o.mass, o.friction, o.bounciness,
+                o.damping, (int)o.collide, o.color.r, o.color.g, o.color.b, o.roughness, o.metallic, o.name.c_str());
+    }
+    fclose(f);
+    return true;
+}
+
+bool PhysicsWorld::load(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) return false;
+    std::vector<PhysicsObject> objs;
+    PhysicsSettings s = settings;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string tag;
+        ls >> tag;
+        if (tag == "world") {
+            int ground = 1, show = 1, scene = 1;
+            ls >> s.gravity.x >> s.gravity.y >> s.gravity.z >> s.timestep >> s.timeScale >> s.iterations >> ground >>
+                s.groundHeight >> show >> s.groundFriction >> scene;
+            s.ground = ground != 0;
+            s.showGround = show != 0;
+            s.sceneCollision = scene != 0;
+        } else if (tag == "player") {
+            int walker = 1;
+            ls >> walker >> s.walkerHeight >> s.walkerRadius >> s.walkerMass >> s.walkSpeed >> s.jumpSpeed >> s.pushStrength >>
+                s.dragStiffness;
+            s.walker = walker != 0;
+        } else if (tag == "object") {
+            PhysicsObject o;
+            unsigned shape = 0, type = 0;
+            int collide = 1;
+            ls >> shape >> type >> o.size.x >> o.size.y >> o.size.z >> o.position.x >> o.position.y >> o.position.z >>
+                o.rotation.w >> o.rotation.x >> o.rotation.y >> o.rotation.z >> o.initialVelocity.x >> o.initialVelocity.y >>
+                o.initialVelocity.z >> o.mass >> o.friction >> o.bounciness >> o.damping >> collide >> o.color.r >> o.color.g >>
+                o.color.b >> o.roughness >> o.metallic;
+            if (!ls) continue;
+            std::getline(ls >> std::ws, o.name);
+            o.shape = (ShapeType)std::min(shape, 3u);
+            o.type = (BodyType)std::min(type, 2u);
+            o.collide = collide != 0;
+            objs.push_back(o);
+        }
+    }
+    reset();
+    settings = s;
+    objects_.clear();
+    nextId_ = 1;
+    for (PhysicsObject& o : objs) {
+        o.id = nextId_++;
+        if (o.name.empty()) o.name = std::string(shapeName(o.shape)) + "." + std::to_string(o.id);
+        objects_.push_back(o);
+    }
+    dirty_ = true;
+    return true;
+}

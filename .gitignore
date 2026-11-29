@@ -5,3 +5,5 @@ __pycache__/
 dist/
 tools/*.blend
 tools/*.blend1
+third_party/dl/
+third_party/mujoco/

@@ -109,6 +109,11 @@ foreach(entry ${SHADERS})
 endforeach()
 add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
 
+# MuJoCo (physics): prebuilt release, fetched by tools/get_mujoco.ps1 (not in git).
+if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/mujoco/include/mujoco/mujoco.h)
+  message(FATAL_ERROR "MuJoCo is missing: run  powershell -ExecutionPolicy Bypass -File tools/get_mujoco.ps1")
+endif()
+
 # ---------------------------------------------------------------- executable
 add_executable(blender_rt
   src/main.cpp
@@ -122,9 +127,15 @@ add_executable(blender_rt
   src/settings.cpp
   src/clusterlod_impl.cpp
   src/gui.cpp
+  src/physics.cpp
+  src/physics_mesh.cpp
+  src/physics_app.cpp
+  src/physics_io.cpp
   src/vma_impl.cpp)
-target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo)
-target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32)
+target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo
+  ${CMAKE_SOURCE_DIR}/third_party/mujoco/include)
+target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32
+  ${CMAKE_SOURCE_DIR}/third_party/mujoco/lib/mujoco.lib)
 target_compile_definitions(blender_rt PRIVATE
   GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL
   NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -132,3 +143,6 @@ if(MINGW)
   target_link_options(blender_rt PRIVATE -static)
 endif()
 add_dependencies(blender_rt shaders)
+# MuJoCo (physics) is a DLL: keep it next to the executable.
+add_custom_command(TARGET blender_rt POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/third_party/mujoco/bin/mujoco.dll $<TARGET_FILE_DIR:blender_rt>)

@@ -1,4 +1,5 @@
 #pragma once
+#include "physics.h"
 #include "vk_context.h"
 
 #include <glm/glm.hpp>
@@ -6,6 +7,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -140,6 +142,9 @@ public:
     void markDirty() { version_++; }
     void removeMesh(uint32_t meshId);
     void setInstances(std::vector<InstanceDesc> instances);
+    // App-owned objects (physics bodies) moving every frame, drawn on top of the bridge instances.
+    // Not part of bounds() / instanceCount(). Ids must not collide with the bridge's instance ids.
+    void setDynamicInstances(std::vector<InstanceDesc> instances);
     void clear();
 
     // Called once per frame on the main thread: uploads finished meshes, frees old buffers.
@@ -161,6 +166,16 @@ public:
     size_t instanceCount() const { return instances.size(); }
     int pendingBuilds() const { return pending; }
     uint64_t version() const { return version_; }
+    uint64_t clearCount() const { return clears_; }
+
+    // Static collision geometry (simplified, built with the meshes). Ids >= kAppMeshBase are app-owned and skipped.
+    static constexpr uint32_t kAppMeshBase = 0x7E000000u;
+    uint64_t collisionVersion() const { return collisionVersion_; }
+    const std::vector<InstanceDesc>& staticInstances() const { return instances; }
+    std::shared_ptr<const CollisionShape> collision(uint32_t meshId) const {
+        auto it = collisions.find(meshId);
+        return it == collisions.end() ? nullptr : it->second;
+    }
 
 private:
     struct BuiltMesh {
@@ -174,6 +189,7 @@ private:
         uint32_t triangleCount = 0;
         uint32_t lodLevels = 0;
         glm::vec4 sphere{0.0f};
+        std::shared_ptr<CollisionShape> collision;
     };
     struct MeshGpu {
         Buffer vertices, meshletVertices, meshletTriangles, meshlets;
@@ -208,11 +224,17 @@ private:
     std::vector<InstanceDesc> instances;
     std::unordered_map<uint32_t, glm::mat4> prevModels;
     int motionSettleFrames = 0;
+    std::vector<InstanceDesc> dynInstances;
+    std::unordered_map<uint32_t, glm::mat4> dynPrev;
+    int dynSettleFrames = 0;
 
     std::vector<std::pair<uint64_t, Buffer>> garbage;
     uint64_t currentFrame = 0;
 
     uint64_t version_ = 1;
+    uint64_t clears_ = 0;
+    uint64_t collisionVersion_ = 1;
+    std::unordered_map<uint32_t, std::shared_ptr<const CollisionShape>> collisions;
     uint64_t cpuVersion = 0;
     std::vector<GpuMesh> cpuMeshes;
     std::vector<GpuInstance> cpuInstances;

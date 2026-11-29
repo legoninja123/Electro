@@ -1,6 +1,7 @@
 #pragma once
 #include "bridge.h"
 #include "camera.h"
+#include "physics.h"
 #include "renderer.h"
 #include "scene.h"
 #include "textures.h"
@@ -9,6 +10,7 @@
 #include <glm/glm.hpp>
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct GLFWwindow;
@@ -30,10 +32,21 @@ struct Options {
     int debugMode = 0;
     std::vector<std::string> sets;
     float spin = 0.0f;  // degrees per frame (tests)
+    int physDemo = 0;   // tests: rows of the box pyramid to add
+    int physPlay = 0;   // tests: start the simulation after this many frames
+    std::string physScript;  // tests: "walk" / "grab" scripted interaction
     VkPresentModeKHR present = VK_PRESENT_MODE_MAILBOX_KHR;
 };
 
 enum class NavMode { None, Orbit, Pan, Zoom };
+
+struct PhysDrag {
+    bool active = false;
+    bool sim = false;       // spring grab during the simulation (else: moving the editor pose)
+    bool vertical = false;  // editor: move up / down (Ctrl) instead of sliding on the floor
+    uint32_t id = 0;
+    glm::vec3 planePoint{0.0f}, offset{0.0f};
+};
 
 struct App {
     Options opt;
@@ -75,6 +88,20 @@ struct App {
     uint32_t blenderViewTransform = 0, blenderLook = 0;
     float blenderExposure = 0.0f;
     uint32_t addonProtocol = 0;  // 0 = add-on too old to announce itself
+
+    // Physics
+    PhysicsWorld physics;
+    uint32_t selectedBody = 0;
+    PhysDrag physDrag;
+    bool physLmbWasDown = false, physLooking = false;
+    std::unordered_map<uint32_t, uint64_t> physMeshKeys;
+    uint64_t physSceneEpoch = ~0ull;
+    std::vector<InstanceDesc> physLastInstances;
+    bool physCameraSaved = false, physSavedFollow = false;
+    OrbitCamera physSavedCamera;
+    uint64_t physColSeen = 0, physColApplied = 0;  // scene collision version seen / turned into colliders
+    double physColTime = 0.0;
+    bool physColEnabled = false;
 
     // Input
     NavMode nav = NavMode::None;

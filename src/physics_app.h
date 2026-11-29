@@ -1,0 +1,32 @@
+#pragma once
+// Glue between the app (input, camera, renderer) and PhysicsWorld.
+#include "physics.h"
+
+#include <glm/glm.hpp>
+
+struct App;
+
+namespace physapp {
+// Mesh / instance ids of physics objects in the renderer (above anything the bridge sends).
+constexpr uint32_t kMeshBase = 0x7F000000u;
+constexpr uint32_t kGroundMesh = 0x7EFFFFFFu;
+
+void update(App& app, float dt);  // steps the simulation, uploads meshes and transforms
+// Mouse picking / dragging and the walker. Returns true when it consumed the scroll wheel.
+bool handleInput(App& app, float dt, float dx, float dy, float scroll);
+bool handleKey(App& app, int key, int mods);  // true if consumed
+
+void play(App& app);
+void pause(App& app);
+void stop(App& app);  // back to the editor poses (and the editor camera)
+void stepFrame(App& app);
+uint32_t addShape(App& app, ShapeType shape);
+void addStack(App& app, int rows);  // demo: a pyramid of boxes in front of the camera
+void deleteSelected(App& app);
+void duplicateSelected(App& app);
+
+// Mouse ray through window coordinates (pixels). False when the window has no size.
+bool cameraRay(const App& app, double mx, double my, glm::vec3& origin, glm::vec3& dir);
+// World -> window coordinates (pixels). False when behind the camera.
+bool project(const App& app, const glm::vec3& p, glm::vec2& out);
+}  // namespace physapp

@@ -1,6 +1,7 @@
 #include "gui.h"
 
 #include "app.h"
+#include "physics_app.h"
 #include "settings.h"
 
 #define GLFW_INCLUDE_NONE
@@ -9,6 +10,7 @@
 #include <imgui_internal.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
+#include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -189,7 +191,7 @@ std::string icon(uint32_t cp) {  // UTF-8 for a Segoe Fluent Icons / MDL2 code p
 }
 
 enum Category { CAT_RENDER, CAT_CAMERA, CAT_LIGHT, CAT_GI, CAT_SHADOWS, CAT_FOG, CAT_EFFECTS, CAT_COLOR, CAT_GEOMETRY,
-                CAT_SCENE, CAT_PERF, CAT_COUNT };
+                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_COUNT };
 struct CategoryInfo {
     uint32_t icon;
     const char* name;
@@ -197,7 +199,8 @@ struct CategoryInfo {
 const CategoryInfo kCategories[CAT_COUNT] = {
     {0xE7F4, "Render"},  {0xE722, "Camera"},  {0xE706, "Light"},    {0xE82F, "Global Illumination"},
     {0xE708, "Shadows"}, {0xE753, "Fog"},     {0xE9E9, "Effects"},  {0xE790, "Color"},
-    {0xE81E, "Geometry"}, {0xE80F, "Scene"},  {0xE9D9, "Performance"}};
+    {0xE81E, "Geometry"}, {0xE80F, "Scene"},  {0xE9D9, "Performance"},
+    {0xE7FC, "Physics"}};
 int g_category = CAT_RENDER;
 
 void segmented(const char* const* labels, int count, int* value) {
@@ -553,6 +556,204 @@ void perfPage(App& app) {
     }
 }
 
+// ------------------------------------------------------------------ physics
+void simButtons(App& app, bool compact) {
+    PhysicsWorld& w = app.physics;
+    SimState st = w.state();
+    ImVec2 sz = compact ? ImVec2(0, 0) : ImVec2((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3) / 4, 0);
+    auto button = [&](uint32_t ic, const char* label, const char* tip, bool on, ImVec4 col) {
+        std::string t = icon(ic) + (compact ? std::string("##") + label : std::string(" ") + label);
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, col);
+        bool r = ImGui::Button(t.c_str(), sz);
+        if (on) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+        return r;
+    };
+    if (button(0xE768, "Play", "Play the physics simulation (P)", st == SimState::Playing, ImVec4(0.18f, 0.55f, 0.30f, 1)))
+        physapp::play(app);
+    ImGui::SameLine();
+    if (button(0xE769, "Pause", "Pause (P)", st == SimState::Paused, ImVec4(0.65f, 0.50f, 0.15f, 1))) physapp::pause(app);
+    ImGui::SameLine();
+    if (button(0xE893, "Step", "Advance one frame (1/60 s)", false, ImVec4())) physapp::stepFrame(app);
+    ImGui::SameLine();
+    if (button(0xE71A, "Stop", "Stop and reset to the editor poses (Esc)", false, ImVec4())) physapp::stop(app);
+}
+
+void physicsPage(App& app) {
+    PhysicsWorld& w = app.physics;
+    PhysicsSettings& ps = w.settings;
+    bool changed = false;
+    sectionLabel("Simulation");
+    simButtons(app, false);
+    const char* stName = w.state() == SimState::Playing ? "Playing" : w.state() == SimState::Paused ? "Paused" : "Editing";
+    ImGui::TextDisabled("%s   t = %.2f s   %d contacts   %.2f ms / frame", stName, w.simTime(), w.contactCount(), w.stepMs());
+    if (!w.error().empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "%s", w.error().c_str());
+
+    sectionLabel("Add");
+    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3) / 4;
+    const ShapeType shapes[4] = {ShapeType::Box, ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder};
+    for (int i = 0; i < 4; i++) {
+        if (i) ImGui::SameLine();
+        if (ImGui::Button(shapeName(shapes[i]), ImVec2(bw, 0))) physapp::addShape(app, shapes[i]);
+    }
+    static int stackRows = 5;
+    if (ImGui::Button("Box pyramid")) physapp::addStack(app, stackRows);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
+    ImGui::SliderInt("##rows", &stackRows, 2, 12, "%d rows");
+    ImGui::SameLine();
+    if (ImGui::Button("Clear all")) {
+        w.clear();
+        app.selectedBody = 0;
+    }
+
+    sectionLabel("Objects");
+    float rows = std::clamp((float)w.objects().size(), 2.0f, 7.0f);
+    if (ImGui::BeginListBox("##objects", ImVec2(-1, ImGui::GetTextLineHeightWithSpacing() * rows + 6))) {
+        for (const PhysicsObject& o : w.objects()) {
+            char label[96];
+            snprintf(label, sizeof(label), "%s   %s##%u", o.name.c_str(), o.type == BodyType::Dynamic ? "" : bodyTypeName(o.type), o.id);
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            float r = ImGui::GetFontSize() * 0.3f;
+            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r + 2, p.y + ImGui::GetFontSize() * 0.55f), r,
+                                                        ImGui::ColorConvertFloat4ToU32(ImVec4(o.color.r, o.color.g, o.color.b, 1)));
+            ImGui::Dummy(ImVec2(r * 2 + 6, 0));
+            ImGui::SameLine();
+            if (ImGui::Selectable(label, app.selectedBody == o.id)) app.selectedBody = o.id;
+        }
+        ImGui::EndListBox();
+    }
+    if (w.objects().empty()) ImGui::TextDisabled("Add shapes above, then press Play (P).");
+
+    if (PhysicsObject* o = w.find(app.selectedBody)) {
+        sectionLabel("Selected");
+        char name[64];
+        snprintf(name, sizeof(name), "%s", o->name.c_str());
+        if (ImGui::InputText("Name", name, sizeof(name))) o->name = name;
+        int shape = (int)o->shape;
+        const char* sn[] = {"Box", "Sphere", "Capsule", "Cylinder"};
+        if (ImGui::Combo("Shape", &shape, sn, 4)) {
+            o->shape = (ShapeType)shape;
+            changed = true;
+        }
+        int type = (int)o->type;
+        const char* tn[] = {"Dynamic", "Static", "Kinematic"};
+        int before = type;
+        segmented(tn, 3, &type);
+        if (type != before) {
+            o->type = (BodyType)type;
+            changed = true;
+        }
+        helpMarker("Dynamic: moved by gravity, forces and collisions.  Static: never moves.  Kinematic: moved only by "
+                   "you (drag it during Play) and pushes everything with unlimited strength.");
+        switch (o->shape) {
+            case ShapeType::Box: changed |= ImGui::DragFloat3("Half size", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
+            case ShapeType::Sphere: changed |= ImGui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
+            default:
+                changed |= ImGui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m");
+                changed |= ImGui::DragFloat("Half length", &o->size.z, 0.01f, 0.01f, 50.0f, "%.3f m");
+                break;
+        }
+        changed |= ImGui::DragFloat3("Position", &o->position.x, 0.01f, -1e4f, 1e4f, "%.2f");
+        glm::vec3 e = glm::degrees(glm::eulerAngles(o->rotation));
+        if (ImGui::DragFloat3("Rotation", &e.x, 0.5f, -360.0f, 360.0f, "%.1f°")) {
+            o->rotation = glm::quat(glm::radians(e));
+            changed = true;
+        }
+        if (w.simulating()) ImGui::TextDisabled("Position / rotation edits apply on Stop.");
+        if (o->type == BodyType::Dynamic) {
+            changed |= ImGui::DragFloat("Mass", &o->mass, 0.05f, 0.01f, 10000.0f, "%.2f kg", ImGuiSliderFlags_Logarithmic);
+            changed |= ImGui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
+            changed |= ImGui::SliderFloat("Damping", &o->damping, 0.0f, 2.0f, "%.3f");
+        }
+        changed |= ImGui::SliderFloat("Friction", &o->friction, 0.0f, 2.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Bounciness", &o->bounciness, 0.0f, 1.0f, "%.2f");
+        changed |= ImGui::Checkbox("Collisions", &o->collide);
+        ImGui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
+        ImGui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
+        if (ImGui::Button("Duplicate  (Shift+D)")) physapp::duplicateSelected(app);
+        ImGui::SameLine();
+        if (ImGui::Button("Delete  (Del)")) physapp::deleteSelected(app);
+    }
+
+    sectionLabel("World");
+    changed |= ImGui::DragFloat3("Gravity", &ps.gravity.x, 0.05f, -100.0f, 100.0f, "%.2f");
+    ImGui::SliderFloat("Time scale", &ps.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+    float hz = 1.0f / ps.timestep;
+    if (ImGui::SliderFloat("Solver rate", &hz, 100.0f, 2000.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic)) {
+        ps.timestep = 1.0f / hz;
+        changed = true;
+    }
+    changed |= ImGui::SliderInt("Iterations", &ps.iterations, 4, 200);
+    changed |= ImGui::Checkbox("Ground plane", &ps.ground);
+    if (ps.ground) {
+        ImGui::SameLine();
+        ImGui::Checkbox("Visible", &ps.showGround);
+        changed |= ImGui::DragFloat("Ground height", &ps.groundHeight, 0.01f, -1000.0f, 1000.0f, "%.2f m");
+        changed |= ImGui::SliderFloat("Ground friction", &ps.groundFriction, 0.0f, 2.0f, "%.2f");
+    }
+
+    sectionLabel("Player");
+    ImGui::Checkbox("Walk during Play", &ps.walker);
+    helpMarker("Play puts you in the scene as a capsule body: arrows / WASD walk, Shift runs, Space jumps, right or "
+               "middle mouse drag looks around, left mouse grabs objects, the wheel pushes / pulls them. Esc stops.");
+    if (ps.walker) {
+        changed |= ImGui::SliderFloat("Height", &ps.walkerHeight, 0.5f, 3.0f, "%.2f m");
+        changed |= ImGui::SliderFloat("Radius", &ps.walkerRadius, 0.1f, 0.8f, "%.2f m");
+        changed |= ImGui::SliderFloat("Body mass", &ps.walkerMass, 10.0f, 300.0f, "%.0f kg");
+        ImGui::SliderFloat("Walk speed", &ps.walkSpeed, 0.5f, 12.0f, "%.1f m/s");
+        ImGui::SliderFloat("Jump speed", &ps.jumpSpeed, 0.0f, 12.0f, "%.1f m/s");
+        ImGui::SliderFloat("Push strength", &ps.pushStrength, 0.0f, 1.0f, "%.2f");
+    }
+    ImGui::SliderFloat("Grab stiffness", &ps.dragStiffness, 2.0f, 60.0f, "%.0f");
+    sectionLabel("Backend");
+    ImGui::TextDisabled("%s, %.0f Hz fixed step, %d steps last frame", w.backendName().c_str(), 1.0f / ps.timestep,
+                        w.stepsLastFrame());
+    if (changed) w.changed();
+}
+
+// Selection box, grab line and crosshair drawn over the viewport.
+void physicsOverlay(App& app) {
+    PhysicsWorld& w = app.physics;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (const PhysicsObject* o = w.find(app.selectedBody)) {
+        glm::vec3 p;
+        glm::quat q;
+        if (w.pose(o->id, p, q)) {
+            glm::vec3 h = o->size;
+            if (o->shape == ShapeType::Sphere) h = glm::vec3(o->size.x);
+            else if (o->shape == ShapeType::Capsule) h = glm::vec3(o->size.x, o->size.x, o->size.z + o->size.x);
+            else if (o->shape == ShapeType::Cylinder) h = glm::vec3(o->size.x, o->size.x, o->size.z);
+            h *= 1.02f;
+            glm::vec2 s[8];
+            bool ok[8];
+            for (int i = 0; i < 8; i++) {
+                glm::vec3 c((i & 1) ? h.x : -h.x, (i & 2) ? h.y : -h.y, (i & 4) ? h.z : -h.z);
+                ok[i] = physapp::project(app, p + q * c, s[i]);
+            }
+            ImU32 col = IM_COL32(255, 160, 40, 230);
+            for (int i = 0; i < 8; i++)
+                for (int b = 1; b < 8; b <<= 1)
+                    if (!(i & b) && ok[i] && ok[i | b]) dl->AddLine(ImVec2(s[i].x, s[i].y), ImVec2(s[i | b].x, s[i | b].y), col, 1.5f);
+        }
+    }
+    if (w.grabbing()) {
+        glm::vec2 a;
+        if (physapp::project(app, w.grabPoint(), a)) {
+            double mx, my;
+            glfwGetCursorPos(app.window, &mx, &my);
+            dl->AddLine(ImVec2(a.x, a.y), ImVec2((float)mx, (float)my), IM_COL32(255, 200, 80, 200), 2.0f);
+            dl->AddCircleFilled(ImVec2(a.x, a.y), 4.0f, IM_COL32(255, 200, 80, 255));
+        }
+    }
+    if (w.walkerActive()) {  // crosshair
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImVec2 c(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f);
+        dl->AddCircleFilled(c, 2.5f, IM_COL32(255, 255, 255, 200));
+    }
+}
+
 void propertiesPanel(App& app) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     float scale = ImGui::GetStyle().FontScaleDpi;
@@ -608,6 +809,7 @@ void propertiesPanel(App& app) {
         case CAT_GEOMETRY: geometryPage(app); break;
         case CAT_SCENE: scenePage(app); break;
         case CAT_PERF: perfPage(app); break;
+        case CAT_PHYSICS: physicsPage(app); break;
         default: break;
     }
     ImGui::PopItemWidth();
@@ -680,6 +882,11 @@ void helpWindow(App& app) {
         row("Home / Numpad .", "Frame all");
         row("Numpad + / -", "Zoom");
         row("Shift + `", "Walk mode (WASD, Q/E, Shift fast, wheel speed)");
+        row("Arrow keys / Page Up, Down", "Fly the camera (Shift faster)");
+        row("Left mouse", "Select / move physics objects (Ctrl: up / down)");
+        row("P / Esc", "Play-pause physics / stop and reset");
+        row("Del, Shift+D", "Delete / duplicate the selected object");
+        row("During Play", "Arrows/WASD walk, Space jump, RMB look, LMB grab, wheel push/pull");
         row("N", "Toggle properties");
         row("Ctrl + Space", "Hide / show the whole UI");
         row("F11", "Fullscreen");
@@ -761,6 +968,14 @@ void build(App& app) {
                 if (ImGui::MenuItem("Screenshot with UI", "Shift+F12")) app.screenshotRequest = 2;
                 ImGui::Separator();
                 if (ImGui::MenuItem("Save settings")) { saveSettings(app, "blender_rt_settings.ini"); app.toast("Settings saved"); }
+                if (ImGui::MenuItem("Save physics scene")) {
+                    app.toast(app.physics.save("blender_rt_physics.txt") ? "Physics scene saved" : "Could not save the physics scene");
+                }
+                if (ImGui::MenuItem("Reload physics scene")) {
+                    physapp::stop(app);
+                    app.selectedBody = 0;
+                    app.toast(app.physics.load("blender_rt_physics.txt") ? "Physics scene loaded" : "No saved physics scene");
+                }
                 if (ImGui::MenuItem("Reset settings")) { resetSettings(app); app.toast("Settings reset"); }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Quit", "Ctrl+Q")) glfwSetWindowShouldClose(app.window, 1);
@@ -797,6 +1012,20 @@ void build(App& app) {
                 ImGui::MenuItem("Controls", nullptr, &app.showHelp);
                 ImGui::EndMenu();
             }
+            // simulation controls in the middle of the menu bar
+            {
+                float bw = ImGui::GetFrameHeight() * 4.6f;
+                ImGui::SameLine(ImGui::GetWindowWidth() * 0.5f - bw * 0.5f);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 0));
+                simButtons(app, true);
+                ImGui::PopStyleVar();
+                if (app.physics.simulating()) {
+                    ImGui::SameLine();
+                    bool playing = app.physics.state() == SimState::Playing;
+                    ImGui::TextColored(playing ? ImVec4(0.4f, 0.9f, 0.55f, 1) : ImVec4(1, 0.8f, 0.3f, 1), "%s %.1f s",
+                                       playing ? "SIMULATING" : "PAUSED", app.physics.simTime());
+                }
+            }
             // right-aligned status
             char status[128];
             snprintf(status, sizeof(status), "%s   %.0f fps", app.bridge.connected() ? "● Blender" : "○ Blender", app.fps);
@@ -821,13 +1050,18 @@ void build(App& app) {
         ImGui::Begin("##statusbar", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking |
                          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove);
-        if (app.camera.walking())
+        if (app.physics.walkerActive())
+            ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.55f, 1), "PLAY   Arrows/WASD walk · Shift run · Space jump · RMB look · LMB grab (wheel push/pull) · P pause · Esc stop");
+        else if (app.physics.simulating())
+            ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.55f, 1), "PLAY   LMB grab and throw objects (wheel push/pull) · MMB orbit · P pause · Esc stop");
+        else if (app.camera.walking())
             ImGui::TextColored(kAccent, "WALK   WASD move · Q/E down/up · Shift fast · Wheel speed · LMB/Enter confirm · RMB/Esc cancel");
         else
-            ImGui::TextDisabled("MMB orbit · Shift+MMB pan · Wheel zoom · Numpad views · Home frame all · Shift+` walk · N properties");
+            ImGui::TextDisabled("MMB orbit · Shift+MMB pan · Wheel zoom · Arrows fly · LMB select/move (Ctrl up/down) · P play · Shift+` walk · N properties");
         ImGui::End();
         ImGui::PopStyleVar(2);
 
+        physicsOverlay(app);
         if (app.showProperties) propertiesPanel(app);
         if (app.showHelp) helpWindow(app);
         toasts(app);
