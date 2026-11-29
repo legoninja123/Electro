@@ -12,3 +12,4 @@ tools/tests/*.dll
 .venv/
 third_party/menagerie/
 runs/
+MUJOCO_LOG.TXT
