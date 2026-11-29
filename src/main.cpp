@@ -517,6 +517,10 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--phys-demo") o.physDemo = atoi(next());
         else if (a == "--phys-play") o.physPlay = atoi(next());
         else if (a == "--phys-script") o.physScript = next();
+        else if (a == "--ultra") o.ultra = true;
+        else if (a == "--cheap-render") o.cheapRender = true;
+        else if (a == "--phys-nosleep") o.physNoSleep = true;
+        else if (a == "--phys-stress") o.physStress = atoi(next());
     }
     return o;
 }
@@ -537,6 +541,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Unknown setting: %s\n", kv.c_str());
     }
     app.showUi = app.opt.ui;
+    if (app.opt.ultra) app.perfMode = app.physics.settings.maxSpeed = true;
+    if (app.opt.cheapRender) app.perfMode = true;
     app.testGrid = app.opt.grid;
 
     if (!glfwInit()) return 1;
@@ -567,6 +573,7 @@ int main(int argc, char** argv) {
     int fpsFrames = 0, readyFrames = 0;
     uint64_t frameIndex = 0;
     uint64_t physStartFrame = 0, physPlayFrame = 0;
+    RenderSettings perfSettings;
     glm::vec3 physWalkStart(0.0f), physGrabTarget(0.0f);
     float physMaxFrameMs = 0.0f;
     float cpuAccum = 0;
@@ -623,6 +630,19 @@ int main(int argc, char** argv) {
                 app.opt.physDemo = 0;
                 physStartFrame = frameIndex;
             }
+            if (app.opt.physStress > 0) {  // tests: a grid of small boxes raining down
+                int n = app.opt.physStress, side = (int)std::ceil(std::sqrt((float)n));
+                for (int k = 0; k < n; k++) {
+                    uint32_t id = app.physics.add(ShapeType::Box, glm::vec3((k % side - side * 0.5f) * 0.3f, (k / side - side * 0.5f) * 0.3f,
+                                                                            1.0f + 0.25f * (k % 7)));
+                    app.physics.find(id)->size = glm::vec3(0.1f);
+                }
+                app.physics.settings.walker = false;
+                if (app.opt.physNoSleep) app.physics.settings.sleep = false;
+                app.physics.changed();
+                app.opt.physStress = 0;
+                physStartFrame = frameIndex;
+            }
             if (app.opt.physPlay > 0 && frameIndex >= physStartFrame + (uint64_t)app.opt.physPlay) {
                 physapp::play(app);
                 app.opt.physPlay = 0;
@@ -642,6 +662,15 @@ int main(int argc, char** argv) {
                     app.physics.spawnWalker(glm::vec3(c.x, c.y, feet));
                 }
                 if (f == 2) physWalkStart = app.physics.walkerFeet();
+            }
+            // "wave": render-path stress (editor poses moved every frame, no physics)
+            if (app.opt.physScript == "wave" && physStartFrame && frameIndex > physStartFrame + 5) {
+                float t = (float)(frameIndex - physStartFrame) * 0.05f;
+                int k = 0;
+                for (const PhysicsObject& o : app.physics.objects()) {
+                    PhysicsObject* po = app.physics.find(o.id);
+                    po->position.z = 1.0f + 0.5f * std::sin(t + 0.37f * (float)k++);
+                }
             }
             // "add": add shapes while playing; the worst frame time around it shows any hitch.
             if (physPlayFrame && app.opt.physScript == "add" && frameIndex >= physPlayFrame + 120 && frameIndex <= physPlayFrame + 180 &&
@@ -692,7 +721,9 @@ int main(int argc, char** argv) {
         // Emitters shaded as rectangle lights leave the GI (only while the conversion is on and in use).
         bool emittersOn = app.settings.emitterLights && light.fromBlender;
         app.scene.setEmitterMeshes(emittersOn ? app.emitterMeshIds : std::vector<uint32_t>{});
-        bool ok = app.renderer.drawFrame(app.scene, cam, light, app.settings,
+        if (app.perfMode) perfSettings = performanceSettings(app.settings);
+        const RenderSettings& rsUsed = app.perfMode ? perfSettings : app.settings;
+        bool ok = app.renderer.drawFrame(app.scene, cam, light, rsUsed,
                                          [&](VkCommandBuffer cmd) { gui::render(cmd); });
         {
             std::string shot = app.renderer.takeScreenshotResult();
@@ -747,6 +778,10 @@ int main(int argc, char** argv) {
                     printf("WALKER start=(%.2f %.2f %.2f) feet=(%.2f %.2f %.2f) grounded=%d\n", physWalkStart.x, physWalkStart.y,
                            physWalkStart.z, f.x, f.y, f.z, (int)app.physics.walkerGrounded());
                 }
+                if (app.opt.physScript == "wave") printf("WAVE objects=%zu fps=%.1f cpu_ms=%.2f gpu_ms=%.2f scene_prepare_ms=%.3f%c", app.physics.objects().size(), app.fps, app.cpuMs, app.renderer.gpuMs, app.scene.prepareMs, 10);
+                if (app.physics.simulating())
+                    printf("SPEED steps_per_s=%.0f realtime_x=%.2f cpu_ms=%.2f physics_ms=%.2f fps=%.1f%c", app.physics.stepsPerSecond(),
+                           app.physics.realtimeFactor(), app.cpuMs, app.physics.stepMs(), app.fps, 10);
                 if (app.opt.physScript.rfind("add", 0) == 0) printf("HITCH max_frame_ms=%.1f compile_ms=%.1f objects=%zu%c", physMaxFrameMs,
                                                         app.physics.compileMs(), app.physics.objects().size(), 10);
                 if (app.physics.grabbing()) {

@@ -755,13 +755,16 @@ void simButtons(App& app, bool compact) {
         float bh = ImGui::GetWindowHeight(), bw2 = bh * 1.3f;
         ImVec2 p(ImGui::GetCursorScreenPos().x, ImGui::GetWindowPos().y);
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw2 * 4, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
-        struct B { uint32_t ic; const char* tip; bool on; ImVec4 col; int action; } bs[4] = {
+        dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw2 * 5, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
+        bool ultra = app.perfMode && w.settings.maxSpeed;
+        struct B { uint32_t ic; const char* tip; bool on; ImVec4 col; int action; } bs[5] = {
             {0xE768, "Play (P)", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
             {0xE769, "Pause (P)", st == SimState::Paused, ImVec4(1.0f, 0.78f, 0.30f, 1), 1},
             {0xE893, "Step one frame", false, ImVec4(), 2},
-            {0xE71A, "Stop and reset (Esc)", false, ImVec4(), 3}};
-        for (int i = 0; i < 4; i++) {
+            {0xE71A, "Stop and reset (Esc)", false, ImVec4(), 3},
+            {0xE945, "Ultra performance: cheap rendering, physics as fast as possible (training)", ultra,
+             ImVec4(1.0f, 0.82f, 0.25f, 1), 4}};
+        for (int i = 0; i < 5; i++) {
             ImGui::PushID(i);
             ImVec2 a(p.x + bw2 * i, p.y);
             ImGui::SetCursorScreenPos(a);
@@ -778,11 +781,16 @@ void simButtons(App& app, bool compact) {
                 if (bs[i].action == 0) physapp::play(app);
                 else if (bs[i].action == 1) physapp::pause(app);
                 else if (bs[i].action == 2) physapp::stepFrame(app);
-                else physapp::stop(app);
+                else if (bs[i].action == 3) physapp::stop(app);
+                else {
+                    app.perfMode = w.settings.maxSpeed = !ultra;
+                    app.renderer.resetHistory();
+                    app.toast(!ultra ? "Ultra performance on" : "Ultra performance off");
+                }
             }
             ImGui::PopID();
         }
-        ImGui::SetCursorScreenPos(ImVec2(p.x + bw2 * 4 + 8, ImGui::GetCursorScreenPos().y));
+        ImGui::SetCursorScreenPos(ImVec2(p.x + bw2 * 5 + 8, ImGui::GetCursorScreenPos().y));
         return;
     }
     ImVec2 sz = compact ? ImVec2(ImGui::GetFrameHeight() * 1.35f, ImGui::GetFrameHeight() - 4)
@@ -815,6 +823,27 @@ void physicsPage(App& app) {
     ImGui::TextDisabled("%s   t = %.2f s   %d contacts   %.2f ms / frame", stName, w.simTime(), w.contactCount(), w.stepMs());
     if (w.compiling()) ImGui::TextColored(kAccent, "Updating physics model in the background...");
     if (!w.error().empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "%s", w.error().c_str());
+
+    sectionLabel("Performance");
+    {
+        bool ultra = app.perfMode && ps.maxSpeed;
+        if (ui::Checkbox("Ultra performance mode", &ultra)) {
+            app.perfMode = ps.maxSpeed = ultra;
+            app.renderer.resetHistory();
+        }
+        helpMarker("For training and big simulations: rendering drops every expensive effect (GI, reflections, "
+                   "soft and local shadows, AO, fog, bloom; half resolution) and physics runs as fast as the CPU "
+                   "allows instead of in real time. Your render settings are kept and come back when it is off.");
+        ui::Checkbox("Cheap rendering", &app.perfMode);
+        ui::Checkbox("Physics as fast as possible", &ps.maxSpeed);
+        helpMarker("Not real time: each frame, all the time left until the next redraw is spent stepping physics.");
+        ImGui::BeginDisabled(!ps.maxSpeed);
+        ui::SliderFloat("Redraw rate", &ps.renderHz, 5.0f, 120.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic);
+        ImGui::EndDisabled();
+        if (w.simulating())
+            ImGui::TextDisabled("%.0f steps/s   %.1fx real time   %.1f ms physics / frame", w.stepsPerSecond(),
+                                w.realtimeFactor(), w.stepMs());
+    }
 
     sectionLabel("Add");
     float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3) / 4;
@@ -1304,7 +1333,7 @@ void build(App& app) {
             // simulation controls in the middle of the menu bar
             {
                 float bh = ImGui::GetWindowHeight();
-                float bw = bh * 1.3f * 4;
+                float bw = bh * 1.3f * 5;
                 ImGui::SameLine(ImGui::GetWindowWidth() * 0.5f - bw * 0.5f);
                 simButtons(app, true);
                 if (app.physics.simulating()) {

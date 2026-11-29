@@ -7,6 +7,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <cstdint>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -60,6 +61,11 @@ struct PhysicsSettings {
     float jumpSpeed = 4.5f;      // m/s upwards
     float pushStrength = 1.0f;   // how hard the walker pushes objects (0..1)
     float dragStiffness = 15.0f; // mouse drag spring (natural frequency, 1/s)
+    // Training: physics runs as fast as the CPU allows (not real time); the window is redrawn renderHz times a
+    // second and every millisecond in between goes to physics.
+    bool sleep = true;            // bodies at rest stop costing solver time
+    bool maxSpeed = false;
+    float renderHz = 30.0f;
 };
 
 enum class SimState { Edit, Playing, Paused };
@@ -108,6 +114,8 @@ public:
     double simTime() const;
     int stepsLastFrame() const { return stepsLastFrame_; }
     float stepMs() const { return stepMs_; }
+    float stepsPerSecond() const { return stepsPerSec_; }   // solver steps per real second
+    float realtimeFactor() const { return realtimeFactor_; } // simulated seconds per real second
     int contactCount() const;
     bool compiling() const;
     bool starting() const { return startPending_; }  // Play pressed, its model is still compiling  // a model is being compiled in the background
@@ -150,12 +158,18 @@ private:
     struct Impl;
     Impl* impl_;
     std::vector<PhysicsObject> objects_;
+    mutable std::unordered_map<uint32_t, size_t> index_;  // id -> position in objects_ (rebuilt when stale)
+    mutable bool indexDirty_ = true;
+    const PhysicsObject* lookup(uint32_t id) const;
     uint32_t nextId_ = 1;
     bool dirty_ = true;
     SimState state_ = SimState::Edit;
     double accumulator_ = 0.0;
     int stepsLastFrame_ = 0;
     float stepMs_ = 0.0f;
+    float stepsPerSec_ = 0.0f, realtimeFactor_ = 0.0f;
+    double statReal_ = 0.0, statSim_ = 0.0;
+    long long statSteps_ = 0;
     std::string error_;
     std::shared_ptr<const std::vector<std::vector<glm::vec3>>> scenePieces_;
     float compileMs_ = 0.0f;

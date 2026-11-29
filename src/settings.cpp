@@ -130,3 +130,19 @@ void applyQualityPreset(App& app, int preset) {
         default: break;
     }
 }
+
+RenderSettings performanceSettings(const RenderSettings& in) {
+    RenderSettings r = in;
+    if (r.taa) r.upscaleMode = std::max(r.upscaleMode, 3u);  // half resolution, rebuilt by TAA
+    r.gi = r.giSpecular = r.ssr = r.screenGI = r.giMultiBounce = false;
+    r.ao = false;
+    r.fog = false;
+    r.softShadows = r.contactShadows = r.localShadows = false;
+    r.shadowResolution = 1024;
+    r.shadowDistance = std::min(r.shadowDistance, 60.0f);
+    r.shadowCache = true;
+    r.lodPixels = std::max(r.lodPixels, 2.0f);
+    r.dof = r.motionBlur = false;
+    r.bloom = false;
+    return r;
+}

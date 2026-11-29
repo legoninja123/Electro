@@ -6,6 +6,8 @@
 #include "clusterlod.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 // ------------------------------------------------------------------ thread pool
@@ -258,22 +260,66 @@ glm::vec4 Scene::worldSphere(const InstanceDesc& i) const {
 
 void Scene::setDynamicInstances(std::vector<InstanceDesc> list) {
     bool sameSet = list.size() == dynInstances.size();
-    for (size_t i = 0; sameSet && i < list.size(); i++)
-        sameSet = list[i].id == dynInstances[i].id && list[i].meshId == dynInstances[i].meshId;
-    dynPrev.clear();
-    for (size_t i = 0; i < dynInstances.size(); i++) {
-        dynPrev[dynInstances[i].id] = dynInstances[i].model;
-        if (!sameSet || memcmp(&dynInstances[i].model, &list[i].model, sizeof(glm::mat4)) != 0) {
-            movedSpheres.push_back(worldSphere(dynInstances[i]));
-            if (sameSet) movedSpheres.push_back(worldSphere(list[i]));
-        }
+    for (size_t i = 0; sameSet && i < list.size(); i++) {
+        const InstanceDesc &a = list[i], &b = dynInstances[i];
+        sameSet = a.id == b.id && a.meshId == b.meshId && a.hasMaterial == b.hasMaterial && a.color == b.color &&
+                  a.roughness == b.roughness && a.metallic == b.metallic;  // a new look needs the full rebuild
     }
-    if (!sameSet)
-        for (const InstanceDesc& i : list) movedSpheres.push_back(worldSphere(i));
+    static const bool forceFull = getenv("BRT_FULL_REBUILD") != nullptr;  // A/B testing of the fast path
+    if (sameSet && !forceFull) {
+        // Transforms only: the GPU arrays are patched in place (no rebuild), shadow / culling caches stay valid.
+        for (size_t i = 0; i < list.size(); i++) {
+            dynPrevModels[i] = dynInstances[i].model;
+            if (memcmp(&dynInstances[i].model, &list[i].model, sizeof(glm::mat4)) != 0) {
+                movedSpheres.push_back(worldSphere(dynInstances[i]));
+                movedSpheres.push_back(worldSphere(list[i]));
+            }
+        }
+        dynInstances = std::move(list);
+        dynSettleFrames = 2;
+        xformVersion_++;
+        return;
+    }
+    if (sameSet) {  // (A/B testing only) the previous path: rebuild + re-upload every instance
+        for (size_t i = 0; i < list.size(); i++) dynPrevModels[i] = dynInstances[i].model;
+        dynInstances = std::move(list);
+        dynSettleFrames = 2;
+        version_++;
+        return;
+    }
+    for (const InstanceDesc& i : dynInstances) movedSpheres.push_back(worldSphere(i));
+    for (const InstanceDesc& i : list) movedSpheres.push_back(worldSphere(i));
     dynInstances = std::move(list);
+    dynPrevModels.resize(dynInstances.size());
+    for (size_t i = 0; i < dynInstances.size(); i++) dynPrevModels[i] = dynInstances[i].model;
     dynSettleFrames = 2;
-    if (sameSet && movedSpheres.size() < 8192) version_++;  // transforms only: shadows / culling caches stay valid
-    else bump();
+    bump();
+}
+
+void Scene::updateDynamicGpu() {
+    for (size_t i = 0; i < dynInstances.size() && i < dynGpuIndex.size(); i++) {
+        int32_t gi = dynGpuIndex[i];
+        if (gi < 0) continue;
+        const InstanceDesc& inst = dynInstances[i];
+        auto mit = meshes.find(inst.meshId);
+        if (mit == meshes.end()) continue;
+        GpuInstance& g = cpuInstances[gi];
+        g.model = inst.model;
+        g.prevModel = dynPrevModels[i];
+        glm::mat3 m3(inst.model);
+        glm::mat3 nm = glm::transpose(glm::inverse(m3));
+        memcpy(g.normalMatrix, &nm[0][0], sizeof(g.normalMatrix));
+        float sx = glm::length(m3[0]), sy = glm::length(m3[1]), sz = glm::length(m3[2]);
+        float smax = std::max(sx, std::max(sy, sz)), smin = std::min(sx, std::min(sy, sz));
+        g.maxScale = smax;
+        g.flags &= ~(INST_MIRRORED | INST_NONUNIFORM);
+        if (glm::determinant(m3) < 0.0f) g.flags |= INST_MIRRORED;
+        if (smin <= 0.0f || smax / smin > 1.001f) g.flags |= INST_NONUNIFORM;
+        const glm::vec4& sp = mit->second.sphere;
+        g.boundsSphere = glm::vec4(glm::vec3(inst.model * glm::vec4(glm::vec3(sp), 1.0f)), sp.w * smax);
+        if (i < dynTransGroup.size() && dynTransGroup[i] >= 0) transGroups[dynTransGroup[i]].center = glm::vec3(g.boundsSphere);
+    }
+    cpuXformVersion = xformVersion_;
 }
 
 void Scene::clear() {
@@ -283,7 +329,7 @@ void Scene::clear() {
     instances.clear();
     prevModels.clear();
     dynInstances.clear();
-    dynPrev.clear();
+    dynPrevModels.clear();
     collisions.clear();
     collisionVersion_++;
     clears_++;
@@ -299,8 +345,8 @@ void Scene::update(uint64_t frameIndex) {
         version_++;
     }
     if (dynSettleFrames > 0 && --dynSettleFrames == 0) {
-        dynPrev.clear();
-        version_++;
+        for (size_t i = 0; i < dynInstances.size(); i++) dynPrevModels[i] = dynInstances[i].model;
+        xformVersion_++;
     }
 
     std::vector<BuiltMesh> ready;
@@ -365,6 +411,9 @@ void Scene::rebuildCpuArrays() {
                              m.meshlets.address, m.meshletCount, m.triangleCount});
     }
     size_t staticCount = instances.size();
+    dynGpuIndex.assign(dynInstances.size(), -1);
+    dynTransGroup.assign(dynInstances.size(), -1);
+    dynFirstGpu = -1;
     for (size_t ii = 0; ii < staticCount + dynInstances.size(); ii++) {
         bool dyn = ii >= staticCount;
         const InstanceDesc& inst = dyn ? dynInstances[ii - staticCount] : instances[ii];
@@ -373,9 +422,12 @@ void Scene::rebuildCpuArrays() {
         const MeshGpu& m = meshes[inst.meshId];
         GpuInstance g{};
         g.model = inst.model;
-        const auto& prevMap = dyn ? dynPrev : prevModels;
-        auto pm = prevMap.find(inst.id);
-        g.prevModel = pm != prevMap.end() ? pm->second : inst.model;
+        if (dyn) {
+            g.prevModel = dynPrevModels[ii - staticCount];
+        } else {
+            auto pm = prevModels.find(inst.id);
+            g.prevModel = pm != prevModels.end() ? pm->second : inst.model;
+        }
         glm::mat3 m3(inst.model);
         glm::mat3 nm = glm::transpose(glm::inverse(m3));
         memcpy(g.normalMatrix, &nm[0][0], sizeof(g.normalMatrix));
@@ -386,9 +438,9 @@ void Scene::rebuildCpuArrays() {
         if (glm::determinant(m3) < 0.0f) g.flags |= INST_MIRRORED;
         if (smin <= 0.0f || smax / smin > 1.001f) g.flags |= INST_NONUNIFORM;
         if (m.mat.flags & MAT_DOUBLE_SIDED) g.flags |= INST_DOUBLE_SIDED;
-        g.baseColor = m.mat.baseColor;
-        g.metallic = m.mat.metallic;
-        g.roughness = m.mat.roughness;
+        g.baseColor = inst.hasMaterial ? inst.color : m.mat.baseColor;
+        g.metallic = inst.hasMaterial ? inst.metallic : m.mat.metallic;
+        g.roughness = inst.hasMaterial ? inst.roughness : m.mat.roughness;
         g.emission = m.mat.emission;
         g.texBase = textures->slot(m.mat.texBase);
         g.texMetal = textures->slot(m.mat.texMetal);
@@ -413,6 +465,11 @@ void Scene::rebuildCpuArrays() {
         g.boundsSphere = glm::vec4(glm::vec3(inst.model * glm::vec4(glm::vec3(m.sphere), 1.0f)), m.sphere.w * smax);
         uint32_t gi = (uint32_t)cpuInstances.size();
         cpuInstances.push_back(g);
+        if (dyn) {
+            dynGpuIndex[ii - staticCount] = (int32_t)gi;
+            if (dynFirstGpu < 0) dynFirstGpu = (int32_t)gi;
+            if (g.flags & INST_TRANSPARENT) dynTransGroup[ii - staticCount] = (int32_t)transGroups.size();
+        }
         if (g.flags & (INST_TRANSPARENT | INST_ALPHA_CLIP))
             for (uint32_t s = 0; s < m.meshletCount; s += 32) cpuMaskTasks.push_back({gi, s});
         if (g.flags & INST_TRANSPARENT) {
@@ -436,6 +493,7 @@ void Scene::rebuildCpuArrays() {
         boundsRadius = 0.0f;
     }
     cpuVersion = version_;
+    cpuXformVersion = xformVersion_;
 }
 
 void Scene::ensure(Buffer& b, size_t bytes) {
@@ -453,9 +511,16 @@ void Scene::setEmitterMeshes(std::vector<uint32_t> ids) {
 }
 
 SceneGpuView Scene::prepare(uint32_t slot, const glm::vec3& camPos) {
+    auto tPrep = std::chrono::high_resolution_clock::now();
+    struct PrepTimer {
+        float& out;
+        std::chrono::high_resolution_clock::time_point t;
+        ~PrepTimer() { out = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t).count(); }
+    } prepTimer{prepareMs, tPrep};
     SlotBuffers& s = slots[slot];
     if (s.version != version_) {
         if (cpuVersion != version_) rebuildCpuArrays();
+        if (cpuXformVersion != xformVersion_) updateDynamicGpu();
         size_t mb = cpuMeshes.size() * sizeof(GpuMesh);
         size_t ib = cpuInstances.size() * sizeof(GpuInstance);
         size_t tb = cpuTasks.size() * sizeof(glm::uvec2);
@@ -475,6 +540,17 @@ SceneGpuView Scene::prepare(uint32_t slot, const glm::vec3& camPos) {
         ctx->flush(s.maskTasks);
         s.maskTaskCount = (uint32_t)cpuMaskTasks.size();
         s.version = version_;
+        s.xformVersion = xformVersion_;
+    } else if (s.xformVersion != xformVersion_) {
+        // Only moving objects changed: patch their transforms and upload just that tail of the instance array.
+        if (cpuXformVersion != xformVersion_) updateDynamicGpu();
+        if (dynFirstGpu >= 0 && (size_t)dynFirstGpu < cpuInstances.size()) {
+            size_t off = (size_t)dynFirstGpu * sizeof(GpuInstance);
+            memcpy((uint8_t*)s.instances.mapped + off, cpuInstances.data() + dynFirstGpu,
+                   (cpuInstances.size() - dynFirstGpu) * sizeof(GpuInstance));
+            ctx->flush(s.instances);
+        }
+        s.xformVersion = xformVersion_;
     }
     // Transparent objects back to front (rebuilt every frame: the camera moves).
     uint32_t transCount = 0;

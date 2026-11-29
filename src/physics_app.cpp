@@ -23,12 +23,12 @@ uint64_t fnv(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
     return h;
 }
 
-// Everything that changes the render mesh / material of an object.
+// Everything that changes the render mesh of an object (its look is per instance).
 uint64_t meshKey(const PhysicsObject& o) {
     struct K {
         uint32_t shape;
-        float size[3], color[3], rough, metal;
-    } k{(uint32_t)o.shape, {o.size.x, o.size.y, o.size.z}, {o.color.r, o.color.g, o.color.b}, o.roughness, o.metallic};
+        float size[3];
+    } k{(uint32_t)o.shape, {o.size.x, o.size.y, o.size.z}};
     if (o.shape == ShapeType::Sphere) k.size[1] = k.size[2] = 0.0f;
     if (o.shape == ShapeType::Capsule || o.shape == ShapeType::Cylinder) k.size[1] = 0.0f;
     return fnv(&k, sizeof(k));
@@ -91,13 +91,10 @@ bool rayPlane(const glm::vec3& o, const glm::vec3& d, const glm::vec3& pp, const
     return true;
 }
 
-void uploadMesh(App& a, uint32_t meshId, ShapeType shape, const glm::vec3& size, const glm::vec3& color, float rough, float metal) {
+void uploadMesh(App& a, uint32_t meshId, ShapeType shape, const glm::vec3& size) {
     std::vector<float> p, n;
     buildPrimitiveMesh(shape, size, p, n);
-    Material m;
-    m.baseColor = glm::vec4(color, 1.0f);
-    m.roughness = rough;
-    m.metallic = metal;
+    Material m;  // white: each instance brings its own colour
     a.scene.submitMesh(meshId, m, std::move(p), std::move(n));
 }
 // A convex hull needs volume: flat pieces get thickness (pushed back along their plane normal), points and
@@ -384,62 +381,76 @@ void update(App& a, float dt) {
         a.followBlender = false;
     }
 
-    // ---- render meshes (rebuilt only when shape / size / look change)
+    // ---- render meshes: one per distinct shape + size, shared by every object using it (instancing);
+    // the colour / roughness / metal travel with each instance.
     if (a.scene.clearCount() != a.physSceneEpoch) {  // the scene was cleared: our meshes are gone too
         a.physSceneEpoch = a.scene.clearCount();
-        a.physMeshKeys.clear();
+        a.physShapeMeshes.clear();
+        a.physGroundMesh = false;
         a.physLastInstances.clear();
     }
-    std::unordered_set<uint32_t> alive;
-    for (const PhysicsObject& o : w.objects()) {
-        uint32_t mid = kMeshBase + o.id;
-        alive.insert(mid);
+    std::vector<uint32_t> meshOf(w.objects().size());
+    std::unordered_map<uint64_t, bool> used;
+    used.reserve(a.physShapeMeshes.size() + 4);
+    for (size_t i = 0; i < w.objects().size(); i++) {
+        const PhysicsObject& o = w.objects()[i];
         uint64_t key = meshKey(o);
-        auto it = a.physMeshKeys.find(mid);
-        if (it != a.physMeshKeys.end() && it->second == key) continue;
-        uploadMesh(a, mid, o.shape, o.size, o.color, o.roughness, o.metallic);
-        a.physMeshKeys[mid] = key;
-    }
-    // The visual ground only stands in for a floor when the scene has nothing of its own.
-    bool showGround = w.settings.ground && w.settings.showGround && a.scene.staticInstances().empty();
-    if (showGround) {
-        alive.insert(kGroundMesh);
-        if (!a.physMeshKeys.count(kGroundMesh)) {
-            std::vector<float> p, n;
-            buildPrimitiveMesh(ShapeType::Box, glm::vec3(60.0f, 60.0f, 0.05f), p, n);
-            for (size_t i = 2; i < p.size(); i += 3) p[i] -= 0.05f;  // top face at z = 0
-            Material m;
-            m.baseColor = glm::vec4(0.42f, 0.43f, 0.45f, 1.0f);
-            m.roughness = 0.85f;
-            a.scene.submitMesh(kGroundMesh, m, std::move(p), std::move(n));
-            a.physMeshKeys[kGroundMesh] = 1;
+        auto it = a.physShapeMeshes.find(key);
+        if (it == a.physShapeMeshes.end()) {
+            uint32_t mid = kMeshBase + (a.physNextMesh++ & 0x00FFFFFFu);
+            uploadMesh(a, mid, o.shape, o.size);
+            it = a.physShapeMeshes.emplace(key, mid).first;
         }
+        meshOf[i] = it->second;
+        used[key] = true;
     }
-    for (auto it = a.physMeshKeys.begin(); it != a.physMeshKeys.end();) {
-        if (!alive.count(it->first)) {
-            a.scene.removeMesh(it->first);
-            it = a.physMeshKeys.erase(it);
+    for (auto it = a.physShapeMeshes.begin(); it != a.physShapeMeshes.end();) {
+        if (!used.count(it->first)) {
+            a.scene.removeMesh(it->second);
+            it = a.physShapeMeshes.erase(it);
         } else {
             ++it;
         }
+    }
+    // The visual ground only stands in for a floor when the scene has nothing of its own.
+    bool showGround = w.settings.ground && w.settings.showGround && a.scene.staticInstances().empty();
+    if (showGround && !a.physGroundMesh) {
+        std::vector<float> p, n;
+        buildPrimitiveMesh(ShapeType::Box, glm::vec3(60.0f, 60.0f, 0.05f), p, n);
+        for (size_t i = 2; i < p.size(); i += 3) p[i] -= 0.05f;  // top face at z = 0
+        Material m;
+        m.baseColor = glm::vec4(0.42f, 0.43f, 0.45f, 1.0f);
+        m.roughness = 0.85f;
+        a.scene.submitMesh(kGroundMesh, m, std::move(p), std::move(n));
+        a.physGroundMesh = true;
+    } else if (!showGround && a.physGroundMesh) {
+        a.scene.removeMesh(kGroundMesh);
+        a.physGroundMesh = false;
     }
 
     // ---- transforms
     std::vector<InstanceDesc> list;
     list.reserve(w.objects().size() + 1);
-    for (const PhysicsObject& o : w.objects()) {
+    for (size_t i = 0; i < w.objects().size(); i++) {
+        const PhysicsObject& o = w.objects()[i];
         glm::vec3 p;
         glm::quat q;
         if (!w.pose(o.id, p, q)) continue;
-        glm::mat4 m = glm::translate(glm::mat4(1.0f), p) * glm::mat4_cast(q);
-        list.push_back({kMeshBase + o.id, kMeshBase + o.id, m});
+        InstanceDesc d{kMeshBase + o.id, meshOf[i], glm::translate(glm::mat4(1.0f), p) * glm::mat4_cast(q)};
+        d.hasMaterial = true;
+        d.color = glm::vec4(o.color, 1.0f);
+        d.roughness = o.roughness;
+        d.metallic = o.metallic;
+        list.push_back(d);
     }
     if (showGround)
         list.push_back({kGroundMesh, kGroundMesh, glm::translate(glm::mat4(1.0f), glm::vec3(0, 0, w.settings.groundHeight))});
     bool same = list.size() == a.physLastInstances.size();
-    for (size_t i = 0; same && i < list.size(); i++)
-        same = list[i].id == a.physLastInstances[i].id && list[i].meshId == a.physLastInstances[i].meshId &&
-               memcmp(&list[i].model, &a.physLastInstances[i].model, sizeof(glm::mat4)) == 0;
+    for (size_t i = 0; same && i < list.size(); i++) {
+        const InstanceDesc &x = list[i], &y = a.physLastInstances[i];
+        same = x.id == y.id && x.meshId == y.meshId && x.color == y.color && x.roughness == y.roughness &&
+               x.metallic == y.metallic && memcmp(&x.model, &y.model, sizeof(glm::mat4)) == 0;
+    }
     if (!same) {
         a.physLastInstances = list;
         a.scene.setDynamicInstances(std::move(list));

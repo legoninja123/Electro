@@ -19,3 +19,6 @@ void resetSettings(App& app);
 
 enum QualityPreset { PRESET_LOW = 0, PRESET_MEDIUM = 1, PRESET_HIGH = 2, PRESET_EPIC = 3 };
 void applyQualityPreset(App& app, int preset);
+struct RenderSettings;
+// "Ultra performance": the user's settings with every expensive effect off (they are not modified).
+RenderSettings performanceSettings(const RenderSettings& in);

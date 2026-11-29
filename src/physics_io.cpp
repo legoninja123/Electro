@@ -15,6 +15,7 @@ bool PhysicsWorld::save(const std::string& path) const {
             s.timeScale, s.iterations, (int)s.ground, s.groundHeight, (int)s.showGround, s.groundFriction, (int)s.sceneCollision);
     fprintf(f, "player %d %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", (int)s.walker, s.walkerHeight, s.walkerRadius, s.walkerMass,
             s.walkSpeed, s.jumpSpeed, s.pushStrength, s.dragStiffness);
+    fprintf(f, "perf %d %.9g\n", (int)s.maxSpeed, s.renderHz);
     for (const PhysicsObject& o : objects_) {
         glm::quat q = glm::normalize(o.rotation);
         fprintf(f, "object %u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %s\n",
@@ -48,6 +49,10 @@ bool PhysicsWorld::load(const std::string& path) {
             ls >> walker >> s.walkerHeight >> s.walkerRadius >> s.walkerMass >> s.walkSpeed >> s.jumpSpeed >> s.pushStrength >>
                 s.dragStiffness;
             s.walker = walker != 0;
+        } else if (tag == "perf") {
+            int ms = 0;
+            ls >> ms >> s.renderHz;
+            s.maxSpeed = ms != 0;
         } else if (tag == "object") {
             PhysicsObject o;
             unsigned shape = 0, type = 0;
@@ -67,6 +72,7 @@ bool PhysicsWorld::load(const std::string& path) {
     reset();
     settings = s;
     objects_.clear();
+    indexDirty_ = true;
     nextId_ = 1;
     for (PhysicsObject& o : objs) {
         o.id = nextId_++;

@@ -137,6 +137,7 @@ uint32_t PhysicsWorld::add(ShapeType shape, const glm::vec3& position) {
     o.color = glm::vec3(ch(5.0f), ch(3.0f), ch(1.0f));
     o.name = fmt("%s.%03u", shapeName(shape), o.id);
     objects_.push_back(o);
+    indexDirty_ = true;
     dirty_ = true;
     return o.id;
 }
@@ -155,6 +156,7 @@ uint32_t PhysicsWorld::duplicate(uint32_t id) {
     }
     o.position.z += 2.0f * std::max(o.size.x, std::max(o.size.y, o.size.z)) + 0.05f;
     objects_.push_back(o);
+    indexDirty_ = true;
     dirty_ = true;
     return o.id;
 }
@@ -162,20 +164,28 @@ uint32_t PhysicsWorld::duplicate(uint32_t id) {
 void PhysicsWorld::remove(uint32_t id) {
     if (grabId_ == id) endGrab();
     objects_.erase(std::remove_if(objects_.begin(), objects_.end(), [&](auto& o) { return o.id == id; }), objects_.end());
+    indexDirty_ = true;
     dirty_ = true;
 }
 
 void PhysicsWorld::clear() {
     endGrab();
     objects_.clear();
+    indexDirty_ = true;
     dirty_ = true;
 }
 
-PhysicsObject* PhysicsWorld::find(uint32_t id) {
-    for (auto& o : objects_)
-        if (o.id == id) return &o;
-    return nullptr;
+const PhysicsObject* PhysicsWorld::lookup(uint32_t id) const {
+    if (indexDirty_ || index_.size() != objects_.size()) {
+        index_.clear();
+        for (size_t i = 0; i < objects_.size(); i++) index_[objects_[i].id] = i;
+        indexDirty_ = false;
+    }
+    auto it = index_.find(id);
+    return it == index_.end() ? nullptr : &objects_[it->second];
 }
+
+PhysicsObject* PhysicsWorld::find(uint32_t id) { return const_cast<PhysicsObject*>(lookup(id)); }
 
 // ------------------------------------------------------------------ model
 std::string PhysicsWorld::buildXml(bool withWalker) const {
@@ -183,8 +193,10 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
     std::string x;
     x += "<mujoco model=\"blender_rt\">\n";
     x += "  <compiler angle=\"radian\" autolimits=\"true\"/>\n";
-    x += fmt("  <option timestep=\"%.9g\" gravity=\"%.9g %.9g %.9g\" iterations=\"%d\" integrator=\"implicitfast\" cone=\"elliptic\"/>\n",
-             std::clamp(s.timestep, 0.0005f, 0.02f), s.gravity.x, s.gravity.y, s.gravity.z, std::clamp(s.iterations, 1, 1000));
+    x += fmt("  <option timestep=\"%.9g\" gravity=\"%.9g %.9g %.9g\" iterations=\"%d\" integrator=\"implicitfast\" cone=\"elliptic\">%s</option>\n",
+             std::clamp(s.timestep, 0.0005f, 0.02f), s.gravity.x, s.gravity.y, s.gravity.z, std::clamp(s.iterations, 1, 1000),
+             // Sleeping: bodies at rest drop out of the solver until something touches or pushes them.
+             s.sleep ? "<flag sleep=\"enable\"/>" : "");
     x += "  <size memory=\"64M\"/>\n";
     x += "  <default><geom condim=\"3\" solimp=\"0.95 0.99 0.001 0.5 2\"/></default>\n";
     x += "  <worldbody>\n";
@@ -494,6 +506,7 @@ uint64_t PhysicsWorld::structureKey(bool withWalker) const {
     mix(&withWalker, sizeof(withWalker));
     mix(&settings.ground, sizeof(bool));
     mix(&settings.sceneCollision, sizeof(bool));
+    mix(&settings.sleep, sizeof(bool));
     mix(&sceneVersion_, sizeof(sceneVersion_));
     if (withWalker) {
         mix(&walkerSpawn_, 12);
@@ -611,8 +624,40 @@ void PhysicsWorld::update(float dt) {
     pollCompile(false);
     ensureModel();  // kept current in the background while editing too (picking, Play starts at once)
     stepsLastFrame_ = 0;
-    if (state_ != SimState::Playing || !impl_->m || startPending_) return;
+    auto stats = [&](int n, double ts) {
+        statSteps_ += n;
+        statSim_ += n * ts;
+        statReal_ += dt;
+        if (statReal_ >= 0.5) {
+            stepsPerSec_ = (float)(statSteps_ / statReal_);
+            realtimeFactor_ = (float)(statSim_ / statReal_);
+            statSteps_ = 0;
+            statSim_ = statReal_ = 0.0;
+        }
+    };
+    if (state_ != SimState::Playing || !impl_->m || startPending_) {
+        stats(0, 0.0);
+        return;
+    }
     double ts = impl_->m->opt.timestep;
+    if (settings.maxSpeed) {
+        // Fill the frame: the time left until the next redraw (minus what the rest of the frame took) is physics.
+        float frameMs = 1000.0f / std::clamp(settings.renderHz, 1.0f, 240.0f);
+        float otherMs = std::max(dt * 1000.0f - stepMs_, 0.0f);
+        float budget = std::clamp(frameMs - otherMs, 1.0f, 250.0f);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        int n = 0;
+        float el = 0.0f;
+        do {
+            for (int k = 0; k < 4; k++, n++) stepPhysics();
+            el = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        } while (el < budget);
+        stepMs_ = el;
+        stepsLastFrame_ = n;
+        accumulator_ = 0.0;
+        stats(n, ts);
+        return;
+    }
     accumulator_ += (double)dt * std::clamp(settings.timeScale, 0.0f, 8.0f);
     int maxSteps = std::max(1, (int)(0.1 / ts));  // never more than 0.1 s of simulation per frame
     int n = (int)(accumulator_ / ts);
@@ -626,6 +671,7 @@ void PhysicsWorld::update(float dt) {
     for (int i = 0; i < n; i++) stepPhysics();
     stepMs_ = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
     stepsLastFrame_ = n;
+    stats(n, ts);
 }
 
 double PhysicsWorld::simTime() const { return impl_->d ? impl_->d->time : 0.0; }
@@ -734,12 +780,11 @@ bool PhysicsWorld::pose(uint32_t id, glm::vec3& pos, glm::quat& rot) const {
             }
         }
     }
-    for (const PhysicsObject& o : objects_)
-        if (o.id == id) {
-            pos = o.position;
-            rot = glm::normalize(o.rotation);
-            return true;
-        }
+    if (const PhysicsObject* o = lookup(id)) {
+        pos = o->position;
+        rot = glm::normalize(o->rotation);
+        return true;
+    }
     return false;
 }
 

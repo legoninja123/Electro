@@ -34,7 +34,11 @@ struct Options {
     float spin = 0.0f;  // degrees per frame (tests)
     int physDemo = 0;   // tests: rows of the box pyramid to add
     int physPlay = 0;   // tests: start the simulation after this many frames
-    std::string physScript;  // tests: "walk" / "grab" scripted interaction
+    std::string physScript;
+    bool ultra = false;  // start in ultra performance mode
+    bool cheapRender = false;  // only its rendering part
+    int physStress = 0;
+    bool physNoSleep = false;  // tests: number of small boxes to drop  // tests: "walk" / "grab" scripted interaction
     VkPresentModeKHR present = VK_PRESENT_MODE_MAILBOX_KHR;
 };
 
@@ -91,10 +95,13 @@ struct App {
 
     // Physics
     PhysicsWorld physics;
+    bool perfMode = false;  // ultra performance rendering (see performanceSettings)
     uint32_t selectedBody = 0;
     PhysDrag physDrag;
     bool physLmbWasDown = false, physLooking = false;
-    std::unordered_map<uint32_t, uint64_t> physMeshKeys;
+    std::unordered_map<uint64_t, uint32_t> physShapeMeshes;  // shape + size -> shared mesh id
+    uint32_t physNextMesh = 0;
+    bool physGroundMesh = false;
     uint64_t physSceneEpoch = ~0ull;
     std::vector<InstanceDesc> physLastInstances;
     bool physCameraSaved = false, physSavedFollow = false;

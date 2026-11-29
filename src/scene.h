@@ -102,6 +102,10 @@ struct InstanceDesc {
     uint32_t id;      // stable id (for motion vectors)
     uint32_t meshId;
     glm::mat4 model;
+    // Optional per-instance look (instanced meshes: many objects share one mesh, each with its own colour).
+    bool hasMaterial = false;
+    glm::vec4 color{1.0f};
+    float roughness = 0.5f, metallic = 0.0f;
 };
 
 struct SceneGpuView {
@@ -172,9 +176,18 @@ public:
     std::vector<glm::vec4> takeMovedSpheres() {
         std::vector<glm::vec4> out;
         out.swap(movedSpheres);
+        if (out.size() > 64) {  // many moving objects (robot clusters): one sphere around all of them
+            glm::vec3 lo(1e30f), hi(-1e30f);
+            for (const glm::vec4& s : out) {
+                lo = glm::min(lo, glm::vec3(s) - s.w);
+                hi = glm::max(hi, glm::vec3(s) + s.w);
+            }
+            out.assign(1, glm::vec4((lo + hi) * 0.5f, glm::length(hi - lo) * 0.5f));
+        }
         return out;
     }
     uint64_t clearCount() const { return clears_; }
+    float prepareMs = 0.0f;  // CPU time of the last prepare() (instance arrays + upload)
 
     // Static collision geometry (simplified, built with the meshes). Ids >= kAppMeshBase are app-owned and skipped.
     static constexpr uint32_t kAppMeshBase = 0x7E000000u;
@@ -210,6 +223,7 @@ private:
         Buffer meshes, instances, tasks, transTasks, maskTasks;
         uint32_t maskTaskCount = 0;
         uint64_t version = ~0ull;
+        uint64_t xformVersion = ~0ull;
         uint32_t taskCount = 0;
     };
 
@@ -233,7 +247,12 @@ private:
     std::unordered_map<uint32_t, glm::mat4> prevModels;
     int motionSettleFrames = 0;
     std::vector<InstanceDesc> dynInstances;
-    std::unordered_map<uint32_t, glm::mat4> dynPrev;
+    std::vector<glm::mat4> dynPrevModels;  // previous transform of each moving object (motion vectors)
+    std::vector<int32_t> dynGpuIndex;      // its GpuInstance index (-1 = mesh not built yet)
+    std::vector<int32_t> dynTransGroup;    // its transparent group (-1 = opaque)
+    int32_t dynFirstGpu = -1;              // moving objects are the tail of the instance array
+    uint64_t xformVersion_ = 1, cpuXformVersion = 0;
+    void updateDynamicGpu();
     int dynSettleFrames = 0;
 
     std::vector<std::pair<uint64_t, Buffer>> garbage;
