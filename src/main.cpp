@@ -12,6 +12,7 @@
 #include <ctime>
 #include <filesystem>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -654,6 +655,47 @@ int main(int argc, char** argv) {
                 app.physics.changed();
                 app.opt.physStress = 0;
                 physStartFrame = frameIndex;
+            }
+            // "gizmo": drag the move / rotate handles through the real input path and print the resulting poses.
+            if (app.opt.physScript == "gizmo") {
+                static uint64_t gizmoFrame = 0;
+                static uint32_t gizmoBox = 0;
+                if (!gizmoFrame) {
+                    gizmoFrame = frameIndex;
+                    gizmoBox = app.physics.add(ShapeType::Box, glm::vec3(0.0f, 0.0f, 1.0f));
+                    app.physics.find(gizmoBox)->color = glm::vec3(0.85f, 0.45f, 0.2f);
+                    app.physics.changed();
+                    app.camera.pivot = glm::vec3(0, 0, 1);
+                    app.selectedBody = gizmoBox;
+                } else if (frameIndex == gizmoFrame + 10) {
+                    auto report = [&](const char* what, bool ok) {
+                        const PhysicsObject* o = app.physics.find(gizmoBox);
+                        glm::vec3 e = glm::degrees(glm::eulerAngles(o->rotation));
+                        printf("GIZMO %s ok=%d pos=(%.3f,%.3f,%.3f) rot_deg=(%.1f,%.1f,%.1f)%c", what, ok, o->position.x, o->position.y,
+                               o->position.z, e.x, e.y, e.z, 10);
+                    };
+                    report("axisX+1", tgizmo::scriptedDrag(app, tgizmo::kAxis + 0, 1.0f));
+                    report("axisZ+0.5", tgizmo::scriptedDrag(app, tgizmo::kAxis + 2, 0.5f));
+                    report("planeXY+0.5,0.5", tgizmo::scriptedDrag(app, tgizmo::kPlane + 2, 0.70710678f));
+                    report("ringZ+90", tgizmo::scriptedDrag(app, tgizmo::kRing + 2, 1.5707963f));
+                    app.xgizmo.local = true;
+                    report("local ringX+30", tgizmo::scriptedDrag(app, tgizmo::kRing + 0, 0.5235988f));
+                    report("local axisX+1", tgizmo::scriptedDrag(app, tgizmo::kAxis + 0, 1.0f));
+                    app.xgizmo.local = false;
+                    for (const RobotDesc& r : app.physics.robots()) {
+                        app.selectedBody = 0;
+                        app.selectedRobot = r.id;
+                        bool ok = tgizmo::scriptedDrag(app, tgizmo::kRing + 2, 0.5f);
+                        bool ok2 = tgizmo::scriptedDrag(app, tgizmo::kAxis + 1, 1.0f);
+                        const RobotDesc* d = app.physics.findRobot(r.id);
+                        printf("GIZMO robot ok=%d,%d pos=(%.3f,%.3f,%.3f) yaw_deg=%.1f%c", ok, ok2, d->position.x, d->position.y, d->position.z,
+                               glm::degrees(d->yaw), 10);
+                        break;
+                    }
+                    app.selectedRobot = 0;
+                    app.selectedBody = gizmoBox;
+                    app.xgizmo.mode = std::getenv("BRT_GIZMO_ROTATE") ? tgizmo::Mode::Rotate : tgizmo::Mode::Move;
+                }
             }
             if (app.opt.physPlay > 0 && frameIndex >= physStartFrame + (uint64_t)app.opt.physPlay) {
                 physapp::play(app);

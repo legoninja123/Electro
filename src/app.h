@@ -5,6 +5,7 @@
 #include "renderer.h"
 #include "scene.h"
 #include "textures.h"
+#include "transform_gizmo.h"
 #include "vk_context.h"
 
 #include <glm/glm.hpp>
@@ -102,6 +103,7 @@ struct App {
     uint32_t selectedRobot = 0;
     uint64_t physRobotGen = ~0ull;
     PhysDrag physDrag;
+    tgizmo::State xgizmo;  // move / rotate gizmo (editor)
     bool physLmbWasDown = false, physLooking = false;
     std::unordered_map<uint64_t, uint32_t> physShapeMeshes;  // shape + size -> shared mesh id
     uint32_t physNextMesh = 0;

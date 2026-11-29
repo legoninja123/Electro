@@ -131,6 +131,7 @@ add_executable(blender_rt
   src/physics_mesh.cpp
   src/physics_app.cpp
   src/physics_io.cpp
+  src/transform_gizmo.cpp
   src/vma_impl.cpp)
 target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo)
 target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32 comdlg32

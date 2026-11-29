@@ -752,6 +752,71 @@ void perfPage(App& app) {
 }
 
 // ------------------------------------------------------------------ physics
+// Editor tools in the menu bar: select, move, rotate, and world / local axes. The icons are drawn by hand.
+constexpr int kToolButtons = 4;
+void toolButtons(App& app) {
+    tgizmo::State& st = app.xgizmo;
+    float bh = ImGui::GetWindowHeight(), bw = bh * 1.3f;
+    ImVec2 p(ImGui::GetCursorScreenPos().x, ImGui::GetWindowPos().y);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    bool editing = !app.physics.simulating();
+    dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw * kToolButtons, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
+    const char* tips[kToolButtons] = {"Select (Q)", "Move (W)   drag an arrow, a square or the centre · Ctrl snaps 0.1 m · RMB / Esc cancels",
+                                      "Rotate (E)   drag a ring · Ctrl snaps 15° · RMB / Esc cancels",
+                                      st.local ? "Axes: Local (the object's own rotation). Click for World"
+                                               : "Axes: World. Click for Local (the object's own rotation)"};
+    for (int i = 0; i < kToolButtons; i++) {
+        ImGui::PushID(100 + i);
+        ImVec2 a(p.x + bw * i, p.y);
+        ImGui::SetCursorScreenPos(a);
+        bool pressed = ImGui::InvisibleButton("##tool", ImVec2(bw, bh));
+        bool hov = ImGui::IsItemHovered();
+        bool on = i < 3 ? (int)st.mode == i : st.local;
+        if (on) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), col32(kAccent, 0.28f), bh);
+        else if (hov) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), IM_COL32(255, 255, 255, 18), bh);
+        ImU32 c = !editing ? IM_COL32(120, 124, 135, 255) : on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(184, 191, 209, 255);
+        ImVec2 m(a.x + bw * 0.5f, a.y + bh * 0.5f);
+        float r = bh * 0.25f, t = std::max(1.3f, bh * 0.065f);
+        if (i == 0) {  // arrow pointer
+            ImVec2 q[7] = {{m.x - r * 0.55f, m.y - r}, {m.x + r * 0.75f, m.y + r * 0.25f}, {m.x + r * 0.1f, m.y + r * 0.3f},
+                           {m.x + r * 0.5f, m.y + r * 1.0f}, {m.x + r * 0.2f, m.y + r * 1.12f}, {m.x - r * 0.15f, m.y + r * 0.45f},
+                           {m.x - r * 0.55f, m.y + r * 0.85f}};
+            dl->AddPolyline(q, 7, c, ImDrawFlags_Closed, t);
+        } else if (i == 1) {  // four-way arrows
+            for (int k = 0; k < 4; k++) {
+                ImVec2 d = k == 0 ? ImVec2(1, 0) : k == 1 ? ImVec2(-1, 0) : k == 2 ? ImVec2(0, 1) : ImVec2(0, -1);
+                ImVec2 tip(m.x + d.x * r * 1.1f, m.y + d.y * r * 1.1f), pp(-d.y, d.x);
+                dl->AddLine(m, tip, c, t);
+                dl->AddTriangleFilled(tip, ImVec2(tip.x - d.x * r * 0.45f + pp.x * r * 0.35f, tip.y - d.y * r * 0.45f + pp.y * r * 0.35f),
+                                      ImVec2(tip.x - d.x * r * 0.45f - pp.x * r * 0.35f, tip.y - d.y * r * 0.45f - pp.y * r * 0.35f), c);
+            }
+        } else if (i == 2) {  // circular arrow
+            dl->PathArcTo(m, r, 0.6f, 5.4f, 24);
+            dl->PathStroke(c, 0, t);
+            ImVec2 e(m.x + r * std::cos(5.4f), m.y + r * std::sin(5.4f));
+            dl->AddTriangleFilled(ImVec2(e.x + r * 0.5f, e.y), ImVec2(e.x - r * 0.15f, e.y - r * 0.5f), ImVec2(e.x - r * 0.2f, e.y + r * 0.45f), c);
+        } else {  // globe (world) or cube corner (local)
+            if (!st.local) {
+                dl->AddCircle(m, r * 1.05f, c, 24, t);
+                dl->AddEllipse(m, ImVec2(r * 0.45f, r * 1.05f), c, 0.0f, 24, t);
+                dl->AddLine(ImVec2(m.x - r * 1.05f, m.y), ImVec2(m.x + r * 1.05f, m.y), c, t);
+            } else {
+                ImVec2 o(m.x - r * 0.6f, m.y + r * 0.6f);
+                dl->AddLine(o, ImVec2(o.x + r * 1.6f, o.y), IM_COL32(236, 72, 84, 255), t * 1.2f);
+                dl->AddLine(o, ImVec2(o.x, o.y - r * 1.6f), IM_COL32(70, 133, 245, 255), t * 1.2f);
+                dl->AddLine(o, ImVec2(o.x + r * 0.95f, o.y - r * 0.75f), IM_COL32(128, 204, 56, 255), t * 1.2f);
+            }
+        }
+        if (hov) ImGui::SetTooltip("%s", tips[i]);
+        if (pressed) {
+            if (i < 3) st.mode = (tgizmo::Mode)i;
+            else st.local = !st.local;
+        }
+        ImGui::PopID();
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x + bw * kToolButtons + 8, ImGui::GetCursorScreenPos().y));
+}
+
 void simButtons(App& app, bool compact) {
     PhysicsWorld& w = app.physics;
     SimState st = w.state();
@@ -1177,6 +1242,7 @@ void robotPage(App& app) {
 // Selection box, grab line and crosshair drawn over the viewport.
 void physicsOverlay(App& app) {
     PhysicsWorld& w = app.physics;
+    tgizmo::draw(app);
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (const PhysicsObject* o = w.find(app.selectedBody)) {
         glm::vec3 p;
@@ -1400,6 +1466,7 @@ void helpWindow(App& app) {
         row("Shift + `", "Walk mode (WASD, Q/E, Shift fast, wheel speed)");
         row("Arrow keys / Page Up, Down", "Fly the camera (Shift faster)");
         row("Left mouse", "Select / move physics objects (Ctrl: up / down)");
+        row("Q / W / E", "Select / Move / Rotate gizmo (Ctrl: snap 0.1 m / 15°, RMB or Esc: cancel)");
         row("P / Esc", "Play-pause physics / stop and reset");
         row("Del, Shift+D", "Delete / duplicate the selected object");
         row("During Play", "Arrows/WASD walk, Space jump, RMB look, LMB grab, wheel push/pull");
@@ -1539,8 +1606,9 @@ void build(App& app) {
             // simulation controls in the middle of the menu bar
             {
                 float bh = ImGui::GetWindowHeight();
-                float bw = bh * 1.3f * 5;
+                float bw = bh * 1.3f * (5 + kToolButtons) + 8;
                 ImGui::SameLine(ImGui::GetWindowWidth() * 0.5f - bw * 0.5f);
+                toolButtons(app);
                 simButtons(app, true);
                 if (app.physics.simulating()) {
                     ImGui::SameLine();
@@ -1580,7 +1648,7 @@ void build(App& app) {
         else if (app.camera.walking())
             ImGui::TextColored(kAccent, "WALK   WASD move · Q/E down/up · Shift fast · Wheel speed · LMB/Enter confirm · RMB/Esc cancel");
         else
-            ImGui::TextDisabled("MMB orbit · Shift+MMB pan · Wheel zoom · Arrows fly · LMB select/move (Ctrl up/down) · P play · Shift+` walk · N properties");
+            ImGui::TextDisabled("MMB orbit · Shift+MMB pan · Wheel zoom · Arrows fly · LMB select/move · Q select · W move · E rotate (Ctrl snap) · P play · N properties");
         ImGui::End();
         ImGui::PopStyleVar(2);
 

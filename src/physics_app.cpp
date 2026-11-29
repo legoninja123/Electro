@@ -544,6 +544,7 @@ void update(App& a, float dt) {
 bool handleKey(App& a, int key, int mods) {
     PhysicsWorld& w = a.physics;
     bool shift = (mods & GLFW_MOD_SHIFT) != 0, ctrl = (mods & GLFW_MOD_CONTROL) != 0;
+    if (tgizmo::handleKey(a, key, ctrl)) return true;
     switch (key) {
         case GLFW_KEY_P:
             if (ctrl) return false;
@@ -633,6 +634,10 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     glm::vec3 ro, rd;
     bool haveRay = cameraRay(a, mx, my, ro, rd);
     PhysDrag& g = a.physDrag;
+    // The move / rotate gizmo gets the click first (editor only); a drag keeps going over the UI panels.
+    if (!w.simulating() && haveRay && a.showUi && !g.active &&
+        tgizmo::input(a, mx, my, ro, rd, pressed, lmb, rmb, ctrl, uiMouse))
+        return consumedScroll;
     if (pressed && haveRay && !uiMouse && !(a.emulate3Button && alt)) {
         RayHit h;
         bool hit = w.raycast(ro, rd, 5000.0f, h);
