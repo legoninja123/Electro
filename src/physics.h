@@ -70,8 +70,61 @@ struct PhysicsSettings {
 
 enum class SimState { Edit, Playing, Paused };
 
+// ---- robots: MJCF / URDF files attached into the world (MuJoCo Menagerie, ROS URDFs...)
+struct RobotDesc {
+    uint32_t id = 0;
+    std::string name, path;
+    glm::vec3 position{0.0f};  // where the file's origin is placed
+    float yaw = 0.0f;          // radians around Z
+    std::unordered_map<std::string, float> initPose;   // joint -> starting value (hinge: rad, slide: m)
+    std::unordered_map<std::string, float> ctrl;       // actuator -> control input (target / torque / speed)
+    std::unordered_map<std::string, glm::vec2> gains;  // servo actuator -> (kp, kv) overrides
+};
+enum class ActuatorKind { Motor, Position, Velocity, Other };
+const char* actuatorKindName(ActuatorKind k);
+struct RobotJoint {
+    std::string name;
+    int type = 0;  // 0 free, 1 ball, 2 slide, 3 hinge
+    int qpos = -1, dof = -1;
+    bool limited = false;
+    float lo = 0.0f, hi = 0.0f;
+};
+struct RobotActuator {
+    std::string name;
+    ActuatorKind kind = ActuatorKind::Other;
+    int index = -1;  // in the model
+    int joint = -1;  // index into RobotInfo::joints (-1: tendon / site transmission)
+    bool limited = false;
+    float lo = -1.0f, hi = 1.0f;  // control range
+    float kp = 0.0f, kv = 0.0f;   // servo gains (position: kp, kv; velocity: kv)
+};
+struct RobotSensor {
+    std::string name;
+    int type = 0, adr = 0, dim = 0;
+};
+struct RobotInfo {
+    uint32_t id = 0;
+    int bodies = 0;
+    float mass = 0.0f;
+    std::vector<RobotJoint> joints;
+    std::vector<RobotActuator> actuators;
+    std::vector<RobotSensor> sensors;
+};
+// A robot part to draw (its visual geoms: MuJoCo groups 0-2).
+struct RobotVisual {
+    uint32_t robotId = 0;
+    int geom = -1;
+    int kind = 0;  // 0 box, 1 sphere, 2 capsule, 3 cylinder, 4 ellipsoid, 5 mesh
+    glm::vec3 size{0.0f};
+    uint64_t meshKey = 0;
+    glm::vec4 color{0.7f};
+    float roughness = 0.5f, metallic = 0.0f;
+};
+
 struct RayHit {
     uint32_t objectId = 0;   // 0 = ground / nothing we own
+    uint32_t robotId = 0;    // a robot part
+    int body = -1;           // MuJoCo body that was hit
     bool ground = false;
     bool scene = false;      // static scene geometry
     float distance = 0.0f;
@@ -137,6 +190,25 @@ public:
     uint32_t grabbedId() const { return grabId_; }
     glm::vec3 grabPoint() const;  // current world position of the grabbed point
 
+    // ---- robots
+    uint32_t addRobot(const std::string& path, const glm::vec3& position, std::string* error = nullptr);
+    void removeRobot(uint32_t id);
+    RobotDesc* findRobot(uint32_t id);
+    const std::vector<RobotDesc>& robots() const { return robots_; }
+    const RobotInfo* robotInfo(uint32_t id) const;  // from the current model (null until it is compiled)
+    float jointPosition(const RobotJoint& j) const;
+    float jointVelocity(const RobotJoint& j) const;
+    float actuatorForce(int index) const;
+    int sensorValues(const RobotSensor& s, float* out, int maxCount) const;
+    void resetRobotPose(uint32_t id);  // back to the starting pose while simulating
+    // Grab a robot part (body from a RayHit) during the simulation.
+    void beginGrabBody(int body, const glm::vec3& worldPoint);
+    // Rendering of robot parts: the list changes when the model is recompiled (modelGeneration()).
+    uint64_t modelGeneration() const { return generation_; }
+    const std::vector<RobotVisual>& robotVisuals() const { return robotVisuals_; }
+    bool geomPose(int geom, glm::mat4& m) const;
+    bool geomMesh(int geom, std::vector<float>& positions, std::vector<float>& normals) const;
+
     // ---- first-person walker (exists while simulating with settings.walker)
     bool walkerActive() const;
     void spawnWalker(const glm::vec3& feet);
@@ -197,6 +269,15 @@ private:
     void applyControls();
     void stepPhysics();
     std::string buildXml(bool withWalker) const;
+    std::vector<RobotDesc> robots_;
+    uint32_t nextRobotId_ = 1;
+    uint64_t generation_ = 0;
+    std::vector<RobotVisual> robotVisuals_;
+    int grabBody_ = -1;  // robot part being grabbed (grabId_ == kGrabRobot)
+    std::string grabBodyName_;
+    void mapRobots();
+    void applyRobotParams(bool poses);
+    static constexpr uint32_t kGrabRobot = 0xFFFFFFFFu;
 };
 
 // Render mesh of a primitive in its local frame (unindexed triangle corners: 3 floats each), smooth normals.

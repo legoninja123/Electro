@@ -340,7 +340,38 @@ void addStack(App& a, int rows) {
     a.selectedBody = last;
 }
 
+uint32_t importRobot(App& a, const std::string& path) {
+    PhysicsWorld& w = a.physics;
+    // On the floor where the view centre points (the file's own origin height is kept above it).
+    glm::vec3 pos = a.camera.pivot;
+    pos.z = groundZ(a);
+    RayHit h;
+    glm::vec3 o = viewEye(a), d = viewForward(a);
+    if (w.walkerActive()) {
+        glm::vec2 f, r;
+        flatAxes(a, f, r);
+        o = w.walkerEye() + glm::vec3(f * 2.0f, 0.5f);
+        d = glm::vec3(0, 0, -1);
+    }
+    if (w.raycast(o, d, 500.0f, h) && h.distance < 80.0f && !h.robotId) pos = h.point;
+    std::string err;
+    uint32_t id = w.addRobot(path, pos, &err);
+    if (!id) {
+        a.toast("Could not load the robot: " + err.substr(0, 160));
+        return 0;
+    }
+    a.selectedRobot = id;
+    a.selectedBody = 0;
+    a.toast("Loaded " + w.findRobot(id)->name);
+    return id;
+}
+
 void deleteSelected(App& a) {
+    if (!a.selectedBody && a.selectedRobot) {
+        a.physics.removeRobot(a.selectedRobot);
+        a.selectedRobot = 0;
+        return;
+    }
     if (!a.selectedBody) return;
     a.physics.remove(a.selectedBody);
     if (a.physDrag.id == a.selectedBody) a.physDrag = {};
@@ -404,6 +435,30 @@ void update(App& a, float dt) {
         meshOf[i] = it->second;
         used[key] = true;
     }
+    // Robot parts: one mesh per distinct part (model mesh or primitive), shared by every robot using it.
+    for (const RobotVisual& v : w.robotVisuals()) {
+        used[v.meshKey] = true;
+        if (a.physShapeMeshes.count(v.meshKey)) continue;
+        std::vector<float> p, n;
+        if (v.kind == 5) {
+            if (!w.geomMesh(v.geom, p, n)) continue;
+        } else if (v.kind == 4) {  // ellipsoid: unit sphere stretched
+            buildPrimitiveMesh(ShapeType::Sphere, glm::vec3(1.0f), p, n);
+            for (size_t i = 0; i < p.size(); i += 3) {
+                glm::vec3 nn = glm::normalize(glm::vec3(n[i], n[i + 1], n[i + 2]) / v.size);
+                p[i] *= v.size.x, p[i + 1] *= v.size.y, p[i + 2] *= v.size.z;
+                n[i] = nn.x, n[i + 1] = nn.y, n[i + 2] = nn.z;
+            }
+        } else {
+            const ShapeType st[4] = {ShapeType::Box, ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder};
+            glm::vec3 sz = v.kind == 0 ? v.size : v.kind == 1 ? glm::vec3(v.size.x) : glm::vec3(v.size.x, v.size.x, v.size.y);
+            buildPrimitiveMesh(st[v.kind], sz, p, n);
+        }
+        uint32_t mid = kMeshBase + (a.physNextMesh++ & 0x00FFFFFFu);
+        Material m;
+        a.scene.submitMesh(mid, m, std::move(p), std::move(n));
+        a.physShapeMeshes.emplace(v.meshKey, mid);
+    }
     for (auto it = a.physShapeMeshes.begin(); it != a.physShapeMeshes.end();) {
         if (!used.count(it->first)) {
             a.scene.removeMesh(it->second);
@@ -443,6 +498,34 @@ void update(App& a, float dt) {
         d.metallic = o.metallic;
         list.push_back(d);
     }
+    if (getenv("BRT_ROBOT_DEBUG")) {
+        static uint64_t shown = ~0ull;
+        if (shown != w.modelGeneration()) {
+            shown = w.modelGeneration();
+            for (const RobotVisual& v : w.robotVisuals()) {
+                glm::mat4 m;
+                w.geomPose(v.geom, m);
+                fprintf(stderr, "robot %u geom %d kind %d size %.2f %.2f %.2f at %.2f %.2f %.2f mesh=%d rgba %.2f %.2f %.2f%c", v.robotId,
+                        v.geom, v.kind, v.size.x, v.size.y, v.size.z, m[3].x, m[3].y, m[3].z, (int)a.physShapeMeshes.count(v.meshKey),
+                        v.color.r, v.color.g, v.color.b, 10);
+            }
+        }
+    }
+    {
+        uint32_t lastRobot = 0, local = 0;
+        for (const RobotVisual& v : w.robotVisuals()) {
+            auto mit = a.physShapeMeshes.find(v.meshKey);
+            if (mit == a.physShapeMeshes.end()) continue;
+            if (v.robotId != lastRobot) lastRobot = v.robotId, local = 0;
+            InstanceDesc d{0x7D000000u + (v.robotId << 12) + (local++ & 0xFFFu), mit->second, glm::mat4(1.0f)};
+            if (!w.geomPose(v.geom, d.model)) continue;
+            d.hasMaterial = true;
+            d.color = v.color;
+            d.roughness = v.roughness;
+            d.metallic = v.metallic;
+            list.push_back(d);
+        }
+    }
     if (showGround)
         list.push_back({kGroundMesh, kGroundMesh, glm::translate(glm::mat4(1.0f), glm::vec3(0, 0, w.settings.groundHeight))});
     bool same = list.size() == a.physLastInstances.size();
@@ -477,7 +560,7 @@ bool handleKey(App& a, int key, int mods) {
         case GLFW_KEY_DELETE:
         case GLFW_KEY_X:
             if (key == GLFW_KEY_X && w.walkerActive()) return false;
-            if (!a.selectedBody) return false;
+            if (!a.selectedBody && !a.selectedRobot) return false;
             deleteSelected(a);
             return true;
         case GLFW_KEY_D:
@@ -552,7 +635,24 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     PhysDrag& g = a.physDrag;
     if (pressed && haveRay && !uiMouse && !(a.emulate3Button && alt)) {
         RayHit h;
-        if (w.raycast(ro, rd, 5000.0f, h) && h.objectId) {
+        bool hit = w.raycast(ro, rd, 5000.0f, h);
+        if (hit && !h.objectId && h.robotId) {
+            a.selectedRobot = h.robotId;
+            a.selectedBody = 0;
+            g = {};
+            g.robot = h.robotId;
+            g.planePoint = h.point;
+            if (w.simulating()) {
+                w.beginGrabBody(h.body, h.point);
+                g.active = w.grabbing();
+                g.sim = true;
+            } else if (RobotDesc* r = w.findRobot(h.robotId)) {
+                g.active = true;
+                g.offset = r->position - h.point;
+                g.vertical = ctrl;
+            }
+        } else if (hit && h.objectId) {
+            a.selectedRobot = 0;
             a.selectedBody = h.objectId;
             const PhysicsObject* o = w.find(h.objectId);
             g = {};
@@ -571,11 +671,15 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
             }
         } else {
             a.selectedBody = 0;
+            a.selectedRobot = 0;
         }
     }
     if (g.active) {
-        PhysicsObject* o = w.find(g.id);
-        if (!lmb || !o) {
+        // What is being moved in the editor: an object's or a robot's placement.
+        PhysicsObject* obj = g.robot ? nullptr : w.find(g.id);
+        RobotDesc* rob = g.robot ? w.findRobot(g.robot) : nullptr;
+        glm::vec3* target = obj ? &obj->position : rob ? &rob->position : nullptr;
+        if (!lmb || !target) {
             if (g.sim) w.endGrab();
             g.active = false;
         } else if (haveRay) {
@@ -591,7 +695,7 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
             } else {
                 if (ctrl != g.vertical) {  // Ctrl switches between sliding on the floor and moving up / down
                     g.vertical = ctrl;
-                    g.planePoint = o->position - g.offset;
+                    g.planePoint = *target - g.offset;
                 }
                 glm::vec3 hf(fwd.x, fwd.y, 0.0f);
                 normal = g.vertical ? (glm::length(hf) > 1e-3f ? -glm::normalize(hf) : glm::vec3(1, 0, 0)) : glm::vec3(0, 0, 1);
@@ -602,8 +706,8 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
                     w.grabTarget(p);
                 } else {
                     glm::vec3 np = p + g.offset;
-                    if (np != o->position) {
-                        o->position = np;
+                    if (np != *target) {
+                        *target = np;
                         w.changed();
                     }
                 }

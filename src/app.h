@@ -38,6 +38,7 @@ struct Options {
     bool ultra = false;  // start in ultra performance mode
     bool cheapRender = false;  // only its rendering part
     int physStress = 0;
+    std::vector<std::string> robots;  // tests: robot files to load
     bool physNoSleep = false;  // tests: number of small boxes to drop  // tests: "walk" / "grab" scripted interaction
     VkPresentModeKHR present = VK_PRESENT_MODE_MAILBOX_KHR;
 };
@@ -49,6 +50,7 @@ struct PhysDrag {
     bool sim = false;       // spring grab during the simulation (else: moving the editor pose)
     bool vertical = false;  // editor: move up / down (Ctrl) instead of sliding on the floor
     uint32_t id = 0;
+    uint32_t robot = 0;     // dragging a robot (editor: its placement; simulation: one of its parts)
     glm::vec3 planePoint{0.0f}, offset{0.0f};
 };
 
@@ -97,6 +99,8 @@ struct App {
     PhysicsWorld physics;
     bool perfMode = false;  // ultra performance rendering (see performanceSettings)
     uint32_t selectedBody = 0;
+    uint32_t selectedRobot = 0;
+    uint64_t physRobotGen = ~0ull;
     PhysDrag physDrag;
     bool physLmbWasDown = false, physLooking = false;
     std::unordered_map<uint64_t, uint32_t> physShapeMeshes;  // shape + size -> shared mesh id

@@ -5,6 +5,7 @@
 #include "physics.h"
 
 #include <mujoco/mujoco.h>
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <thread>
 #include <memory>
@@ -63,8 +65,16 @@ glm::vec3 rotateT(const mjtNum* xmat, const glm::vec3& v) {
 glm::vec3 v3(const mjtNum* p) { return {float(p[0]), float(p[1]), float(p[2])}; }
 }  // namespace
 
+struct RobotJob {  // what a background compile needs to know about each robot
+    uint32_t id;
+    std::string path;
+    glm::vec3 pos;
+    float yaw;
+};
+
 // Result of a background model compile.
 struct CompileResult {
+    std::vector<std::string> robotErrors;
     mjModel* m = nullptr;
     mjData* d = nullptr;  // made (and reset) on the worker as well: allocating it is not free
     std::string error;    // nothing could be compiled
@@ -93,7 +103,21 @@ struct PhysicsWorld::Impl {
     bool jobFresh = false;
     uint64_t jobKey = 0;
     glm::vec3 jobSpawn{0.0f};
+    std::vector<RobotJob> jobRobots;
     bool again = false, againFresh = false;
+    // robots in the current model
+    using RobotJob = ::RobotJob;
+    struct RobotRt {
+        RobotInfo info;
+        std::vector<int> roots;            // top bodies of the robot
+        std::vector<glm::mat4> rootLocal;  // their pose relative to the placement frame
+        std::vector<int> rootFree;         // qpos address of a root free joint (-1: fixed base)
+        std::vector<int> jointIds;         // model joint id of info.joints[k]
+        std::vector<float> defaultQ;       // file's starting value of info.joints[k] (first coordinate)
+        std::vector<float> holdTarget;     // position servos without a command hold the starting pose
+    };
+    std::vector<RobotRt> robots;
+    std::vector<uint32_t> geomRobot;  // geom id -> robot id (0 = none)
 
     void release() {
         if (d) mj_deleteData(d);
@@ -256,7 +280,7 @@ std::string PhysicsWorld::modelXml() const { return buildXml(walkerWanted_ && se
 // while the current model keeps simulating; the new model is swapped in (carrying the motion over) when ready.
 
 static CompileResult compileModel(std::string xml, std::shared_ptr<const std::vector<std::vector<glm::vec3>>> pieces,
-                                  float friction) {
+                                  float friction, std::vector<RobotJob> robots) {
     CompileResult r;
     auto t0 = std::chrono::high_resolution_clock::now();
     bool withPieces = pieces && !pieces->empty();
@@ -290,7 +314,41 @@ static CompileResult compileModel(std::string xml, std::shared_ptr<const std::ve
                 g->solmix = 0.001;
             }
         }
+        // Robots: each file's top bodies are attached under a frame at the robot's placement, names prefixed "r<id>/"
+        // (their meshes, materials, actuators and sensors come along).
+        std::vector<mjSpec*> children;
+        r.robotErrors.clear();
+        for (const RobotJob& rb : robots) {
+            char e2[1024] = "";
+            mjSpec* c = mj_parseXML(rb.path.c_str(), nullptr, e2, sizeof(e2));
+            if (!c) {
+                r.robotErrors.push_back(rb.path + ": " + e2);
+                continue;
+            }
+            children.push_back(c);
+            mjsBody* world = mjs_findBody(spec, "world");
+            mjsFrame* f = mjs_addFrame(world, nullptr);
+            f->pos[0] = rb.pos.x, f->pos[1] = rb.pos.y, f->pos[2] = rb.pos.z;
+            f->quat[0] = std::cos(rb.yaw * 0.5f), f->quat[1] = 0.0, f->quat[2] = 0.0, f->quat[3] = std::sin(rb.yaw * 0.5f);
+            mjsBody* cw = mjs_findBody(c, "world");
+            std::vector<mjsElement*> tops;
+            for (mjsElement* e = mjs_firstChild(cw, mjOBJ_BODY, 0); e; e = mjs_nextChild(cw, e, 0)) tops.push_back(e);
+            std::string prefix = "r" + std::to_string(rb.id) + "/";
+            int k = 0;
+            for (mjsElement* e : tops) {
+                mjsElement* a = mjs_attach(f->element, e, prefix.c_str(), "");
+                if (!a) {
+                    r.robotErrors.push_back(rb.path + ": " + mjs_getError(spec));
+                    continue;
+                }
+                mjString* nm = mjs_getName(a);
+                const char* s = nm ? mjs_getString(nm) : nullptr;
+                if (!s || !s[0]) mjs_setName(a, (prefix + "root" + std::to_string(k)).c_str());
+                k++;
+            }
+        }
         r.m = mj_compile(spec, nullptr);
+        for (mjSpec* c : children) mj_deleteSpec(c);
         if (!r.m) {
             r.failure = mjs_getError(spec);
             fprintf(stderr, "Physics compile: %s\n", r.failure.c_str());
@@ -321,7 +379,9 @@ void PhysicsWorld::requestCompile(bool fresh) {
     I.jobKey = structureKey(withWalker);
     I.jobSpawn = walkerSpawn_;
     auto pieces = settings.sceneCollision ? scenePieces_ : nullptr;
-    I.job = std::async(std::launch::async, compileModel, buildXml(withWalker), pieces, settings.groundFriction);
+    I.jobRobots.clear();
+    for (const RobotDesc& rd : robots_) I.jobRobots.push_back({rd.id, rd.path, rd.position, rd.yaw});
+    I.job = std::async(std::launch::async, compileModel, buildXml(withWalker), pieces, settings.groundFriction, I.jobRobots);
 }
 
 bool PhysicsWorld::pollCompile(bool wait) {
@@ -388,8 +448,21 @@ void PhysicsWorld::applyModel(void* result) {
         }
         time = I.d->time;
     }
+    // Robot joints are carried over by name.
+    std::unordered_map<std::string, std::pair<std::vector<mjtNum>, std::vector<mjtNum>>> savedJoints;
+    if (keepState && I.m) {
+        for (int j = 0; j < I.m->njnt; j++) {
+            const char* nm = mj_id2name(I.m, mjOBJ_JOINT, j);
+            if (!nm || nm[0] != 'r' || !strchr(nm, '/')) continue;
+            int t = I.m->jnt_type[j], nq = t == mjJNT_FREE ? 7 : t == mjJNT_BALL ? 4 : 1, nv = t == mjJNT_FREE ? 6 : t == mjJNT_BALL ? 3 : 1;
+            auto& sv = savedJoints[nm];
+            sv.first.assign(I.d->qpos + I.m->jnt_qposadr[j], I.d->qpos + I.m->jnt_qposadr[j] + nq);
+            sv.second.assign(I.d->qvel + I.m->jnt_dofadr[j], I.d->qvel + I.m->jnt_dofadr[j] + nv);
+        }
+    }
     mjModel* m = r.m;
     error_ = r.failure.empty() ? "" : "Scene collision disabled: " + r.failure;
+    for (const std::string& e : r.robotErrors) error_ += (error_.empty() ? "Robot: " : "\nRobot: ") + e;
     compileMs_ = r.ms;
     // Free the old model off the main thread (large arena).
     if (I.m || I.d) {
@@ -485,9 +558,25 @@ void PhysicsWorld::applyModel(void* result) {
         }
     }
     if (spawnApplied) walkerFresh_ = false;
+    // ---- robots
+    mapRobots();
+    applyRobotParams(!keepState || !simulating());
+    for (auto& [nm, sv] : savedJoints) {
+        int j = mj_name2id(m, mjOBJ_JOINT, nm.c_str());
+        if (j < 0) continue;
+        int t = m->jnt_type[j], nq = t == mjJNT_FREE ? 7 : t == mjJNT_BALL ? 4 : 1, nv = t == mjJNT_FREE ? 6 : t == mjJNT_BALL ? 3 : 1;
+        if ((int)sv.first.size() != nq || (int)sv.second.size() != nv) continue;
+        for (int k = 0; k < nq; k++) I.d->qpos[m->jnt_qposadr[j] + k] = sv.first[k];
+        for (int k = 0; k < nv; k++) I.d->qvel[m->jnt_dofadr[j] + k] = sv.second[k];
+    }
     I.d->time = time;
     mj_forward(m, I.d);
-    if (grabId_ && !I.byId.count(grabId_)) grabId_ = 0;
+    if (grabId_ == kGrabRobot) {  // body ids may have moved: find the grabbed part again by name
+        grabBody_ = grabBodyName_.empty() ? -1 : mj_name2id(m, mjOBJ_BODY, grabBodyName_.c_str());
+        if (grabBody_ <= 0) grabId_ = 0;
+    } else if (grabId_ && !I.byId.count(grabId_)) {
+        grabId_ = 0;
+    }
 }
 
 void PhysicsWorld::ensureModel() {
@@ -513,6 +602,10 @@ uint64_t PhysicsWorld::structureKey(bool withWalker) const {
         mix(&settings.walkerHeight, 4);
         mix(&settings.walkerRadius, 4);
         mix(&settings.walkerMass, 4);
+    }
+    for (const RobotDesc& rd : robots_) {
+        mix(&rd.id, 4);
+        mix(rd.path.data(), rd.path.size());
     }
     for (const PhysicsObject& o : objects_) {
         mix(&o.id, 4);
@@ -574,6 +667,7 @@ bool PhysicsWorld::patchModel() {
             }
         }
     }
+    applyRobotParams(!simulating());
     if (massChanged) mj_setConst(m, d);
     mj_forward(m, d);
     return true;
@@ -683,8 +777,44 @@ void PhysicsWorld::applyControls() {
     mjData* d = I.d;
     mju_zero(d->xfrc_applied, 6 * m->nbody);
 
+    // ---- robot actuators: the control panel's commands (servos without one hold the starting pose)
+    for (const auto& rt : I.robots) {
+        const RobotDesc* rd = nullptr;
+        for (const RobotDesc& r : robots_)
+            if (r.id == rt.info.id) rd = &r;
+        if (!rd) continue;
+        for (size_t k = 0; k < rt.info.actuators.size(); k++) {
+            const RobotActuator& a = rt.info.actuators[k];
+            auto c = rd->ctrl.find(a.name);
+            float v = c != rd->ctrl.end() ? c->second : (k < rt.holdTarget.size() ? rt.holdTarget[k] : 0.0f);
+            if (a.limited) v = std::clamp(v, a.lo, a.hi);
+            d->ctrl[a.index] = v;
+        }
+    }
+
+    // ---- robot part grabbed with the mouse: the same spring, sized by the whole robot's mass
+    if (grabId_ == kGrabRobot && grabBody_ > 0 && grabBody_ < m->nbody) {
+        int b = grabBody_;
+        glm::vec3 p = v3(d->xpos + 3 * b);
+        glm::vec3 pa = p + rotate(d->xmat + 9 * b, grabLocal_);
+        mjtNum vel[6];
+        mj_objectVelocity(m, d, mjOBJ_BODY, b, vel, 0);
+        glm::vec3 ang = v3(vel), lin = v3(vel + 3);
+        glm::vec3 va = lin + glm::cross(ang, pa - p);
+        float M = std::max(0.5f * (float)m->body_subtreemass[m->body_rootid[b]], (float)m->body_mass[b]);
+        float w = std::max(settings.dragStiffness, 1.0f);
+        glm::vec3 F = M * w * w * (grabTarget_ - pa) - 2.0f * M * w * va;
+        float fmax = M * 60.0f + 50.0f;
+        float fl = glm::length(F);
+        if (fl > fmax) F *= fmax / fl;
+        glm::vec3 com = v3(d->xipos + 3 * b);
+        glm::vec3 T = glm::cross(pa - com, F);
+        mjtNum* x = d->xfrc_applied + 6 * b;
+        x[0] = F.x, x[1] = F.y, x[2] = F.z, x[3] = T.x, x[4] = T.y, x[5] = T.z;
+    }
+
     // ---- mouse grab
-    if (grabId_) {
+    if (grabId_ && grabId_ != kGrabRobot) {
         auto it = I.byId.find(grabId_);
         if (it != I.byId.end()) {
             const Impl::Map& mp = it->second;
@@ -817,9 +947,11 @@ bool PhysicsWorld::raycast(const glm::vec3& origin, const glm::vec3& dir, float 
     hit.point = origin + dn * (float)t;
     hit.normal = v3(nrm);
     hit.objectId = geom < (int)I.geomObject.size() ? I.geomObject[geom] : 0;
+    hit.robotId = geom < (int)I.geomRobot.size() ? I.geomRobot[geom] : 0;
+    hit.body = I.m->geom_bodyid[geom];
     hit.ground = geom == I.groundGeom;
     hit.scene = geom >= I.sceneGeomBegin && geom < I.sceneGeomEnd;
-    return hit.objectId != 0 || hit.ground || hit.scene;
+    return hit.objectId != 0 || hit.robotId != 0 || hit.ground || hit.scene;
 }
 
 void PhysicsWorld::beginGrab(uint32_t id, const glm::vec3& worldPoint) {
@@ -840,6 +972,8 @@ void PhysicsWorld::endGrab() {
 
 glm::vec3 PhysicsWorld::grabPoint() const {
     const Impl& I = *impl_;
+    if (grabId_ == kGrabRobot && I.d && grabBody_ > 0 && grabBody_ < I.m->nbody)
+        return v3(I.d->xpos + 3 * grabBody_) + rotate(I.d->xmat + 9 * grabBody_, grabLocal_);
     auto it = I.byId.find(grabId_);
     if (!grabId_ || it == I.byId.end()) return grabTarget_;
     int b = it->second.body;
@@ -873,4 +1007,378 @@ glm::vec3 PhysicsWorld::walkerFeet() const {
 
 glm::vec3 PhysicsWorld::walkerEye() const {
     return walkerFeet() + glm::vec3(0.0f, 0.0f, std::max(settings.walkerHeight - 0.12f, 0.1f));
+}
+
+// ================================================================== robots
+const char* actuatorKindName(ActuatorKind k) {
+    switch (k) {
+        case ActuatorKind::Motor: return "Motor (torque)";
+        case ActuatorKind::Position: return "Position servo";
+        case ActuatorKind::Velocity: return "Velocity servo";
+        default: return "Other";
+    }
+}
+
+static std::string robotPrefix(uint32_t id) { return "r" + std::to_string(id) + "/"; }
+
+static uint64_t hashStr(const std::string& s, uint64_t h = 1469598103934665603ull) {
+    for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+    return h;
+}
+
+uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& position, std::string* error) {
+    // Parse once now to report errors right away (the real load happens with the model compile).
+    char err[1024] = "";
+    mjSpec* s = mj_parseXML(path.c_str(), nullptr, err, sizeof(err));
+    if (!s) {
+        if (error) *error = err;
+        return 0;
+    }
+    RobotDesc rd;
+    rd.id = nextRobotId_++;
+    rd.path = path;
+    rd.position = position;
+    const char* mn = s->modelname ? mjs_getString(s->modelname) : nullptr;
+    if (mn && mn[0] && strcmp(mn, "MuJoCo Model") != 0) rd.name = mn;
+    else {  // no real model name: the file name without its extension
+        size_t a = path.find_last_of("/\\");
+        rd.name = path.substr(a == std::string::npos ? 0 : a + 1);
+        size_t dot = rd.name.find_last_of('.');
+        if (dot != std::string::npos && dot > 0) rd.name.resize(dot);
+    }
+    mj_deleteSpec(s);
+    robots_.push_back(rd);
+    dirty_ = true;
+    return rd.id;
+}
+
+void PhysicsWorld::removeRobot(uint32_t id) {
+    if (grabId_ == kGrabRobot) endGrab();
+    robots_.erase(std::remove_if(robots_.begin(), robots_.end(), [&](const RobotDesc& r) { return r.id == id; }), robots_.end());
+    dirty_ = true;
+}
+
+RobotDesc* PhysicsWorld::findRobot(uint32_t id) {
+    for (RobotDesc& r : robots_)
+        if (r.id == id) return &r;
+    return nullptr;
+}
+
+const RobotInfo* PhysicsWorld::robotInfo(uint32_t id) const {
+    for (const auto& rt : impl_->robots)
+        if (rt.info.id == id) return &rt.info;
+    return nullptr;
+}
+
+float PhysicsWorld::jointPosition(const RobotJoint& j) const {
+    const Impl& I = *impl_;
+    if (!I.d || j.qpos < 0 || j.qpos >= I.m->nq) return 0.0f;
+    return (float)I.d->qpos[j.qpos];
+}
+
+float PhysicsWorld::jointVelocity(const RobotJoint& j) const {
+    const Impl& I = *impl_;
+    if (!I.d || j.dof < 0 || j.dof >= I.m->nv) return 0.0f;
+    return (float)I.d->qvel[j.dof];
+}
+
+float PhysicsWorld::actuatorForce(int index) const {
+    const Impl& I = *impl_;
+    if (!I.d || index < 0 || index >= I.m->nu) return 0.0f;
+    return (float)I.d->actuator_force[index];
+}
+
+int PhysicsWorld::sensorValues(const RobotSensor& s, float* out, int maxCount) const {
+    const Impl& I = *impl_;
+    if (!I.d || s.adr < 0 || s.adr + s.dim > I.m->nsensordata) return 0;
+    int n = std::min(s.dim, maxCount);
+    for (int k = 0; k < n; k++) out[k] = (float)I.d->sensordata[s.adr + k];
+    return n;
+}
+
+void PhysicsWorld::resetRobotPose(uint32_t id) {
+    Impl& I = *impl_;
+    if (!I.m) return;
+    for (const auto& rt : I.robots) {
+        if (rt.info.id != id) continue;
+        for (const RobotJoint& j : rt.info.joints) {
+            int nq = j.type == mjJNT_FREE ? 7 : j.type == mjJNT_BALL ? 4 : 1;
+            int nv = j.type == mjJNT_FREE ? 6 : j.type == mjJNT_BALL ? 3 : 1;
+            for (int k = 0; k < nq; k++) I.d->qpos[j.qpos + k] = I.m->qpos0[j.qpos + k];
+            for (int k = 0; k < nv; k++) I.d->qvel[j.dof + k] = 0.0;
+        }
+    }
+    mj_forward(I.m, I.d);
+}
+
+void PhysicsWorld::beginGrabBody(int body, const glm::vec3& worldPoint) {
+    Impl& I = *impl_;
+    if (!simulating() || !I.m || body <= 0 || body >= I.m->nbody) return;
+    grabId_ = kGrabRobot;
+    grabBody_ = body;
+    const char* nm = mj_id2name(I.m, mjOBJ_BODY, body);
+    grabBodyName_ = nm ? nm : "";
+    grabLocal_ = rotateT(I.d->xmat + 9 * body, worldPoint - v3(I.d->xpos + 3 * body));
+    grabTarget_ = worldPoint;
+}
+
+bool PhysicsWorld::geomPose(int geom, glm::mat4& out) const {
+    const Impl& I = *impl_;
+    if (!I.d || geom < 0 || geom >= I.m->ngeom) return false;
+    const mjtNum* x = I.d->geom_xmat + 9 * geom;
+    const mjtNum* p = I.d->geom_xpos + 3 * geom;
+    out = glm::mat4(glm::vec4((float)x[0], (float)x[3], (float)x[6], 0.0f), glm::vec4((float)x[1], (float)x[4], (float)x[7], 0.0f),
+                    glm::vec4((float)x[2], (float)x[5], (float)x[8], 0.0f), glm::vec4((float)p[0], (float)p[1], (float)p[2], 1.0f));
+    return true;
+}
+
+bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>& N) const {
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    if (!m || geom < 0 || geom >= m->ngeom || m->geom_type[geom] != mjGEOM_MESH) return false;
+    int mesh = m->geom_dataid[geom];
+    if (mesh < 0) return false;
+    int va = m->mesh_vertadr[mesh], fa = m->mesh_faceadr[mesh], fn = m->mesh_facenum[mesh];
+    int na = m->mesh_normaladr[mesh], nn = m->mesh_normalnum[mesh];
+    P.clear();
+    N.clear();
+    P.reserve((size_t)fn * 9);
+    N.reserve((size_t)fn * 9);
+    for (int f = 0; f < fn; f++) {
+        const int* vi = m->mesh_face + 3 * (fa + f);
+        glm::vec3 c[3];
+        for (int k = 0; k < 3; k++) c[k] = glm::vec3(m->mesh_vert[3 * (va + vi[k])], m->mesh_vert[3 * (va + vi[k]) + 1], m->mesh_vert[3 * (va + vi[k]) + 2]);
+        glm::vec3 fnrm = glm::cross(c[1] - c[0], c[2] - c[0]);
+        fnrm = glm::length(fnrm) > 1e-20f ? glm::normalize(fnrm) : glm::vec3(0, 0, 1);
+        const int* ni = m->mesh_facenormal ? m->mesh_facenormal + 3 * (fa + f) : nullptr;
+        for (int k = 0; k < 3; k++) {
+            P.insert(P.end(), {c[k].x, c[k].y, c[k].z});
+            glm::vec3 n = fnrm;
+            if (ni && nn > 0 && ni[k] >= 0 && ni[k] < nn) {
+                const float* q = m->mesh_normal + 3 * (na + ni[k]);
+                glm::vec3 s(q[0], q[1], q[2]);
+                if (glm::dot(s, s) > 1e-12f) n = glm::normalize(s);
+            }
+            N.insert(N.end(), {n.x, n.y, n.z});
+        }
+    }
+    return !P.empty();
+}
+
+// Maps the robots of a freshly compiled model: their bodies, joints, motors, sensors and visual parts.
+void PhysicsWorld::mapRobots() {
+    Impl& I = *impl_;
+    const mjModel* m = I.m;
+    I.robots.clear();
+    I.geomRobot.assign(m->ngeom, 0);
+    robotVisuals_.clear();
+    std::vector<uint32_t> bodyRobot(m->nbody, 0);
+    std::unordered_map<uint32_t, size_t> rtIndex;
+    for (const RobotDesc& rd : robots_) {
+        std::string prefix = robotPrefix(rd.id);
+        Impl::RobotRt rt;
+        rt.info.id = rd.id;
+        const Impl::RobotJob* job = nullptr;
+        for (const auto& j : I.jobRobots)
+            if (j.id == rd.id) job = &j;
+        glm::mat4 F(1.0f);
+        if (job) F = glm::translate(glm::mat4(1.0f), job->pos) * glm::mat4_cast(glm::angleAxis(job->yaw, glm::vec3(0, 0, 1)));
+        glm::mat4 Finv = glm::inverse(F);
+        for (int b = 1; b < m->nbody; b++) {
+            if (m->body_parentid[b] != 0) continue;
+            const char* nm = mj_id2name(m, mjOBJ_BODY, b);
+            if (!nm || strncmp(nm, prefix.c_str(), prefix.size()) != 0) continue;
+            rt.roots.push_back(b);
+            int jnt = m->body_jntadr[b];
+            bool free = jnt >= 0 && m->jnt_type[jnt] == mjJNT_FREE;
+            const mjtNum* p = free ? m->qpos0 + m->jnt_qposadr[jnt] : m->body_pos + 3 * b;
+            const mjtNum* q = free ? m->qpos0 + m->jnt_qposadr[jnt] + 3 : m->body_quat + 4 * b;
+            glm::mat4 W = glm::translate(glm::mat4(1.0f), glm::vec3((float)p[0], (float)p[1], (float)p[2])) *
+                          glm::mat4_cast(glm::quat((float)q[0], (float)q[1], (float)q[2], (float)q[3]));
+            rt.rootLocal.push_back(Finv * W);
+            rt.rootFree.push_back(free ? m->jnt_qposadr[jnt] : -1);
+        }
+        if (rt.roots.empty()) continue;  // did not load
+        for (int b = 1; b < m->nbody; b++)
+            if (std::find(rt.roots.begin(), rt.roots.end(), m->body_rootid[b]) != rt.roots.end()) {
+                bodyRobot[b] = rd.id;
+                rt.info.bodies++;
+                rt.info.mass += (float)m->body_mass[b];
+            }
+        rtIndex[rd.id] = I.robots.size();
+        I.robots.push_back(std::move(rt));
+    }
+    auto strip = [](const char* nm, const std::string& prefix, const char* fallback, int idx) {
+        if (nm && strncmp(nm, prefix.c_str(), prefix.size()) == 0) return std::string(nm + prefix.size());
+        if (nm && nm[0]) return std::string(nm);
+        return std::string(fallback) + " " + std::to_string(idx);
+    };
+    // joints
+    for (int j = 0; j < m->njnt; j++) {
+        uint32_t rid = bodyRobot[m->jnt_bodyid[j]];
+        if (!rid) continue;
+        Impl::RobotRt& rt = I.robots[rtIndex[rid]];
+        RobotJoint rj;
+        const char* jn = mj_id2name(m, mjOBJ_JOINT, j);
+        rj.name = (!jn || !jn[0]) && m->jnt_type[j] == mjJNT_FREE ? std::string("base") : strip(jn, robotPrefix(rid), "joint", j);
+        rj.type = m->jnt_type[j];
+        rj.qpos = m->jnt_qposadr[j];
+        rj.dof = m->jnt_dofadr[j];
+        rj.limited = m->jnt_limited[j] != 0;
+        rj.lo = (float)m->jnt_range[2 * j];
+        rj.hi = (float)m->jnt_range[2 * j + 1];
+        rt.info.joints.push_back(rj);
+        rt.jointIds.push_back(j);
+        rt.defaultQ.push_back((float)m->qpos0[rj.qpos]);
+    }
+    // actuators: by name prefix, else through the joint / tendon they drive
+    for (int a = 0; a < m->nu; a++) {
+        const char* nm = mj_id2name(m, mjOBJ_ACTUATOR, a);
+        uint32_t rid = 0;
+        for (const auto& rt : I.robots) {
+            std::string p = robotPrefix(rt.info.id);
+            if (nm && strncmp(nm, p.c_str(), p.size()) == 0) rid = rt.info.id;
+        }
+        int trn = m->actuator_trnid[2 * a];
+        if (!rid && m->actuator_trntype[a] == mjTRN_JOINT && trn >= 0) rid = bodyRobot[m->jnt_bodyid[trn]];
+        if (!rid && m->actuator_trntype[a] == mjTRN_TENDON && trn >= 0 && m->tendon_treeid[2 * trn] >= 0)
+            rid = bodyRobot[m->tree_bodyadr[m->tendon_treeid[2 * trn]]];
+        if (!rid) continue;
+        Impl::RobotRt& rt = I.robots[rtIndex[rid]];
+        RobotActuator ra;
+        ra.name = strip(nm, robotPrefix(rid), "actuator", a);
+        ra.index = a;
+        ra.limited = m->actuator_ctrllimited[a] != 0;
+        if (ra.limited) {
+            ra.lo = (float)m->actuator_ctrlrange[2 * a];
+            ra.hi = (float)m->actuator_ctrlrange[2 * a + 1];
+        }
+        const mjtNum* g = m->actuator_gainprm + mjNGAIN * a;
+        const mjtNum* bp = m->actuator_biasprm + mjNBIAS * a;
+        if (m->actuator_biastype[a] == mjBIAS_AFFINE && bp[1] < 0.0) {
+            ra.kind = ActuatorKind::Position;
+            ra.kp = (float)g[0];
+            ra.kv = (float)-bp[2];
+        } else if (m->actuator_biastype[a] == mjBIAS_AFFINE && bp[2] < 0.0) {
+            ra.kind = ActuatorKind::Velocity;
+            ra.kv = (float)g[0];
+        } else if (m->actuator_biastype[a] == mjBIAS_NONE && m->actuator_gaintype[a] == mjGAIN_FIXED) {
+            ra.kind = ActuatorKind::Motor;
+        }
+        if (m->actuator_trntype[a] == mjTRN_JOINT)
+            for (size_t k = 0; k < rt.jointIds.size(); k++)
+                if (rt.jointIds[k] == trn) ra.joint = (int)k;
+        rt.info.actuators.push_back(ra);
+    }
+    // sensors (named ones)
+    for (int s = 0; s < m->nsensor; s++) {
+        const char* nm = mj_id2name(m, mjOBJ_SENSOR, s);
+        for (auto& rt : I.robots) {
+            std::string p = robotPrefix(rt.info.id);
+            if (!nm || strncmp(nm, p.c_str(), p.size()) != 0) continue;
+            RobotSensor rs;
+            rs.name = nm + p.size();
+            rs.type = m->sensor_type[s];
+            rs.adr = m->sensor_adr[s];
+            rs.dim = m->sensor_dim[s];
+            rt.info.sensors.push_back(rs);
+        }
+    }
+    // visual parts (MuJoCo's visible groups 0-2; collision-only geoms are usually in group 3)
+    for (int g = 0; g < m->ngeom; g++) {
+        uint32_t rid = bodyRobot[m->geom_bodyid[g]];
+        if (!rid) continue;
+        I.geomRobot[g] = rid;
+        if (m->geom_group[g] > 2) continue;
+        int t = m->geom_type[g];
+        int kind = t == mjGEOM_BOX ? 0 : t == mjGEOM_SPHERE ? 1 : t == mjGEOM_CAPSULE ? 2 : t == mjGEOM_CYLINDER ? 3
+                 : t == mjGEOM_ELLIPSOID ? 4 : t == mjGEOM_MESH ? 5 : -1;
+        if (kind < 0) continue;
+        int mat = m->geom_matid[g];
+        const float* rgba = mat >= 0 ? m->mat_rgba + 4 * mat : m->geom_rgba + 4 * g;
+        if (rgba[3] <= 0.01f) continue;
+        RobotVisual v;
+        v.robotId = rid;
+        v.geom = g;
+        v.kind = kind;
+        v.size = glm::vec3((float)m->geom_size[3 * g], (float)m->geom_size[3 * g + 1], (float)m->geom_size[3 * g + 2]);
+        v.color = glm::vec4(rgba[0], rgba[1], rgba[2], 1.0f);
+        if (mat >= 0) {
+            v.roughness = std::clamp(m->mat_roughness[mat] >= 0.0f ? m->mat_roughness[mat] : 0.5f, 0.05f, 1.0f);
+            v.metallic = std::clamp(m->mat_metallic[mat], 0.0f, 1.0f);
+        }
+        if (kind == 5) {
+            const char* mn = mj_id2name(m, mjOBJ_MESH, m->geom_dataid[g]);
+            const RobotDesc* rd = nullptr;
+            for (const RobotDesc& r : robots_)
+                if (r.id == rid) rd = &r;
+            v.meshKey = hashStr(std::string(rd ? rd->path : "") + "#" + (mn ? strip(mn, robotPrefix(rid), "mesh", 0) : std::to_string(m->geom_dataid[g])));
+        } else {
+            uint64_t h = 1469598103934665603ull;
+            float k[4] = {(float)kind, v.size.x, v.size.y, v.size.z};
+            for (size_t i = 0; i < sizeof(k); i++) h = (h ^ ((const uint8_t*)k)[i]) * 1099511628211ull;
+            v.meshKey = h;
+        }
+        robotVisuals_.push_back(v);
+    }
+    generation_++;
+}
+
+// Robot placement (editor), starting pose and servo gains: applied in place, no recompile.
+void PhysicsWorld::applyRobotParams(bool poses) {
+    Impl& I = *impl_;
+    mjModel* m = I.m;
+    mjData* d = I.d;
+    for (auto& rt : I.robots) {
+        RobotDesc* rd = findRobot(rt.info.id);
+        if (!rd) continue;
+        for (RobotActuator& a : rt.info.actuators) {
+            auto g = rd->gains.find(a.name);
+            if (g == rd->gains.end()) continue;
+            mjtNum* gp = m->actuator_gainprm + mjNGAIN * a.index;
+            mjtNum* bp = m->actuator_biasprm + mjNBIAS * a.index;
+            if (a.kind == ActuatorKind::Position) {
+                a.kp = std::max(g->second.x, 0.0f);
+                a.kv = std::max(g->second.y, 0.0f);
+                gp[0] = a.kp, bp[1] = -a.kp, bp[2] = -a.kv;
+            } else if (a.kind == ActuatorKind::Velocity) {
+                a.kv = std::max(g->second.y, 0.0f);
+                gp[0] = a.kv, bp[2] = -a.kv;
+            }
+        }
+        // hold targets: a position servo without a command holds the starting pose
+        rt.holdTarget.assign(rt.info.actuators.size(), 0.0f);
+        for (size_t k = 0; k < rt.info.actuators.size(); k++) {
+            const RobotActuator& a = rt.info.actuators[k];
+            if (a.kind != ActuatorKind::Position || a.joint < 0) continue;
+            const RobotJoint& j = rt.info.joints[a.joint];
+            auto ip = rd->initPose.find(j.name);
+            rt.holdTarget[k] = ip != rd->initPose.end() ? ip->second : rt.defaultQ[a.joint];
+        }
+        if (!poses) continue;
+        glm::mat4 F = glm::translate(glm::mat4(1.0f), rd->position) * glm::mat4_cast(glm::angleAxis(rd->yaw, glm::vec3(0, 0, 1)));
+        for (size_t k = 0; k < rt.roots.size(); k++) {
+            glm::mat4 W = F * rt.rootLocal[k];
+            glm::vec3 p(W[3]);
+            glm::quat q = glm::normalize(glm::quat_cast(glm::mat3(W)));
+            mjtNum pv[3] = {p.x, p.y, p.z}, qv[4] = {q.w, q.x, q.y, q.z};
+            if (rt.rootFree[k] >= 0) {
+                int a = rt.rootFree[k];
+                for (int i = 0; i < 3; i++) m->qpos0[a + i] = d->qpos[a + i] = pv[i];
+                for (int i = 0; i < 4; i++) m->qpos0[a + 3 + i] = d->qpos[a + 3 + i] = qv[i];
+            } else {
+                int b = rt.roots[k];
+                for (int i = 0; i < 3; i++) m->body_pos[3 * b + i] = pv[i];
+                for (int i = 0; i < 4; i++) m->body_quat[4 * b + i] = qv[i];
+            }
+        }
+        for (size_t k = 0; k < rt.info.joints.size(); k++) {
+            const RobotJoint& j = rt.info.joints[k];
+            if (j.type != mjJNT_HINGE && j.type != mjJNT_SLIDE) continue;
+            auto ip = rd->initPose.find(j.name);
+            float v = ip != rd->initPose.end() ? ip->second : rt.defaultQ[k];
+            m->qpos0[j.qpos] = d->qpos[j.qpos] = v;
+            d->qvel[j.dof] = 0.0;
+        }
+    }
 }

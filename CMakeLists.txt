@@ -133,11 +133,12 @@ add_executable(blender_rt
   src/physics_io.cpp
   src/vma_impl.cpp)
 target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo)
-target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32
+target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32 comdlg32
   ${CMAKE_SOURCE_DIR}/third_party/mujoco/lib/mujoco.lib)
 target_compile_definitions(blender_rt PRIVATE
   GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL
-  NOMINMAX WIN32_LEAN_AND_MEAN)
+  NOMINMAX WIN32_LEAN_AND_MEAN
+  BRT_MUJOCO_MODELS="${CMAKE_SOURCE_DIR}/third_party/mujoco/model")
 if(MINGW)
   target_link_options(blender_rt PRIVATE -static)
 endif()

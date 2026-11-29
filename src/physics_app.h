@@ -4,6 +4,8 @@
 
 #include <glm/glm.hpp>
 
+#include <string>
+
 struct App;
 
 namespace physapp {
@@ -23,6 +25,8 @@ void stepFrame(App& app);
 uint32_t addShape(App& app, ShapeType shape);
 void addStack(App& app, int rows);  // demo: a pyramid of boxes in front of the camera
 void deleteSelected(App& app);
+// Loads an MJCF / URDF robot file onto the floor in front of the camera; returns its id (0 + toast on failure).
+uint32_t importRobot(App& app, const std::string& path);
 void duplicateSelected(App& app);
 
 // Mouse ray through window coordinates (pixels). False when the window has no size.

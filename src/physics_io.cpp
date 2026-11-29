@@ -16,6 +16,12 @@ bool PhysicsWorld::save(const std::string& path) const {
     fprintf(f, "player %d %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", (int)s.walker, s.walkerHeight, s.walkerRadius, s.walkerMass,
             s.walkSpeed, s.jumpSpeed, s.pushStrength, s.dragStiffness);
     fprintf(f, "perf %d %.9g\n", (int)s.maxSpeed, s.renderHz);
+    for (const RobotDesc& r : robots_) {
+        fprintf(f, "robot %.9g %.9g %.9g %.9g %s\n", r.position.x, r.position.y, r.position.z, r.yaw, r.path.c_str());
+        for (auto& [k, v] : r.initPose) fprintf(f, "rpose %.9g %s\n", v, k.c_str());
+        for (auto& [k, v] : r.ctrl) fprintf(f, "rctrl %.9g %s\n", v, k.c_str());
+        for (auto& [k, v] : r.gains) fprintf(f, "rgain %.9g %.9g %s\n", v.x, v.y, k.c_str());
+    }
     for (const PhysicsObject& o : objects_) {
         glm::quat q = glm::normalize(o.rotation);
         fprintf(f, "object %u %u %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %d %.9g %.9g %.9g %.9g %.9g %s\n",
@@ -31,6 +37,7 @@ bool PhysicsWorld::load(const std::string& path) {
     std::ifstream in(path);
     if (!in) return false;
     std::vector<PhysicsObject> objs;
+    std::vector<RobotDesc> robs;
     PhysicsSettings s = settings;
     std::string line;
     while (std::getline(in, line)) {
@@ -49,6 +56,20 @@ bool PhysicsWorld::load(const std::string& path) {
             ls >> walker >> s.walkerHeight >> s.walkerRadius >> s.walkerMass >> s.walkSpeed >> s.jumpSpeed >> s.pushStrength >>
                 s.dragStiffness;
             s.walker = walker != 0;
+        } else if (tag == "robot") {
+            RobotDesc r;
+            ls >> r.position.x >> r.position.y >> r.position.z >> r.yaw;
+            std::getline(ls >> std::ws, r.path);
+            if (!r.path.empty()) robs.push_back(r);
+        } else if ((tag == "rpose" || tag == "rctrl" || tag == "rgain") && !robs.empty()) {
+            float a = 0, b = 0;
+            ls >> a;
+            if (tag == "rgain") ls >> b;
+            std::string name;
+            std::getline(ls >> std::ws, name);
+            if (tag == "rpose") robs.back().initPose[name] = a;
+            else if (tag == "rctrl") robs.back().ctrl[name] = a;
+            else robs.back().gains[name] = glm::vec2(a, b);
         } else if (tag == "perf") {
             int ms = 0;
             ls >> ms >> s.renderHz;
@@ -78,6 +99,16 @@ bool PhysicsWorld::load(const std::string& path) {
         o.id = nextId_++;
         if (o.name.empty()) o.name = std::string(shapeName(o.shape)) + "." + std::to_string(o.id);
         objects_.push_back(o);
+    }
+    robots_.clear();
+    for (const RobotDesc& r : robs) {
+        uint32_t id = addRobot(r.path, r.position);
+        if (RobotDesc* d = findRobot(id)) {
+            d->yaw = r.yaw;
+            d->initPose = r.initPose;
+            d->ctrl = r.ctrl;
+            d->gains = r.gains;
+        }
     }
     dirty_ = true;
     return true;

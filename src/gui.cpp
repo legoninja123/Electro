@@ -6,6 +6,10 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#include <windows.h>
+#include <commdlg.h>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_impl_glfw.h>
@@ -392,7 +396,7 @@ std::string icon(uint32_t cp) {  // UTF-8 for a Segoe Fluent Icons / MDL2 code p
 }
 
 enum Category { CAT_RENDER, CAT_CAMERA, CAT_LIGHT, CAT_GI, CAT_SHADOWS, CAT_FOG, CAT_EFFECTS, CAT_COLOR, CAT_GEOMETRY,
-                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_COUNT };
+                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_ROBOT, CAT_COUNT };
 struct CategoryInfo {
     uint32_t icon;
     const char* name;
@@ -401,7 +405,7 @@ const CategoryInfo kCategories[CAT_COUNT] = {
     {0xE7F4, "Render"},  {0xE722, "Camera"},  {0xE706, "Light"},    {0xE82F, "Global Illumination"},
     {0xE708, "Shadows"}, {0xE753, "Fog"},     {0xE9E9, "Effects"},  {0xE790, "Color"},
     {0xE81E, "Geometry"}, {0xE80F, "Scene"},  {0xE9D9, "Performance"},
-    {0xE7FC, "Physics"}};
+    {0xE7FC, "Physics"}, {0xE99A, "Robots"}};
 int g_category = CAT_RENDER;
 
 
@@ -969,6 +973,207 @@ void physicsPage(App& app) {
     if (changed) w.changed();
 }
 
+// ------------------------------------------------------------------ robots
+std::string openRobotFileDialog(GLFWwindow* window) {
+    wchar_t file[1024] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = glfwGetWin32Window(window);
+    ofn.lpstrFilter = L"Robot files (MJCF, URDF)\0*.xml;*.urdf;*.mjcf\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = 1024;
+    ofn.lpstrTitle = L"Import robot";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
+    std::string out(n > 0 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, file, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+struct RobotPlot {
+    uint32_t robot = 0;
+    int joint = -1;
+    float values[300] = {};
+    int head = 0, count = 0;
+};
+RobotPlot g_plot;
+bool g_showGains = false;
+
+void robotPage(App& app) {
+    PhysicsWorld& w = app.physics;
+    sectionLabel("Import");
+    if (ImGui::Button((icon(0xE8E5) + "  Import robot file...").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
+        std::string path = openRobotFileDialog(app.window);
+        if (!path.empty()) physapp::importRobot(app, path);
+    }
+    helpMarker("MJCF (MuJoCo .xml) or URDF (ROS .urdf) files, e.g. from MuJoCo Menagerie: the robot's meshes, "
+               "joints, motors and sensors are loaded and placed on the floor where you are looking.");
+    ImGui::TextDisabled("Examples (bundled with MuJoCo):");
+    struct Ex {
+        const char* label;
+        const char* file;
+    } ex[] = {{"Humanoid", "/humanoid/humanoid.xml"}, {"Car", "/car/car.xml"}, {"Tendon arm", "/tendon_arm/arm26.xml"}};
+    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3;
+    for (int i = 0; i < 3; i++) {
+        if (i) ImGui::SameLine();
+        if (ImGui::Button(ex[i].label, ImVec2(bw, 0))) physapp::importRobot(app, std::string(BRT_MUJOCO_MODELS) + ex[i].file);
+    }
+
+    sectionLabel("Robots");
+    if (w.robots().empty()) ImGui::TextDisabled("No robot loaded yet.");
+    for (const RobotDesc& r : w.robots()) {
+        const RobotInfo* ri = w.robotInfo(r.id);
+        char label[160];
+        if (ri) snprintf(label, sizeof(label), "%s   %zu joints, %zu motors##rb%u", r.name.c_str(), ri->joints.size(), ri->actuators.size(), r.id);
+        else snprintf(label, sizeof(label), "%s   loading...##rb%u", r.name.c_str(), r.id);
+        if (ImGui::Selectable(label, app.selectedRobot == r.id)) app.selectedRobot = r.id;
+    }
+    RobotDesc* rd = w.findRobot(app.selectedRobot);
+    if (!rd) return;
+    const RobotInfo* info = w.robotInfo(rd->id);
+
+    sectionLabel("Placement");
+    bool changed = ui::DragFloat3("Position", &rd->position.x, 0.01f, -1e4f, 1e4f, "%.2f");
+    float yawDeg = glm::degrees(rd->yaw);
+    if (ui::SliderFloat("Heading", &yawDeg, -180.0f, 180.0f, "%.0f°")) {
+        rd->yaw = glm::radians(yawDeg);
+        changed = true;
+    }
+    if (changed) w.changed();
+    if (w.simulating()) ImGui::TextDisabled("Placement and starting pose apply on Stop.");
+    if (info) ImGui::TextDisabled("%d parts   %.1f kg   %zu sensors", info->bodies, info->mass, info->sensors.size());
+    float hb = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+    ImGui::BeginDisabled(!w.simulating());
+    if (ImGui::Button("Reset pose", ImVec2(hb, 0))) w.resetRobotPose(rd->id);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Remove  (Del)", ImVec2(hb, 0))) {
+        w.removeRobot(rd->id);
+        app.selectedRobot = 0;
+        return;
+    }
+    if (!info) {
+        ImGui::TextColored(kAccent, "Loading the robot...");
+        return;
+    }
+
+    // ---- motors
+    char title[64];
+    snprintf(title, sizeof(title), "Motors (%zu)", info->actuators.size());
+    sectionLabel(title);
+    if (info->actuators.empty()) ImGui::TextDisabled("This robot has no actuators.");
+    else {
+        if (ImGui::Button("Release all")) rd->ctrl.clear();
+        helpMarker("Back to no commands: motors give no torque, servos hold the starting pose.");
+        ImGui::SameLine();
+        ui::Checkbox("Servo gains", &g_showGains);
+    }
+    for (const RobotActuator& a : info->actuators) {
+        ImGui::PushID(a.index);
+        auto c = rd->ctrl.find(a.name);
+        float v = c != rd->ctrl.end() ? c->second : 0.0f;
+        if (c == rd->ctrl.end() && a.kind == ActuatorKind::Position && a.joint >= 0) v = w.jointPosition(info->joints[a.joint]);
+        float lo = a.limited ? a.lo : -1.0f, hi = a.limited ? a.hi : 1.0f;
+        char fmtBuf[64];
+        snprintf(fmtBuf, sizeof(fmtBuf), "%%.2f    %.1f", w.actuatorForce(a.index));
+        if (ui::SliderFloat(a.name.c_str(), &v, lo, hi, fmtBuf, 0)) rd->ctrl[a.name] = v;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s\nCommand range %.2f .. %.2f   (right number: force / torque now)", actuatorKindName(a.kind), lo, hi);
+        if (g_showGains && (a.kind == ActuatorKind::Position || a.kind == ActuatorKind::Velocity)) {
+            glm::vec2 gk(a.kp, a.kv);
+            auto g = rd->gains.find(a.name);
+            if (g != rd->gains.end()) gk = g->second;
+            bool gc = false;
+            ImGui::Indent();
+            if (a.kind == ActuatorKind::Position) gc |= ui::DragFloat("Stiffness kp", &gk.x, 0.5f, 0.0f, 1e5f, "%.1f");
+            gc |= ui::DragFloat("Damping kv", &gk.y, 0.05f, 0.0f, 1e4f, "%.2f");
+            ImGui::Unindent();
+            if (gc) {
+                rd->gains[a.name] = gk;
+                w.changed();
+            }
+        }
+        ImGui::PopID();
+    }
+
+    // ---- joints
+    snprintf(title, sizeof(title), "Joints (%zu)", info->joints.size());
+    sectionLabel(title);
+    for (size_t k = 0; k < info->joints.size(); k++) {
+        const RobotJoint& j = info->joints[k];
+        ImGui::PushID((int)k);
+        if (j.type == 0 || j.type == 1) {
+            ImGui::TextDisabled("%s   %s", j.name.c_str(), j.type == 0 ? "floating base (6 DOF)" : "ball joint (3 DOF)");
+            ImGui::PopID();
+            continue;
+        }
+        bool hinge = j.type == 3;
+        float scale = hinge ? 57.29578f : 1.0f;
+        float lo = j.limited ? j.lo : (hinge ? -3.14159f : -1.0f), hi = j.limited ? j.hi : (hinge ? 3.14159f : 1.0f);
+        float val = w.jointPosition(j);
+        if (!w.simulating()) {
+            // editor: set the starting pose
+            float d = val * scale;
+            if (ui::SliderFloat(j.name.c_str(), &d, lo * scale, hi * scale, hinge ? "%.1f°" : "%.3f m", 0)) {
+                rd->initPose[j.name] = d / scale;
+                w.changed();
+            }
+        } else {
+            // simulating: live readout
+            ImGui::BeginDisabled();
+            float d = val * scale;
+            char fb[48];
+            snprintf(fb, sizeof(fb), hinge ? "%%.1f°   %+.0f°/s" : "%%.3f m   %+.2f m/s", w.jointVelocity(j) * scale);
+            ui::SliderFloat(j.name.c_str(), &d, lo * scale, hi * scale, fb, 0);
+            ImGui::EndDisabled();
+        }
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))) {
+            g_plot = {};
+            g_plot.robot = rd->id;
+            g_plot.joint = (int)k;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Right-click: plot this joint");
+        ImGui::PopID();
+    }
+    if (!w.simulating()) ImGui::TextDisabled("Sliders set the starting pose (right-click a joint to plot it).");
+
+    // ---- plot
+    if (g_plot.robot == rd->id && g_plot.joint >= 0 && g_plot.joint < (int)info->joints.size()) {
+        const RobotJoint& j = info->joints[g_plot.joint];
+        float s = j.type == 3 ? 57.29578f : 1.0f;
+        if (w.state() == SimState::Playing) {
+            g_plot.values[g_plot.head] = w.jointPosition(j) * s;
+            g_plot.head = (g_plot.head + 1) % 300;
+            g_plot.count = std::min(g_plot.count + 1, 300);
+        }
+        snprintf(title, sizeof(title), "Plot: %s", j.name.c_str());
+        sectionLabel(title);
+        char ov[32];
+        snprintf(ov, sizeof(ov), j.type == 3 ? "%.1f°" : "%.3f m", w.jointPosition(j) * s);
+        ImGui::PlotLines("##plot", g_plot.values, 300, g_plot.head, ov, FLT_MAX, FLT_MAX,
+                         ImVec2(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 4.5f));
+    }
+
+    // ---- sensors
+    if (!info->sensors.empty()) {
+        snprintf(title, sizeof(title), "Sensors (%zu)", info->sensors.size());
+        sectionLabel(title);
+        for (const RobotSensor& sn : info->sensors) {
+            float vals[16];
+            int n = w.sensorValues(sn, vals, 16);
+            char buf[160];
+            int p = 0;
+            for (int k = 0; k < n && k < 6 && p < 140; k++) p += snprintf(buf + p, sizeof(buf) - p, "%s%.3f", k ? "  " : "", vals[k]);
+            if (n > 6) snprintf(buf + p, sizeof(buf) - p, "  ...");
+            if (n == 0) snprintf(buf, sizeof(buf), "-");
+            ImGui::TextDisabled("%s", sn.name.c_str());
+            ImGui::SameLine(ui::labelWidth());
+            ImGui::TextUnformatted(buf);
+        }
+    }
+}
+
 // Selection box, grab line and crosshair drawn over the viewport.
 void physicsOverlay(App& app) {
     PhysicsWorld& w = app.physics;
@@ -1115,6 +1320,7 @@ void propertiesPanel(App& app) {
         case CAT_SCENE: scenePage(app); break;
         case CAT_PERF: perfPage(app); break;
         case CAT_PHYSICS: physicsPage(app); break;
+        case CAT_ROBOT: robotPage(app); break;
         default: break;
     }
     ImGui::Dummy(ImVec2(0, 12));

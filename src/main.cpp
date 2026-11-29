@@ -518,6 +518,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--phys-play") o.physPlay = atoi(next());
         else if (a == "--phys-script") o.physScript = next();
         else if (a == "--ultra") o.ultra = true;
+        else if (a == "--robot") o.robots.push_back(next());
         else if (a == "--cheap-render") o.cheapRender = true;
         else if (a == "--phys-nosleep") o.physNoSleep = true;
         else if (a == "--phys-stress") o.physStress = atoi(next());
@@ -629,6 +630,17 @@ int main(int argc, char** argv) {
                 app.physics.changed();
                 app.opt.physDemo = 0;
                 physStartFrame = frameIndex;
+            }
+            if (!app.opt.robots.empty()) {  // tests: load robot files in front of the camera
+                float off = 0.0f;
+                for (const std::string& r : app.opt.robots) {
+                    uint32_t id = physapp::importRobot(app, r);
+                    if (RobotDesc* d = app.physics.findRobot(id)) d->position = glm::vec3(0.0f, -2.5f - off, 0.0f);  // fixed for tests
+                    off += 2.0f;
+                }
+                app.opt.robots.clear();
+                app.physics.settings.walker = false;
+                if (!physStartFrame) physStartFrame = frameIndex;
             }
             if (app.opt.physStress > 0) {  // tests: a grid of small boxes raining down
                 int n = app.opt.physStress, side = (int)std::ceil(std::sqrt((float)n));
