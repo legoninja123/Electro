@@ -31,7 +31,14 @@ uint64_t meshKey(const PhysicsObject& o) {
     } k{(uint32_t)o.shape, {o.size.x, o.size.y, o.size.z}};
     if (o.shape == ShapeType::Sphere) k.size[1] = k.size[2] = 0.0f;
     if (o.shape == ShapeType::Capsule || o.shape == ShapeType::Cylinder) k.size[1] = 0.0f;
-    return fnv(&k, sizeof(k));
+    uint64_t h = fnv(&k, sizeof(k));
+    if (o.shape == ShapeType::Gear) {  // the tooth shape
+        const GearParams& g = o.gear;
+        float f[5] = {g.module, g.thickness, g.pressureAngle, g.bore, g.backlash};
+        h = fnv(&g.teeth, sizeof(g.teeth), h);
+        h = fnv(f, sizeof(f), h);
+    }
+    return h;
 }
 
 glm::vec3 halfExtent(const PhysicsObject& o) {
@@ -40,6 +47,7 @@ glm::vec3 halfExtent(const PhysicsObject& o) {
         case ShapeType::Sphere: return glm::vec3(o.size.x);
         case ShapeType::Capsule: return glm::vec3(o.size.x, o.size.x, o.size.z + o.size.x);
         case ShapeType::Cylinder: return glm::vec3(o.size.x, o.size.x, o.size.z);
+        case ShapeType::Gear: return o.size;
     }
     return o.size;
 }
@@ -91,9 +99,10 @@ bool rayPlane(const glm::vec3& o, const glm::vec3& d, const glm::vec3& pp, const
     return true;
 }
 
-void uploadMesh(App& a, uint32_t meshId, ShapeType shape, const glm::vec3& size) {
+void uploadMesh(App& a, uint32_t meshId, const PhysicsObject& o) {
     std::vector<float> p, n;
-    buildPrimitiveMesh(shape, size, p, n);
+    if (o.shape == ShapeType::Gear) buildGearMesh(o.gear, p, n);
+    else buildPrimitiveMesh(o.shape, o.size, p, n);
     Material m;  // white: each instance brings its own colour
     a.scene.submitMesh(meshId, m, std::move(p), std::move(n));
 }
@@ -312,6 +321,23 @@ uint32_t addShape(App& a, ShapeType shape) {
     return id;
 }
 
+uint32_t addMeshingGear(App& a, int teeth) {
+    PhysicsWorld& w = a.physics;
+    const PhysicsObject* p = w.find(a.selectedBody);
+    if (!p || p->shape != ShapeType::Gear) return 0;
+    // On the side of the selected gear that faces the camera's right (in that gear's plane).
+    CameraInput cam = a.currentCamera();
+    glm::vec3 right = glm::vec3(glm::inverse(cam.view)[0]);
+    glm::vec3 local = glm::inverse(glm::normalize(p->rotation)) * right;
+    float angle = (std::fabs(local.x) + std::fabs(local.y) > 1e-3f) ? std::atan2(local.y, local.x) : 0.0f;
+    GearParams pg = p->gear;
+    uint32_t id = w.addMeshingGear(p->id, teeth, angle);
+    if (id) a.selectedBody = id;
+    if (const PhysicsObject* n = w.find(id); n && gearsInterfere(pg, n->gear))
+        a.toast("These gears interfere (too few teeth on the small one): they may jam");
+    return id;
+}
+
 void addStack(App& a, int rows) {
     PhysicsWorld& w = a.physics;
     const float h = 0.2f;  // half size of each box
@@ -429,7 +455,7 @@ void update(App& a, float dt) {
         auto it = a.physShapeMeshes.find(key);
         if (it == a.physShapeMeshes.end()) {
             uint32_t mid = kMeshBase + (a.physNextMesh++ & 0x00FFFFFFu);
-            uploadMesh(a, mid, o.shape, o.size);
+            uploadMesh(a, mid, o);
             it = a.physShapeMeshes.emplace(key, mid).first;
         }
         meshOf[i] = it->second;

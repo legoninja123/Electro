@@ -24,6 +24,7 @@ void stop(App& app);  // back to the editor poses (and the editor camera)
 void stepFrame(App& app);
 uint32_t addShape(App& app, ShapeType shape);
 void addStack(App& app, int rows);  // demo: a pyramid of boxes in front of the camera
+uint32_t addMeshingGear(App& app, int teeth);  // a gear in mesh with the selected one (selects it)
 void deleteSelected(App& app);
 // Loads an MJCF / URDF robot file onto the floor in front of the camera; returns its id (0 + toast on failure).
 uint32_t importRobot(App& app, const std::string& path);

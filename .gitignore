@@ -7,3 +7,5 @@ tools/*.blend
 tools/*.blend1
 third_party/dl/
 third_party/mujoco/
+tools/tests/*.exe
+tools/tests/*.dll

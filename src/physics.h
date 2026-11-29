@@ -12,11 +12,41 @@
 #include <string>
 #include <vector>
 
-enum class ShapeType : uint32_t { Box, Sphere, Capsule, Cylinder };
+enum class ShapeType : uint32_t { Box, Sphere, Capsule, Cylinder, Gear };
 enum class BodyType : uint32_t { Dynamic, Static, Kinematic };
 
 const char* shapeName(ShapeType s);
 const char* bodyTypeName(BodyType t);
+
+// Spur gear with involute teeth. Every tooth is its own convex collision piece, so gears drive each other only
+// through real tooth contacts (no hidden ratio constraint). The gear's axis is its local Z; tooth 0 points along
+// local +X.
+enum class GearAxle : uint32_t { Fixed, Free };  // Fixed: spins on a hinge at its editor pose. Free: loose rigid body
+enum class GearMotor : uint32_t { Off, Speed, Torque };
+struct GearParams {
+    int teeth = 20;
+    float module = 0.05f;         // tooth size (m): pitch diameter = module * teeth
+    float thickness = 0.1f;       // face width (m)
+    float pressureAngle = 20.0f;  // degrees
+    float bore = 0.04f;           // radius of the shaft hole (m)
+    float backlash = 0.05f;       // play between meshing teeth, as a fraction of the module
+    GearAxle axle = GearAxle::Fixed;
+    float axleFriction = 0.0f;    // N*m of dry friction in the bearing
+    GearMotor motor = GearMotor::Off;
+    float motorRpm = 30.0f;       // Speed: target speed (signed)
+    float motorTorque = 20.0f;    // Torque: applied torque. Speed: the most torque the motor may use (N*m)
+    // Placed in mesh with another gear: kept at the right distance and tooth phase while editing (dragging it
+    // moves it around that gear). 0 = placed freely.
+    uint32_t meshWith = 0;
+};
+float gearPitchRadius(const GearParams& g);
+float gearOuterRadius(const GearParams& g);
+float gearRootRadius(const GearParams& g);
+float gearSafeRpm(const GearParams& g, float timestep);  // above this, teeth may skip through each other
+void gearClamp(GearParams& g);                           // keeps the parameters buildable
+// True when the tips of one gear dig into the other's flank below its base circle (too few teeth on the small
+// gear for the pair: real gears need an undercut root there; ours would jam).
+bool gearsInterfere(const GearParams& a, const GearParams& b);
 
 struct PhysicsObject {
     uint32_t id = 0;
@@ -35,6 +65,8 @@ struct PhysicsObject {
     float bounciness = 0.1f;    // 0 = dead, 1 = very bouncy
     float damping = 0.02f;      // velocity damping (air drag)
     bool collide = true;
+
+    GearParams gear;  // shape == Gear (size is then derived: outer radius, outer radius, half thickness)
 
     // Look
     glm::vec3 color{0.8f, 0.8f, 0.8f};
@@ -174,6 +206,13 @@ public:
     bool starting() const { return startPending_; }  // Play pressed, its model is still compiling  // a model is being compiled in the background
     void waitIdle();         // finishes any background compile now
 
+    // ---- gears
+    // Adds a gear in mesh with gear `id` (same module and plane), on the side `angle` (radians, in that gear's
+    // frame). Returns its id (0 if `id` is not a gear).
+    uint32_t addMeshingGear(uint32_t id, int teeth, float angle);
+    float gearRpm(uint32_t id) const;      // current spin about the gear's own axis (0 while editing)
+    float gearTorque(uint32_t id) const;   // torque its motor applies right now (N*m)
+
     // Current pose of an object (the editor pose while editing, the simulated pose otherwise).
     bool pose(uint32_t id, glm::vec3& pos, glm::quat& rot) const;
     glm::vec3 velocity(uint32_t id) const;
@@ -233,6 +272,10 @@ private:
     mutable std::unordered_map<uint32_t, size_t> index_;  // id -> position in objects_ (rebuilt when stale)
     mutable bool indexDirty_ = true;
     const PhysicsObject* lookup(uint32_t id) const;
+    void solveGearMeshes();  // editor: gears placed in mesh follow their partner
+    void prepareGears();     // clamps gear parameters, derives their size, solves the meshing (editor)
+    std::string gearXml(const PhysicsObject& o, std::string& assets, std::string& actuators) const;
+    bool patchGear(const PhysicsObject& o, const void* map);
     uint32_t nextId_ = 1;
     bool dirty_ = true;
     SimState state_ = SimState::Edit;
@@ -282,6 +325,10 @@ private:
 
 // Render mesh of a primitive in its local frame (unindexed triangle corners: 3 floats each), smooth normals.
 void buildPrimitiveMesh(ShapeType shape, const glm::vec3& size, std::vector<float>& positions, std::vector<float>& normals);
+// Render mesh of a gear (axis Z, centred on the origin) and the convex outline of one tooth (tooth 0, pointing
+// along +X; points in the XY plane, from slightly inside the root circle to the tip).
+void buildGearMesh(const GearParams& g, std::vector<float>& positions, std::vector<float>& normals);
+void gearToothOutline(const GearParams& g, std::vector<glm::vec2>& outline);
 
 // Simplified static collision geometry of a render mesh (mesh space), built on the mesh worker threads.
 // The mesh is split into its connected parts; convex (or lumpy but solid) parts become one convex hull each,

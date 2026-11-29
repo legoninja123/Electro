@@ -656,6 +656,28 @@ int main(int argc, char** argv) {
                 app.opt.physStress = 0;
                 physStartFrame = frameIndex;
             }
+            // "gears": a motor-driven gear train standing upright in front of the camera, then Play.
+            if (app.opt.physScript == "gears" && !physStartFrame) {
+                PhysicsWorld& w = app.physics;
+                w.settings.walker = false;
+                uint32_t a = w.add(ShapeType::Gear, glm::vec3(0.0f, -4.0f, 1.2f));
+                PhysicsObject* A = w.find(a);
+                A->rotation = glm::angleAxis(glm::radians(90.0f), glm::vec3(1, 0, 0));  // axle along -Y: faces the camera
+                A->gear.motor = GearMotor::Speed;
+                A->gear.motorRpm = 40.0f;
+                A->color = glm::vec3(0.85f, 0.55f, 0.25f);
+                A->name = "Driver";
+                uint32_t b = w.addMeshingGear(a, 40, 0.15f);
+                w.find(b)->gear.axleFriction = 1.0f;
+                uint32_t c = w.addMeshingGear(b, 18, 2.2f);
+                w.find(c)->color = glm::vec3(0.55f, 0.62f, 0.72f);
+                w.addMeshingGear(a, 30, 3.6f);
+                w.changed();
+                app.camera.pivot = glm::vec3(0.35f, -4.0f, 1.2f);
+                app.selectedBody = b;
+                physStartFrame = frameIndex;
+                if (app.opt.physPlay <= 0) app.opt.physPlay = 10;
+            }
             // "gizmo": drag the move / rotate handles through the real input path and print the resulting poses.
             if (app.opt.physScript == "gizmo") {
                 static uint64_t gizmoFrame = 0;
@@ -831,6 +853,12 @@ int main(int argc, char** argv) {
                     glm::vec3 f = app.physics.walkerFeet();
                     printf("WALKER start=(%.2f %.2f %.2f) feet=(%.2f %.2f %.2f) grounded=%d\n", physWalkStart.x, physWalkStart.y,
                            physWalkStart.z, f.x, f.y, f.z, (int)app.physics.walkerGrounded());
+                }
+                if (app.opt.physScript == "gears") {
+                    printf("GEARS t=%.2f", app.physics.simTime());
+                    for (const PhysicsObject& o : app.physics.objects())
+                        printf(" %s(%d)=%.2frpm", o.name.c_str(), o.gear.teeth, app.physics.gearRpm(o.id));
+                    printf(" err='%s'%c", app.physics.error().c_str(), 10);
                 }
                 if (app.opt.physScript == "wave") printf("WAVE objects=%zu fps=%.1f cpu_ms=%.2f gpu_ms=%.2f scene_prepare_ms=%.3f%c", app.physics.objects().size(), app.fps, app.cpuMs, app.renderer.gpuMs, app.scene.prepareMs, 10);
                 if (app.physics.simulating())

@@ -25,6 +25,7 @@ const char* shapeName(ShapeType s) {
         case ShapeType::Sphere: return "Sphere";
         case ShapeType::Capsule: return "Capsule";
         case ShapeType::Cylinder: return "Cylinder";
+        case ShapeType::Gear: return "Gear";
     }
     return "?";
 }
@@ -43,7 +44,16 @@ constexpr float kFrame = 1.0f / 60.0f;
 struct SavedState {
     glm::vec3 pos, lin, ang;  // ang: body-local (MuJoCo free joint convention)
     glm::quat rot;
+    bool hinge = false;       // a gear on a fixed axle: its angle and spin
+    double hq = 0.0, hv = 0.0;
 };
+
+constexpr float kTwoPi = 6.28318530718f;
+
+// Steel-like contact for gear teeth: stiff (as stiff as the timestep allows), no bounce.
+float gearSolref(float timestep) { return std::max(0.004f, 2.0f * std::clamp(timestep, 0.0005f, 0.02f)); }
+// Velocity servo gain of a gear motor: the full torque at 0.2 rad/s below the target speed.
+float gearMotorKv(const GearParams& g) { return std::max(std::fabs(g.motorTorque), 1e-3f) / 0.2f; }
 
 std::string fmt(const char* f, ...) {
     char buf[512];
@@ -90,7 +100,10 @@ struct PhysicsWorld::Impl {
     struct Map {
         BodyType type;
         int body = -1, geom = -1, qpos = -1, qvel = -1, mocap = -1;
+        bool hinge = false;  // gear on a fixed axle (one hinge dof instead of a free joint)
+        int act = -1;        // gear motor
     };
+    std::vector<uint32_t> gearMotors;  // objects with a motor actuator
     std::unordered_map<uint32_t, Map> byId;
     std::vector<uint32_t> geomObject;  // geom id -> object id (0 = not ours)
     int groundGeom = -1;
@@ -151,6 +164,7 @@ uint32_t PhysicsWorld::add(ShapeType shape, const glm::vec3& position) {
         case ShapeType::Sphere: o.size = glm::vec3(0.25f); break;
         case ShapeType::Capsule: o.size = glm::vec3(0.15f, 0.15f, 0.3f); break;
         case ShapeType::Cylinder: o.size = glm::vec3(0.25f, 0.25f, 0.25f); break;
+        case ShapeType::Gear: break;
     }
     // Pleasant distinct colours (golden-ratio hue walk).
     float h = std::fmod(0.07f + 0.618034f * (float)o.id, 1.0f);
@@ -160,10 +174,106 @@ uint32_t PhysicsWorld::add(ShapeType shape, const glm::vec3& position) {
     };
     o.color = glm::vec3(ch(5.0f), ch(3.0f), ch(1.0f));
     o.name = fmt("%s.%03u", shapeName(shape), o.id);
+    if (shape == ShapeType::Gear) {
+        // A 0.5 m aluminium-like gear: metal look, lubricated teeth, spinning on a fixed axle.
+        o.gear.module = 0.025f;
+        o.gear.thickness = 0.08f;
+        o.gear.bore = 0.03f;
+        gearClamp(o.gear);
+        float r = gearPitchRadius(o.gear);
+        o.mass = std::max(0.05f, 2700.0f * kTwoPi * 0.5f * (r * r - o.gear.bore * o.gear.bore) * o.gear.thickness);
+        o.friction = 0.15f;
+        o.bounciness = 0.0f;
+        o.damping = 0.002f;
+        o.color = glm::vec3(0.78f, 0.74f, 0.66f);
+        o.metallic = 1.0f;
+        o.roughness = 0.32f;
+        o.size = glm::vec3(gearOuterRadius(o.gear), gearOuterRadius(o.gear), 0.5f * o.gear.thickness);
+    }
     objects_.push_back(o);
     indexDirty_ = true;
     dirty_ = true;
     return o.id;
+}
+
+// ------------------------------------------------------------------ gears
+uint32_t PhysicsWorld::addMeshingGear(uint32_t id, int teeth, float angle) {
+    const PhysicsObject* pp = lookup(id);
+    if (!pp || pp->shape != ShapeType::Gear) return 0;
+    PhysicsObject parent = *pp;  // (add() may move the object array)
+    uint32_t nid = add(ShapeType::Gear, parent.position);
+    PhysicsObject* o = find(nid);
+    GearParams g = parent.gear;
+    g.teeth = teeth;
+    g.motor = GearMotor::Off;
+    g.meshWith = id;
+    gearClamp(g);
+    o->gear = g;
+    float ratio = (float)g.teeth / (float)std::max(parent.gear.teeth, 1);
+    o->mass = std::max(0.05f, parent.mass * ratio * ratio);
+    o->type = parent.type;
+    o->friction = parent.friction;
+    o->damping = parent.damping;
+    o->metallic = parent.metallic;
+    o->roughness = parent.roughness;
+    float d = 0.5f * g.module * (float)(parent.gear.teeth + g.teeth);
+    o->position = parent.position + glm::normalize(parent.rotation) * glm::vec3(d * std::cos(angle), d * std::sin(angle), 0.0f);
+    solveGearMeshes();
+    dirty_ = true;
+    return nid;
+}
+
+// Gears placed in mesh keep the centre distance m (z1 + z2) / 2 to their partner, in its plane, and are turned so
+// a tooth gap faces the partner's tooth: looking along the line of centres, the tooth phases add up to half a
+// pitch (rolling keeps that sum constant).
+void PhysicsWorld::solveGearMeshes() {
+    for (int pass = 0; pass < 4; pass++) {
+        bool moved = false;
+        for (PhysicsObject& o : objects_) {
+            if (o.shape != ShapeType::Gear || !o.gear.meshWith) continue;
+            const PhysicsObject* pp = lookup(o.gear.meshWith);
+            if (!pp || pp->shape != ShapeType::Gear || pp->id == o.id) {
+                o.gear.meshWith = 0;
+                continue;
+            }
+            const PhysicsObject& P = *pp;
+            o.gear.module = P.gear.module;
+            gearClamp(o.gear);
+            glm::quat qP = glm::normalize(P.rotation);
+            glm::vec3 local = glm::inverse(qP) * (o.position - P.position);
+            float beta = (std::fabs(local.x) + std::fabs(local.y) > 1e-6f) ? std::atan2(local.y, local.x) : 0.0f;
+            float d = 0.5f * o.gear.module * (float)(P.gear.teeth + o.gear.teeth);
+            glm::vec3 pos = P.position + qP * glm::vec3(d * std::cos(beta), d * std::sin(beta), 0.0f);
+            float u = beta * (float)P.gear.teeth / kTwoPi;
+            u -= std::floor(u);
+            float psi = beta + 0.5f * kTwoPi - (0.5f - u) * kTwoPi / (float)o.gear.teeth;
+            glm::quat rot = glm::normalize(qP * glm::angleAxis(psi, glm::vec3(0, 0, 1)));
+            if (glm::length(pos - o.position) > 1e-6f || std::fabs(glm::dot(rot, glm::normalize(o.rotation))) < 1.0f - 1e-9f) {
+                o.position = pos;
+                o.rotation = rot;
+                moved = true;
+            }
+        }
+        if (!moved) break;
+    }
+}
+
+float PhysicsWorld::gearRpm(uint32_t id) const {
+    const Impl& I = *impl_;
+    if (!simulating() || !I.d) return 0.0f;
+    auto it = I.byId.find(id);
+    if (it == I.byId.end() || it->second.qvel < 0) return 0.0f;
+    const Impl::Map& mp = it->second;
+    double w = mp.hinge ? I.d->qvel[mp.qvel] : I.d->qvel[mp.qvel + 5];  // free joint: body-local angular velocity
+    return (float)(w * 60.0 / kTwoPi);
+}
+
+float PhysicsWorld::gearTorque(uint32_t id) const {
+    const Impl& I = *impl_;
+    if (!simulating() || !I.d) return 0.0f;
+    auto it = I.byId.find(id);
+    if (it == I.byId.end() || it->second.act < 0) return 0.0f;
+    return (float)I.d->actuator_force[it->second.act];
 }
 
 uint32_t PhysicsWorld::duplicate(uint32_t id) {
@@ -172,6 +282,7 @@ uint32_t PhysicsWorld::duplicate(uint32_t id) {
     PhysicsObject o = *src;
     o.id = nextId_++;
     o.name = fmt("%s.%03u", shapeName(o.shape), o.id);
+    o.gear.meshWith = 0;
     glm::vec3 p;
     glm::quat r;
     if (pose(id, p, r)) {
@@ -217,18 +328,30 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
     std::string x;
     x += "<mujoco model=\"blender_rt\">\n";
     x += "  <compiler angle=\"radian\" autolimits=\"true\"/>\n";
+    // Sleeping: bodies at rest drop out of the solver until something touches or pushes them.
+    // Gears: exact constraint diagonals. The default estimate uses each body's translational weight, which is ~0 for
+    // a gear spinning on a fixed axle; the contact regularisation then vanishes and the Newton solve blows up.
+    bool gears = std::any_of(objects_.begin(), objects_.end(), [](const PhysicsObject& o) { return o.shape == ShapeType::Gear; });
+    std::string flags;
+    if (s.sleep) flags += " sleep=\"enable\"";
+    if (gears) flags += " diagexact=\"enable\"";
     x += fmt("  <option timestep=\"%.9g\" gravity=\"%.9g %.9g %.9g\" iterations=\"%d\" integrator=\"implicitfast\" cone=\"elliptic\">%s</option>\n",
              std::clamp(s.timestep, 0.0005f, 0.02f), s.gravity.x, s.gravity.y, s.gravity.z, std::clamp(s.iterations, 1, 1000),
-             // Sleeping: bodies at rest drop out of the solver until something touches or pushes them.
-             s.sleep ? "<flag sleep=\"enable\"/>" : "");
+             flags.empty() ? "" : ("<flag" + flags + "/>").c_str());
     x += "  <size memory=\"64M\"/>\n";
     x += "  <default><geom condim=\"3\" solimp=\"0.95 0.99 0.001 0.5 2\"/></default>\n";
+    size_t assetPos = x.size();
+    std::string assets, actuators;
     x += "  <worldbody>\n";
     if (s.ground)
         x += fmt("    <geom name=\"ground\" type=\"plane\" size=\"0 0 1\" pos=\"0 0 %.9g\" friction=\"%.9g 0.005 0.0001\" "
                  "solref=\"0.01 1\" solmix=\"0.001\"/>\n",
                  s.groundHeight, std::max(s.groundFriction, 0.0f));
     for (const PhysicsObject& o : objects_) {
+        if (o.shape == ShapeType::Gear) {
+            x += gearXml(o, assets, actuators);
+            continue;
+        }
         std::string size;
         const char* type = "box";
         switch (o.shape) {
@@ -236,6 +359,7 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
             case ShapeType::Sphere: type = "sphere"; size = fmt("%.9g", std::max(o.size.x, 1e-3f)); break;
             case ShapeType::Capsule: type = "capsule"; size = fmt("%.9g %.9g", std::max(o.size.x, 1e-3f), std::max(o.size.z, 1e-3f)); break;
             case ShapeType::Cylinder: type = "cylinder"; size = fmt("%.9g %.9g", std::max(o.size.x, 1e-3f), std::max(o.size.z, 1e-3f)); break;
+            case ShapeType::Gear: break;
         }
         // Bounciness -> contact damping ratio (1 = critically damped, no bounce); stiffer contacts when bouncy.
         float b = std::clamp(o.bounciness, 0.0f, 1.0f);
@@ -269,8 +393,60 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
                  "<geom name=\"walker\" type=\"capsule\" size=\"%.9g %.9g\" mass=\"%.9g\" priority=\"1\" condim=\"1\" solref=\"0.01 1\"/></body>\n",
                  c.x, c.y, c.z, r, half, std::max(s.walkerMass, 1.0f));
     }
-    x += "  </worldbody>\n</mujoco>\n";
+    x += "  </worldbody>\n";
+    if (!actuators.empty()) x += "  <actuator>\n" + actuators + "  </actuator>\n";
+    x += "</mujoco>\n";
+    if (!assets.empty()) x.insert(assetPos, "  <asset>\n" + assets + "  </asset>\n");
     return x;
+}
+
+// A gear: a body with the hub (a cylinder out to the root circle, geom "g<id>") and one convex mesh geom per
+// tooth, all sharing one tooth mesh. Fixed axle: a hinge about the local Z axis at the editor pose.
+std::string PhysicsWorld::gearXml(const PhysicsObject& o, std::string& assets, std::string& actuators) const {
+    GearParams g = o.gear;
+    gearClamp(g);
+    float h = 0.5f * g.thickness, rf = gearRootRadius(g), r = gearPitchRadius(g);
+    std::vector<glm::vec2> outline;
+    gearToothOutline(g, outline);
+    std::string verts;
+    for (int side = -1; side <= 1; side += 2)
+        for (const glm::vec2& v : outline) verts += fmt("%.9g %.9g %.9g ", v.x, v.y, side * h);
+    assets += fmt("    <mesh name=\"tooth%u\" vertex=\"", o.id) + verts + "\"/>\n";  // (fmt stops at 512 characters)
+
+    float tc = gearSolref(settings.timestep);
+    std::string common = fmt("friction=\"%.9g 0.005 0.0001\" solref=\"%.9g 1\"%s", std::max(o.friction, 0.0f), tc,
+                             o.collide ? "" : " contype=\"0\" conaffinity=\"0\"");
+    glm::quat q = glm::normalize(o.rotation);
+    std::string pose = fmt("pos=\"%.9g %.9g %.9g\" quat=\"%.9g %.9g %.9g %.9g\"", o.position.x, o.position.y, o.position.z, q.w, q.x,
+                           q.y, q.z);
+    std::string body;
+    if (o.type == BodyType::Kinematic) body = fmt("    <body name=\"o%u\" mocap=\"true\" %s>", o.id, pose.c_str());
+    else body = fmt("    <body name=\"o%u\" %s>", o.id, pose.c_str());
+    if (o.type == BodyType::Dynamic) {
+        float M = std::max(o.mass, 1e-3f), b = g.bore;
+        float izz = 0.5f * M * (r * r + b * b), ixx = M * (3.0f * (r * r + b * b) + g.thickness * g.thickness) / 12.0f;
+        body += fmt("<inertial pos=\"0 0 0\" mass=\"%.9g\" diaginertia=\"%.9g %.9g %.9g\"/>", M, ixx, ixx, izz);
+        float damp = std::max(o.damping, 0.0f) * M;
+        if (g.axle == GearAxle::Fixed) {
+            body += fmt("<joint name=\"j%u\" type=\"hinge\" axis=\"0 0 1\" damping=\"%.9g\" frictionloss=\"%.9g\"/>", o.id, damp,
+                        g.axleFriction);
+            if (g.motor == GearMotor::Speed)
+                actuators += fmt("    <velocity name=\"m%u\" joint=\"j%u\" kv=\"%.9g\" forcerange=\"%.9g %.9g\"/>\n", o.id, o.id,
+                                 gearMotorKv(g), -std::fabs(g.motorTorque), std::fabs(g.motorTorque));
+            else if (g.motor == GearMotor::Torque)
+                actuators += fmt("    <motor name=\"m%u\" joint=\"j%u\"/>\n", o.id, o.id);
+        } else {
+            body += fmt("<joint name=\"j%u\" type=\"free\" damping=\"%.9g\"/>", o.id, damp);
+        }
+    }
+    body += fmt("<geom name=\"g%u\" type=\"cylinder\" size=\"%.9g %.9g\" %s/>", o.id, rf, h, common.c_str());
+    for (int k = 0; k < g.teeth; k++) {
+        float a = kTwoPi * k / g.teeth;
+        // (teeth slide on each other with the gear's friction: some of the motor's work is lost, like in real gears)
+        body += fmt("<geom type=\"mesh\" mesh=\"tooth%u\" quat=\"%.9g 0 0 %.9g\" %s/>", o.id, std::cos(0.5f * a), std::sin(0.5f * a),
+                    common.c_str());
+    }
+    return body + "</body>\n";
 }
 
 std::string PhysicsWorld::modelXml() const { return buildXml(walkerWanted_ && settings.walker && simulating()); }
@@ -433,7 +609,11 @@ void PhysicsWorld::applyModel(void* result) {
             st.pos = p;
             st.rot = q;
             st.lin = st.ang = glm::vec3(0.0f);
-            if (mp.qvel >= 0) {
+            if (mp.hinge) {
+                st.hinge = true;
+                st.hq = I.d->qpos[mp.qpos];
+                st.hv = I.d->qvel[mp.qvel];
+            } else if (mp.qvel >= 0) {
                 st.lin = v3(I.d->qvel + mp.qvel);
                 st.ang = v3(I.d->qvel + mp.qvel + 3);
             }
@@ -480,6 +660,7 @@ void PhysicsWorld::applyModel(void* result) {
 
     // ---- name -> index maps (the body type comes from the model: objects may have changed while it compiled)
     I.byId.clear();
+    I.gearMotors.clear();
     I.geomObject.assign(m->ngeom, 0);
     char name[32];
     for (const PhysicsObject& o : objects_) {
@@ -495,11 +676,20 @@ void PhysicsWorld::applyModel(void* result) {
             mp.type = BodyType::Dynamic;
             mp.qpos = m->jnt_qposadr[j];
             mp.qvel = m->jnt_dofadr[j];
+            mp.hinge = m->jnt_type[j] == mjJNT_HINGE;
         } else if (mp.body > 0 && m->body_mocapid[mp.body] >= 0) {
             mp.type = BodyType::Kinematic;
             mp.mocap = m->body_mocapid[mp.body];
         } else {
             mp.type = BodyType::Static;
+        }
+        if (o.shape == ShapeType::Gear) {
+            if (mp.body > 0)  // the teeth belong to the gear too (picking)
+                for (int gi = m->body_geomadr[mp.body]; gi < m->body_geomadr[mp.body] + m->body_geomnum[mp.body]; gi++)
+                    I.geomObject[gi] = o.id;
+            snprintf(name, sizeof(name), "m%u", o.id);
+            mp.act = mj_name2id(m, mjOBJ_ACTUATOR, name);
+            if (mp.act >= 0) I.gearMotors.push_back(o.id);
         }
         I.byId[o.id] = mp;
     }
@@ -533,7 +723,14 @@ void PhysicsWorld::applyModel(void* result) {
         auto sv = saved.find(o.id);
         if (sv != saved.end()) {
             const SavedState& st = sv->second;
-            if (mp.qpos >= 0) {
+            if (mp.hinge) {
+                if (st.hinge) {
+                    I.d->qpos[mp.qpos] = st.hq;
+                    I.d->qvel[mp.qvel] = st.hv;
+                }
+            } else if (st.hinge) {
+                // (was on a fixed axle, now free: starts from its current pose, at rest)
+            } else if (mp.qpos >= 0) {
                 mjtNum* q = I.d->qpos + mp.qpos;
                 q[0] = st.pos.x, q[1] = st.pos.y, q[2] = st.pos.z;
                 q[3] = st.rot.w, q[4] = st.rot.x, q[5] = st.rot.y, q[6] = st.rot.z;
@@ -545,7 +742,7 @@ void PhysicsWorld::applyModel(void* result) {
                 p[0] = st.pos.x, p[1] = st.pos.y, p[2] = st.pos.z;
                 q[0] = st.rot.w, q[1] = st.rot.x, q[2] = st.rot.y, q[3] = st.rot.z;
             }
-        } else if (mp.qvel >= 0 && simulating()) {
+        } else if (mp.qvel >= 0 && !mp.hinge && simulating()) {
             mjtNum* v = I.d->qvel + mp.qvel;
             v[0] = o.initialVelocity.x, v[1] = o.initialVelocity.y, v[2] = o.initialVelocity.z;
         }
@@ -583,8 +780,20 @@ void PhysicsWorld::ensureModel() {
     pollCompile(false);
     if (!dirty_ && (impl_->m || impl_->job.valid())) return;
     dirty_ = false;
+    prepareGears();
     if (patchModel()) return;
     requestCompile(!simulating());  // editing: start from the editor poses; simulating: keep the motion
+}
+
+void PhysicsWorld::prepareGears() {
+    bool any = false;
+    for (PhysicsObject& o : objects_) {
+        if (o.shape != ShapeType::Gear) continue;
+        gearClamp(o.gear);
+        o.size = glm::vec3(gearOuterRadius(o.gear), gearOuterRadius(o.gear), 0.5f * o.gear.thickness);
+        any = true;
+    }
+    if (any && !simulating()) solveGearMeshes();
 }
 
 uint64_t PhysicsWorld::structureKey(bool withWalker) const {
@@ -613,6 +822,16 @@ uint64_t PhysicsWorld::structureKey(bool withWalker) const {
         mix(&o.type, 4);
         mix(&o.size, 12);
         mix(&o.collide, 1);
+        if (o.shape == ShapeType::Gear) {
+            const GearParams& g = o.gear;
+            mix(&g.teeth, 4);
+            mix(&g.module, 4);
+            mix(&g.thickness, 4);
+            mix(&g.pressureAngle, 4);
+            mix(&g.backlash, 4);
+            mix(&g.axle, 4);
+            mix(&g.motor, 4);
+        }
     }
     return h;
 }
@@ -638,10 +857,14 @@ bool PhysicsWorld::patchModel() {
         if (it == I.byId.end()) continue;
         const Impl::Map& mp = it->second;
         float b = std::clamp(o.bounciness, 0.0f, 1.0f);
+        glm::quat q = glm::normalize(o.rotation);
+        if (o.shape == ShapeType::Gear) {
+            if (patchGear(o, &mp)) massChanged = true;
+            continue;
+        }
         m->geom_friction[3 * mp.geom] = std::max(o.friction, 0.0f);
         m->geom_solref[2 * mp.geom] = 0.02f - 0.012f * b;
         m->geom_solref[2 * mp.geom + 1] = 1.0f - 0.96f * b;
-        glm::quat q = glm::normalize(o.rotation);
         if (o.type == BodyType::Dynamic) {
             int body = mp.body;
             double mass = std::max(o.mass, 1e-3f);
@@ -671,6 +894,62 @@ bool PhysicsWorld::patchModel() {
     if (massChanged) mj_setConst(m, d);
     mj_forward(m, d);
     return true;
+}
+
+// Live parameters of a gear (contacts, mass, bearing, motor, editor pose). True if the mass changed.
+bool PhysicsWorld::patchGear(const PhysicsObject& o, const void* mapPtr) {
+    Impl& I = *impl_;
+    mjModel* m = I.m;
+    mjData* d = I.d;
+    const Impl::Map& mp = *(const Impl::Map*)mapPtr;
+    bool massChanged = false;
+    int body = mp.body;
+    float tc = gearSolref(settings.timestep);
+    if (body > 0)
+        for (int gi = m->body_geomadr[body]; gi < m->body_geomadr[body] + m->body_geomnum[body]; gi++) {
+            m->geom_friction[3 * gi] = std::max(o.friction, 0.0f);
+            m->geom_solref[2 * gi] = tc;
+            m->geom_solref[2 * gi + 1] = 1.0f;
+        }
+    glm::quat q = glm::normalize(o.rotation);
+    double p[3] = {o.position.x, o.position.y, o.position.z}, qq[4] = {q.w, q.x, q.y, q.z};
+    if (o.type == BodyType::Dynamic) {
+        double mass = std::max(o.mass, 1e-3f);
+        if (std::fabs(m->body_mass[body] - mass) > 1e-9) {
+            double r = mass / m->body_mass[body];
+            m->body_mass[body] = mass;
+            for (int k = 0; k < 3; k++) m->body_inertia[3 * body + k] *= r;
+            massChanged = true;
+        }
+        int ndof = mp.hinge ? 1 : 6;
+        for (int k = 0; k < ndof; k++) m->dof_damping[mp.qvel + k] = std::max(o.damping, 0.0f) * mass;
+        if (mp.hinge) {
+            m->dof_frictionloss[mp.qvel] = o.gear.axleFriction;
+            if (!simulating()) {  // the axle sits at the editor pose; the angle starts at 0
+                for (int k = 0; k < 3; k++) m->body_pos[3 * body + k] = p[k];
+                for (int k = 0; k < 4; k++) m->body_quat[4 * body + k] = qq[k];
+                m->qpos0[mp.qpos] = d->qpos[mp.qpos] = 0.0;
+            }
+        } else if (!simulating()) {
+            double qp[7] = {p[0], p[1], p[2], qq[0], qq[1], qq[2], qq[3]};
+            for (int k = 0; k < 7; k++) m->qpos0[mp.qpos + k] = d->qpos[mp.qpos + k] = qp[k];
+        }
+        if (mp.act >= 0 && o.gear.motor == GearMotor::Speed) {
+            float kv = gearMotorKv(o.gear), T = std::fabs(o.gear.motorTorque);
+            m->actuator_gainprm[mjNGAIN * mp.act] = kv;
+            m->actuator_biasprm[mjNBIAS * mp.act + 2] = -kv;
+            m->actuator_forcerange[2 * mp.act] = -T;
+            m->actuator_forcerange[2 * mp.act + 1] = T;
+        }
+    } else if (!simulating()) {
+        for (int k = 0; k < 3; k++) m->body_pos[3 * body + k] = p[k];
+        for (int k = 0; k < 4; k++) m->body_quat[4 * body + k] = qq[k];
+        if (mp.mocap >= 0) {
+            for (int k = 0; k < 3; k++) d->mocap_pos[3 * mp.mocap + k] = p[k];
+            for (int k = 0; k < 4; k++) d->mocap_quat[4 * mp.mocap + k] = qq[k];
+        }
+    }
+    return massChanged;
 }
 
 // ------------------------------------------------------------------ simulation
@@ -792,6 +1071,14 @@ void PhysicsWorld::applyControls() {
         }
     }
 
+    // ---- gear motors: target speed (rad/s) or torque (N*m)
+    for (uint32_t id : I.gearMotors) {
+        const PhysicsObject* o = lookup(id);
+        auto it = I.byId.find(id);
+        if (!o || it == I.byId.end() || it->second.act < 0) continue;
+        d->ctrl[it->second.act] = o->gear.motor == GearMotor::Speed ? o->gear.motorRpm * kTwoPi / 60.0f : o->gear.motorTorque;
+    }
+
     // ---- robot part grabbed with the mouse: the same spring, sized by the whole robot's mass
     if (grabId_ == kGrabRobot && grabBody_ > 0 && grabBody_ < m->nbody) {
         int b = grabBody_;
@@ -895,6 +1182,14 @@ bool PhysicsWorld::pose(uint32_t id, glm::vec3& pos, glm::quat& rot) const {
         auto it = I.byId.find(id);
         if (it != I.byId.end()) {
             const Impl::Map& mp = it->second;
+            if (mp.hinge) {  // the axle frame (body_pos / body_quat) turned by the hinge angle
+                const mjtNum* bp = I.m->body_pos + 3 * mp.body;
+                const mjtNum* bq = I.m->body_quat + 4 * mp.body;
+                pos = glm::vec3((float)bp[0], (float)bp[1], (float)bp[2]);
+                rot = glm::normalize(glm::quat((float)bq[0], (float)bq[1], (float)bq[2], (float)bq[3]) *
+                                     glm::angleAxis((float)I.d->qpos[mp.qpos], glm::vec3(0, 0, 1)));
+                return true;
+            }
             if (mp.qpos >= 0) {
                 const mjtNum* q = I.d->qpos + mp.qpos;
                 pos = glm::vec3((float)q[0], (float)q[1], (float)q[2]);
@@ -922,7 +1217,7 @@ glm::vec3 PhysicsWorld::velocity(uint32_t id) const {
     const Impl& I = *impl_;
     if (!simulating() || !I.d) return glm::vec3(0.0f);
     auto it = I.byId.find(id);
-    if (it == I.byId.end() || it->second.qvel < 0) return glm::vec3(0.0f);
+    if (it == I.byId.end() || it->second.qvel < 0 || it->second.hinge) return glm::vec3(0.0f);
     return v3(I.d->qvel + it->second.qvel);
 }
 

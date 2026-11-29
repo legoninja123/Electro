@@ -1,6 +1,7 @@
 // Render meshes of the physics primitives (exactly the collision shapes MuJoCo uses).
 #include "physics.h"
 
+#include <algorithm>
 #include <cmath>
 #include <unordered_map>
 
@@ -86,6 +87,7 @@ void buildPrimitiveMesh(ShapeType shape, const glm::vec3& size, std::vector<floa
             revolve({s}, 40, P, N);
             break;
         }
+        case ShapeType::Gear:  // (gears have their own mesh: buildGearMesh; this is the bounding cylinder)
         case ShapeType::Cylinder: {
             float r = size.x, h = size.z;
             revolve({{{0.0f, h, 0.0f, 1.0f}, {r, h, 0.0f, 1.0f}},
@@ -93,6 +95,194 @@ void buildPrimitiveMesh(ShapeType shape, const glm::vec3& size, std::vector<floa
                      {{r, -h, 0.0f, -1.0f}, {0.0f, -h, 0.0f, -1.0f}}},
                     48, P, N);
             break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ gears
+// Involute spur gear: pitch radius r = m z / 2, base radius rb = r cos(alpha), tip r + m, root r - 1.25 m.
+// The tooth's half angle at radius rho (polar angle of its flank, measured from the tooth centre line) is
+// psi + inv(alpha) - inv(acos(rb / rho)), where psi is half the tooth's angular thickness on the pitch circle
+// (made a little thinner by the backlash) and inv(a) = tan(a) - a.
+float gearPitchRadius(const GearParams& g) { return 0.5f * g.module * (float)g.teeth; }
+float gearOuterRadius(const GearParams& g) { return gearPitchRadius(g) + g.module; }
+float gearRootRadius(const GearParams& g) { return std::max(gearPitchRadius(g) - 1.25f * g.module, 0.3f * gearPitchRadius(g)); }
+float gearSafeRpm(const GearParams& g, float timestep) {
+    // At most a fifth of a tooth pitch per solver step.
+    float perStep = 0.2f * 2.0f * kPi / (float)std::max(g.teeth, 1);
+    return perStep / std::max(timestep, 1e-5f) * 60.0f / (2.0f * kPi);
+}
+bool gearsInterfere(const GearParams& a, const GearParams& b) {
+    // Contact runs along the line of action between the two base-circle tangent points; a tip circle that
+    // reaches past the other gear's tangent point touches it below its base circle.
+    float alpha = 0.5f * (a.pressureAngle + b.pressureAngle) * kPi / 180.0f;
+    float ra = gearPitchRadius(a), rb = gearPitchRadius(b);
+    float lineLen = (ra + rb) * std::sin(alpha);
+    auto reach = [&](const GearParams& g) {
+        float r = gearPitchRadius(g), base = r * std::cos(alpha), tip = gearOuterRadius(g);
+        return std::sqrt(std::max(tip * tip - base * base, 0.0f));
+    };
+    return reach(a) > lineLen + 1e-6f || reach(b) > lineLen + 1e-6f;
+}
+
+void gearClamp(GearParams& g) {
+    g.teeth = std::clamp(g.teeth, 6, 300);
+    g.module = std::clamp(g.module, 0.001f, 1.0f);
+    g.thickness = std::clamp(g.thickness, 0.001f, 5.0f);
+    g.pressureAngle = std::clamp(g.pressureAngle, 14.5f, 30.0f);
+    g.backlash = std::clamp(g.backlash, 0.0f, 0.5f);
+    g.bore = std::clamp(g.bore, 0.0f, gearRootRadius(g) * 0.8f);
+    g.axleFriction = std::max(g.axleFriction, 0.0f);
+}
+
+namespace {
+struct GearProfile {
+    float r, rb, ra, rf, psi, invAlpha;
+    float half(float rho) const {  // half angle of the tooth at radius rho (rho >= rb)
+        float a = std::acos(std::clamp(rb / std::max(rho, 1e-9f), -1.0f, 1.0f));
+        return psi + invAlpha - (std::tan(a) - a);
+    }
+};
+
+GearProfile gearProfile(const GearParams& g) {
+    GearProfile p;
+    float alpha = g.pressureAngle * kPi / 180.0f;
+    p.r = gearPitchRadius(g);
+    p.rb = p.r * std::cos(alpha);
+    p.rf = gearRootRadius(g);
+    p.invAlpha = std::tan(alpha) - alpha;
+    p.psi = kPi / (2.0f * g.teeth) - g.backlash * g.module / (4.0f * p.r);
+    p.ra = gearOuterRadius(g);
+    // Small tooth counts get pointed teeth: stop the tip where the tooth is still a little wide.
+    float minHalf = 0.04f * kPi / g.teeth;
+    if (p.half(p.ra) < minHalf) {
+        float lo = std::max(p.rb, p.r), hi = p.ra;
+        for (int i = 0; i < 40; i++) {
+            float mid = 0.5f * (lo + hi);
+            if (p.half(mid) < minHalf) hi = mid;
+            else lo = mid;
+        }
+        p.ra = lo;
+    }
+    return p;
+}
+
+glm::vec2 polar(float rho, float ang) { return {rho * std::cos(ang), rho * std::sin(ang)}; }
+
+// One tooth from radius rStart up to the tip, centred on angle c: the right flank going out, the tip arc, the
+// left flank coming back (counter-clockwise around the gear).
+void toothPoints(const GearProfile& p, float c, float rStart, int flankSamples, int tipSamples, std::vector<glm::vec2>& out,
+                 std::vector<char>* corner) {
+    float r0 = std::max(p.rb, rStart);
+    auto add = [&](glm::vec2 v, bool sharp) {
+        out.push_back(v);
+        if (corner) corner->push_back(sharp);
+    };
+    if (rStart < p.rb) add(polar(rStart, c - p.half(p.rb)), true);  // radial part below the base circle
+    for (int i = 0; i <= flankSamples; i++) {
+        float rho = r0 + (p.ra - r0) * i / flankSamples;
+        add(polar(rho, c - p.half(rho)), i == 0 || i == flankSamples);
+    }
+    float th = p.half(p.ra);
+    for (int i = 1; i < tipSamples; i++) add(polar(p.ra, c - th + 2.0f * th * i / tipSamples), false);
+    for (int i = flankSamples; i >= 0; i--) {
+        float rho = r0 + (p.ra - r0) * i / flankSamples;
+        add(polar(rho, c + p.half(rho)), i == 0 || i == flankSamples);
+    }
+    if (rStart < p.rb) add(polar(rStart, c + p.half(p.rb)), true);
+}
+}  // namespace
+
+void gearToothOutline(const GearParams& g, std::vector<glm::vec2>& outline) {
+    GearProfile p = gearProfile(g);
+    outline.clear();
+    // Reaches below the root circle so the tooth overlaps the hub cylinder (radius = root radius).
+    float rIn = std::max(p.rf - 0.35f * g.module, p.rf * 0.75f);
+    toothPoints(p, 0.0f, rIn, 7, 3, outline, nullptr);
+}
+
+void buildGearMesh(const GearParams& g, std::vector<float>& P, std::vector<float>& N) {
+    P.clear();
+    N.clear();
+    GearProfile p = gearProfile(g);
+    int z = g.teeth;
+    float pitchAng = 2.0f * kPi / z;
+    float h = 0.5f * g.thickness;
+    // ---- outline: teeth joined by root arcs (star-shaped around the centre, polar angle increasing)
+    std::vector<glm::vec2> o;
+    std::vector<char> sharp;
+    float rootStart = std::max(p.rb, p.rf);
+    for (int k = 0; k < z; k++) {
+        float c = pitchAng * k;
+        toothPoints(p, c, p.rf, 8, 4, o, &sharp);
+        float a0 = c + p.half(rootStart), a1 = c + pitchAng - p.half(rootStart);
+        for (int i = 1; i < 4; i++) {
+            o.push_back(polar(p.rf, a0 + (a1 - a0) * i / 4));
+            sharp.push_back(false);
+        }
+    }
+    size_t n = o.size();
+    // ---- caps: each outline point joined to the bore circle at the same polar angle
+    float bore = g.bore;
+    auto boreAt = [&](glm::vec2 v) { return bore > 1e-5f ? glm::normalize(v) * bore : glm::vec2(0.0f); };
+    for (int side = -1; side <= 1; side += 2) {
+        float zz = side * h;
+        for (size_t i = 0; i < n; i++) {
+            glm::vec2 a = o[i], b = o[(i + 1) % n], ia = boreAt(a), ib = boreAt(b);
+            glm::vec2 tri[2][3] = {{ia, a, b}, {ia, b, ib}};
+            for (int t = 0; t < 2; t++) {
+                if (t == 1 && bore <= 1e-5f) break;
+                glm::vec2* q = tri[t];
+                if (side < 0) std::swap(q[1], q[2]);  // CCW seen from below
+                for (int k = 0; k < 3; k++) {
+                    push(P, q[k].x, q[k].y, zz);
+                    push(N, 0.0f, 0.0f, (float)side);
+                }
+            }
+        }
+    }
+    // ---- outer wall: smooth along the flanks, sharp at the tip / root corners
+    std::vector<glm::vec2> segN(n);
+    for (size_t i = 0; i < n; i++) {
+        glm::vec2 d = o[(i + 1) % n] - o[i];
+        float l = glm::length(d);
+        segN[i] = l > 1e-9f ? glm::vec2(d.y, -d.x) / l : glm::vec2(0.0f);
+    }
+    auto vertexN = [&](size_t i, size_t seg) {  // normal at corner i for segment seg (seg is i or i - 1)
+        size_t prev = (i + n - 1) % n;
+        glm::vec2 other = seg == i ? segN[prev] : segN[i];
+        glm::vec2 own = segN[seg];
+        if (!sharp[i] && glm::dot(own, other) > 0.85f) {
+            glm::vec2 s = own + other;
+            float l = glm::length(s);
+            if (l > 1e-6f) return s / l;
+        }
+        return own;
+    };
+    for (size_t i = 0; i < n; i++) {
+        size_t j = (i + 1) % n;
+        glm::vec2 ni = vertexN(i, i), nj = vertexN(j, i);
+        glm::vec3 a(o[i], -h), b(o[j], -h), c(o[j], h), d(o[i], h);
+        glm::vec3 na(ni, 0.0f), nb(nj, 0.0f);
+        const glm::vec3 vs[6] = {a, b, c, a, c, d}, ns[6] = {na, nb, nb, na, nb, na};
+        for (int k = 0; k < 6; k++) {
+            push(P, vs[k].x, vs[k].y, vs[k].z);
+            push(N, ns[k].x, ns[k].y, ns[k].z);
+        }
+    }
+    // ---- bore wall (facing the axis)
+    if (bore > 1e-5f) {
+        const int seg = 32;
+        for (int s = 0; s < seg; s++) {
+            float t0 = 2.0f * kPi * s / seg, t1 = 2.0f * kPi * (s + 1) / seg;
+            glm::vec2 u0(std::cos(t0), std::sin(t0)), u1(std::cos(t1), std::sin(t1));
+            glm::vec3 a(u0 * bore, -h), b(u1 * bore, -h), c(u1 * bore, h), d(u0 * bore, h);
+            const glm::vec3 vs[6] = {a, c, b, a, d, c};
+            const glm::vec2 ns[6] = {-u0, -u1, -u1, -u0, -u0, -u1};
+            for (int k = 0; k < 6; k++) {
+                push(P, vs[k].x, vs[k].y, vs[k].z);
+                push(N, ns[k].x, ns[k].y, 0.0f);
+            }
         }
     }
 }

@@ -28,6 +28,15 @@ bool PhysicsWorld::save(const std::string& path) const {
                 (unsigned)o.shape, (unsigned)o.type, o.size.x, o.size.y, o.size.z, o.position.x, o.position.y, o.position.z, q.w,
                 q.x, q.y, q.z, o.initialVelocity.x, o.initialVelocity.y, o.initialVelocity.z, o.mass, o.friction, o.bounciness,
                 o.damping, (int)o.collide, o.color.r, o.color.g, o.color.b, o.roughness, o.metallic, o.name.c_str());
+        if (o.shape == ShapeType::Gear) {
+            // (ids are renumbered on load: the partner is saved as its position in the list, 1-based)
+            unsigned partner = 0;
+            for (size_t k = 0; k < objects_.size(); k++)
+                if (o.gear.meshWith && objects_[k].id == o.gear.meshWith) partner = (unsigned)k + 1;
+            const GearParams& g = o.gear;
+            fprintf(f, "gear %d %.9g %.9g %.9g %.9g %.9g %u %.9g %u %.9g %.9g %u\n", g.teeth, g.module, g.thickness, g.pressureAngle,
+                    g.bore, g.backlash, (unsigned)g.axle, g.axleFriction, (unsigned)g.motor, g.motorRpm, g.motorTorque, partner);
+        }
     }
     fclose(f);
     return true;
@@ -74,6 +83,17 @@ bool PhysicsWorld::load(const std::string& path) {
             int ms = 0;
             ls >> ms >> s.renderHz;
             s.maxSpeed = ms != 0;
+        } else if (tag == "gear" && !objs.empty() && objs.back().shape == ShapeType::Gear) {
+            GearParams g;
+            unsigned axle = 0, motor = 0, partner = 0;
+            ls >> g.teeth >> g.module >> g.thickness >> g.pressureAngle >> g.bore >> g.backlash >> axle >> g.axleFriction >> motor >>
+                g.motorRpm >> g.motorTorque >> partner;
+            if (!ls) continue;
+            g.axle = (GearAxle)std::min(axle, 1u);
+            g.motor = (GearMotor)std::min(motor, 2u);
+            g.meshWith = partner;  // = the partner's new id (objects are numbered 1, 2, ... in file order)
+            gearClamp(g);
+            objs.back().gear = g;
         } else if (tag == "object") {
             PhysicsObject o;
             unsigned shape = 0, type = 0;
@@ -84,7 +104,7 @@ bool PhysicsWorld::load(const std::string& path) {
                 o.color.b >> o.roughness >> o.metallic;
             if (!ls) continue;
             std::getline(ls >> std::ws, o.name);
-            o.shape = (ShapeType)std::min(shape, 3u);
+            o.shape = (ShapeType)std::min(shape, 4u);
             o.type = (BodyType)std::min(type, 2u);
             o.collide = collide != 0;
             objs.push_back(o);

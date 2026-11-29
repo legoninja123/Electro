@@ -882,6 +882,104 @@ void simButtons(App& app, bool compact) {
     if (button(0xE71A, "Stop", "Stop and reset to the editor poses (Esc)", false, ImVec4())) physapp::stop(app);
 }
 
+// Gear shape, axle, motor, meshing and live readouts. Returns true when a model parameter changed.
+bool gearSection(App& app, PhysicsObject& o) {
+    PhysicsWorld& w = app.physics;
+    GearParams& g = o.gear;
+    bool changed = false;
+    if (g.meshWith) {
+        const PhysicsObject* p = w.find(g.meshWith);
+        ImGui::TextDisabled("Meshes with %s", p ? p->name.c_str() : "?");
+        helpMarker("It stays in mesh: dragging it (or the gizmo) slides it around that gear. Detach to place it freely.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Detach")) {
+            g.meshWith = 0;
+            changed = true;
+        }
+    }
+    changed |= ui::SliderInt("Teeth", &g.teeth, 6, 150);
+    float moduleMm = g.module * 1000.0f;
+    ImGui::BeginDisabled(g.meshWith != 0);
+    if (ui::DragFloat("Module", &moduleMm, 0.1f, 1.0f, 1000.0f, "%.1f mm", ImGuiSliderFlags_Logarithmic)) {
+        g.module = moduleMm / 1000.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    helpMarker("Tooth size. Gears only mesh with gears of the same module. Pitch diameter = module x teeth.");
+    changed |= ui::DragFloat("Thickness", &g.thickness, 0.002f, 0.002f, 2.0f, "%.3f m");
+    changed |= ui::SliderFloat("Pressure angle", &g.pressureAngle, 14.5f, 30.0f, "%.1f°");
+    changed |= ui::DragFloat("Bore radius", &g.bore, 0.001f, 0.0f, 5.0f, "%.3f m");
+    changed |= ui::SliderFloat("Backlash", &g.backlash, 0.0f, 0.3f, "%.2f x module");
+    helpMarker("Play between meshing teeth. A little avoids jamming; unloaded gears rattle inside it, like real ones.");
+    ImGui::TextDisabled("Pitch diameter %.3f m · outer %.3f m", 2.0f * gearPitchRadius(g), 2.0f * gearOuterRadius(g));
+    for (const PhysicsObject& p : w.objects()) {  // partners it meshes with
+        if (p.shape != ShapeType::Gear || p.id == o.id || !(p.gear.meshWith == o.id || g.meshWith == p.id)) continue;
+        if (gearsInterfere(g, p.gear))
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1), "With %s the teeth interfere and may jam: use more teeth on the small gear",
+                               p.name.c_str());
+    }
+
+    if (o.type == BodyType::Dynamic) {
+        int axle = (int)g.axle, before = axle;
+        const char* an[] = {"Fixed axle", "Free"};
+        segmented(an, 2, &axle);
+        if (axle != before) {
+            g.axle = (GearAxle)axle;
+            changed = true;
+        }
+        helpMarker("Fixed axle: the gear spins in place around its own axis (like on a shaft). Free: a loose part that can "
+                   "fall, roll and be thrown.");
+        if (g.axle == GearAxle::Fixed) {
+            changed |= ui::SliderFloat("Axle friction", &g.axleFriction, 0.0f, 50.0f, "%.2f N·m", ImGuiSliderFlags_Logarithmic);
+            int motor = (int)g.motor, mb = motor;
+            const char* mn[] = {"No motor", "Speed", "Torque"};
+            segmented(mn, 3, &motor);
+            if (motor != mb) {
+                g.motor = (GearMotor)motor;
+                changed = true;
+            }
+            float safe = gearSafeRpm(g, w.settings.timestep);
+            if (g.motor == GearMotor::Speed) {
+                changed |= ui::SliderFloat("Speed", &g.motorRpm, -600.0f, 600.0f, "%.0f rpm");
+                changed |= ui::SliderFloat("Max torque", &g.motorTorque, 0.1f, 2000.0f, "%.1f N·m", ImGuiSliderFlags_Logarithmic);
+                if (std::fabs(g.motorRpm) > safe)
+                    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1), "Above %.0f rpm the teeth may skip: raise the solver rate (World)",
+                                       safe);
+            } else if (g.motor == GearMotor::Torque) {
+                changed |= ui::SliderFloat("Torque", &g.motorTorque, -500.0f, 500.0f, "%.1f N·m");
+            }
+        }
+    }
+    if (w.simulating()) {
+        float rpm = w.gearRpm(o.id);
+        ImGui::Text("Speed  %.1f rpm", rpm);
+        if (g.motor != GearMotor::Off) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("  motor %.2f N·m", w.gearTorque(o.id));
+        }
+        if (const PhysicsObject* p = g.meshWith ? w.find(g.meshWith) : nullptr) {
+            float pr = w.gearRpm(p->id);
+            float ideal = -(float)p->gear.teeth / (float)g.teeth;
+            if (std::fabs(pr) > 0.5f)
+                ImGui::TextDisabled("Ratio to %s  %.3f (teeth give %.3f)", p->name.c_str(), rpm / pr, ideal);
+        }
+    }
+
+    // Add a gear in mesh with this one
+    static int newTeeth = 30;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
+    ImGui::BeginDisabled(w.simulating());
+    if (ImGui::Button("Add meshing gear")) physapp::addMeshingGear(app, newTeeth);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
+    ui::SliderInt("##newteeth", &newTeeth, 6, 150, "%d teeth");
+    ImGui::EndDisabled();
+    helpMarker("Places a new gear exactly at the right distance, turned so its teeth fall into this gear's gaps. Drag it "
+               "(or move it with the gizmo) to slide it around this gear; it stays in mesh. Teeth push each other only through "
+               "their contacts; the gear's Friction acts between sliding teeth.");
+    return changed;
+}
+
 void physicsPage(App& app) {
     PhysicsWorld& w = app.physics;
     PhysicsSettings& ps = w.settings;
@@ -915,9 +1013,9 @@ void physicsPage(App& app) {
     }
 
     sectionLabel("Add");
-    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3) / 4;
-    const ShapeType shapes[4] = {ShapeType::Box, ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder};
-    for (int i = 0; i < 4; i++) {
+    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 4) / 5;
+    const ShapeType shapes[5] = {ShapeType::Box, ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder, ShapeType::Gear};
+    for (int i = 0; i < 5; i++) {
         if (i) ImGui::SameLine();
         if (ImGui::Button(shapeName(shapes[i]), ImVec2(bw, 0))) physapp::addShape(app, shapes[i]);
     }
@@ -956,8 +1054,8 @@ void physicsPage(App& app) {
         snprintf(name, sizeof(name), "%s", o->name.c_str());
         if (ui::InputText("Name", name, sizeof(name))) o->name = name;
         int shape = (int)o->shape;
-        const char* sn[] = {"Box", "Sphere", "Capsule", "Cylinder"};
-        if (ui::Combo("Shape", &shape, sn, 4)) {
+        const char* sn[] = {"Box", "Sphere", "Capsule", "Cylinder", "Gear"};
+        if (ui::Combo("Shape", &shape, sn, 5)) {
             o->shape = (ShapeType)shape;
             changed = true;
         }
@@ -972,6 +1070,7 @@ void physicsPage(App& app) {
         helpMarker("Dynamic: moved by gravity, forces and collisions.  Static: never moves.  Kinematic: moved only by "
                    "you (drag it during Play) and pushes everything with unlimited strength.");
         switch (o->shape) {
+            case ShapeType::Gear: changed |= gearSection(app, *o); break;
             case ShapeType::Box: changed |= ui::DragFloat3("Half size", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
             case ShapeType::Sphere: changed |= ui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
             default:
@@ -988,11 +1087,13 @@ void physicsPage(App& app) {
         if (w.simulating()) ImGui::TextDisabled("Position / rotation edits apply on Stop.");
         if (o->type == BodyType::Dynamic) {
             changed |= ui::DragFloat("Mass", &o->mass, 0.05f, 0.01f, 10000.0f, "%.2f kg", ImGuiSliderFlags_Logarithmic);
-            changed |= ui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
+            if (o->shape != ShapeType::Gear || o->gear.axle == GearAxle::Free)
+                changed |= ui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
             changed |= ui::SliderFloat("Damping", &o->damping, 0.0f, 2.0f, "%.3f");
         }
         changed |= ui::SliderFloat("Friction", &o->friction, 0.0f, 2.0f, "%.2f");
-        changed |= ui::SliderFloat("Bounciness", &o->bounciness, 0.0f, 1.0f, "%.2f");
+        if (o->shape != ShapeType::Gear)  // (gear teeth use a stiff, non-bouncy contact)
+            changed |= ui::SliderFloat("Bounciness", &o->bounciness, 0.0f, 1.0f, "%.2f");
         changed |= ui::Checkbox("Collisions", &o->collide);
         ui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
         ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");

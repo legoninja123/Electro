@@ -77,7 +77,7 @@ src/
   gui.*               ImGui theme, ui:: widgets, properties panel (tabs), toolbar, overlays
   test_scene.cpp      procedural rock benchmark scene
   physics.h/.cpp      PhysicsWorld: MuJoCo backend (objects, scene colliders, walker, grab, robots, async compile)
-  physics_mesh.cpp    primitive render meshes + static collision shape builder (convex parts / slabs)
+  physics_mesh.cpp    primitive render meshes, involute gear geometry, static collision shape builder
   physics_io.cpp      physics scene save/load (blender_rt_physics.txt)
   physics_app.*       glue: physics <-> renderer (instances, meshes), picking, dragging, walker, Play/Stop
   transform_gizmo.*   move / rotate gizmo for the selected object or robot (editor poses; Q/W/E, Ctrl snaps)
@@ -149,7 +149,7 @@ build\blender_rt.exe --no-test-scene    # empty, waits for Blender
 | `--ultra` / `--cheap-render` | start in Ultra performance mode / only its cheap rendering part |
 | `--phys-demo N` | add a box pyramid with N rows + a sphere, capsule and cylinder |
 | `--phys-play N` | press Play N frames after the scene is ready |
-| `--phys-script walk / walkcam / grab / add / addnone / wave / gizmo` | scripted tests (walker; walker spawning from the camera; grab spring; add shapes during Play + hitch measure; same without adds; render-path stress; gizmo drags through the real input path, prints `GIZMO` lines, `BRT_GIZMO_ROTATE=1` leaves the rotate tool on for the capture) |
+| `--phys-script walk / walkcam / grab / add / addnone / wave / gizmo / gears` | scripted tests (walker; walker spawning from the camera; grab spring; add shapes during Play + hitch measure; same without adds; render-path stress; gizmo drags through the real input path, prints `GIZMO` lines, `BRT_GIZMO_ROTATE=1` leaves the rotate tool on for the capture; an upright motor-driven train of four gears, prints `GEARS` rpm per gear) |
 | `--phys-stress N` | drop N small boxes (stress test) |
 | `--phys-nosleep` | disable MuJoCo sleeping for the stress test |
 | `--robot path` (repeatable) | load robot files (test placement: `(0, -2.5 - 2k, 0)`) |
@@ -223,6 +223,9 @@ There is no automated test suite in CMake. Verification is done with:
    - `robot_unit.cpp`: humanoid + car load, placement without recompile, starting pose, car drives, state survives
      recompile, grabbing a robot part, save/load.
    - `pile.cpp`: 400-box pile with and without sleeping.
+   - `gear_unit.cpp`: 20 driving 40 (ratio), a 20-40-20 train, torque drive, gears out of reach, a loose gear
+     falling flat, meshing placement, save/load. `gear_sweep.cpp`: turns two meshed gears with ideal kinematics
+     and reports the deepest contact (args: teeth, angle, backlash, extra push in m) to check the tooth geometry.
    - Because models compile in the background, tests must call `waitIdle()` after `play()` or structural edits.
 4. **Reference images:** `tools/render_cycles.py` renders the same view in Cycles for comparison.
 
@@ -400,7 +403,23 @@ Caches that depend on scene changes:
   - `applyControls()` writes `d->ctrl` from `RobotDesc::ctrl`.
   - The child file's `<option>` (for example its timestep) is ignored: the parent's wins, and MuJoCo prints an
     "Attach conflict" warning to stdout.
-- **Persistence (`physics_io.cpp`)** uses line records: `world`, `player`, `perf`, `robot` (+ `rpose`/`rctrl`/`rgain`), `object`.
+- **Gears** (`ShapeType::Gear`, `GearParams` on the object):
+  - Involute spur gears (teeth, module, thickness, pressure angle, bore, backlash). One render mesh per tooth shape
+    (`buildGearMesh`); collision = hub cylinder (root radius, geom `g<id>`) + one convex mesh geom per tooth
+    (`gearToothOutline`, a shared `tooth<id>` mesh asset). Gears drive each other **only through tooth contacts**.
+  - Axle: Fixed = hinge about local Z at the editor pose (`Map::hinge`; pose = body_pos/quat x hinge angle);
+    Free = free joint. Motor on fixed axles: `velocity` actuator (target rpm, torque limit) or `motor` (torque),
+    actuator `m<id>`, ctrl written in `applyControls`, gains/limits patched live.
+  - `meshWith`: a gear placed by "Add meshing gear" keeps centre distance m(z1+z2)/2 and the tooth phase to its
+    partner while editing (`solveGearMeshes`, run from `prepareGears` in `ensureModel`); dragging it slides it
+    around the partner.
+  - **`diagexact` is enabled whenever the scene has gears.** MuJoCo's default constraint diagonal estimate uses
+    each body's translational weight, which is ~0 for a gear on a fixed axle; the contact regularisation then
+    vanishes and Newton / CG blow up (huge forces at ~0 penetration). PGS survived it; `diagexact` fixes it.
+  - Small gears (under ~17 teeth at 20°) interfere with big ones (no undercut root is modelled): `gearsInterfere`
+    warns in the UI. `gearSafeRpm`: above it a tooth moves more than a fifth of a pitch per step.
+- **Persistence (`physics_io.cpp`)** uses line records: `world`, `player`, `perf`, `robot` (+ `rpose`/`rctrl`/`rgain`),
+  `object` (+ `gear` after a gear object; its partner is stored as a 1-based list position since ids are renumbered).
 
 ### 7.7 Physics app glue (`physics_app.cpp`)
 
@@ -494,6 +513,10 @@ gizmo; toasts; help window.
 - **Ultra performance mode:** cheap rendering plus max-speed physics (~100k–270k steps/s, 200–535× real time in
   the tests; most objects were asleep).
 - **Save/load** of the physics scene.
+- **Gears:** involute spur gears driven only by tooth contacts, fixed or free axle, speed / torque motor, axle
+  friction, "Add meshing gear" placement that stays in mesh, live rpm and measured ratio. Measured: 20 -> 40 ratio
+  -0.4999, a 20-40-20 train 89.8 / -44.9 / 89.8 rpm for 90, ~0.02 ms per step for a pair.
+- **Move / rotate gizmo** (Q/W/E, world/local, Ctrl snapping) for objects and robots.
 
 ### Robots: first part done (`faf61fb`)
 
@@ -525,6 +548,8 @@ gizmo; toasts; help window.
 - **Physics on the main thread:** it competes with frame preparation and is not yet on its own thread.
 - **Actively colliding piles are CPU-heavy:** 400 boxes in contact cost about 3.6 ms per solver step until they sleep.
 - **Max-speed mode speeds up the walker too.**
+- **Gears:** spur gears only (no rack, internal ring, bevel or helical yet); no undercut roots, so small pinions
+  interfere with large gears (warned); an unloaded driven gear rattles inside the backlash (as real ones do).
 - **Instance lists are rebuilt each frame:** the physics app rebuilds the dynamic instance list (O(N)) every frame
   while things move. That's fine for thousands of objects; at 10k+ moving parts a GPU-side transform buffer would be better.
 - **README is behind:** its Layout and Features sections don't mention the physics and robot parts yet.
