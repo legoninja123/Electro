@@ -7,6 +7,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -93,7 +94,7 @@ public:
 
     // Static scene geometry as convex pieces (world-space points; each piece is replaced by its convex hull).
     void setSceneColliders(std::vector<std::vector<glm::vec3>> pieces);
-    size_t sceneColliderCount() const { return scenePieces_.size(); }
+    size_t sceneColliderCount() const { return scenePieces_ ? scenePieces_->size() : 0; }
     float compileMs() const { return compileMs_; }
 
     // ---- simulation
@@ -108,6 +109,9 @@ public:
     int stepsLastFrame() const { return stepsLastFrame_; }
     float stepMs() const { return stepMs_; }
     int contactCount() const;
+    bool compiling() const;
+    bool starting() const { return startPending_; }  // Play pressed, its model is still compiling  // a model is being compiled in the background
+    void waitIdle();         // finishes any background compile now
 
     // Current pose of an object (the editor pose while editing, the simulated pose otherwise).
     bool pose(uint32_t id, glm::vec3& pos, glm::quat& rot) const;
@@ -153,7 +157,7 @@ private:
     int stepsLastFrame_ = 0;
     float stepMs_ = 0.0f;
     std::string error_;
-    std::vector<std::vector<glm::vec3>> scenePieces_;
+    std::shared_ptr<const std::vector<std::vector<glm::vec3>>> scenePieces_;
     float compileMs_ = 0.0f;
 
     uint32_t grabId_ = 0;
@@ -169,7 +173,10 @@ private:
     float jumpCooldown_ = 0.0f;
 
     uint64_t sceneVersion_ = 1;
-    bool rebuild(bool keepState);
+    bool startPending_ = false;  // Play pressed, waiting for its model
+    void requestCompile(bool fresh);  // background compile; fresh = start from the editor poses
+    bool pollCompile(bool wait);      // swaps in a finished model; true if one was handled
+    void applyModel(void* result);
     uint64_t structureKey(bool withWalker) const;
     bool patchModel();  // applies parameter / editor pose edits in place (no recompile); false if structural  // (re)compiles the model; keepState carries the motion over
     void ensureModel();

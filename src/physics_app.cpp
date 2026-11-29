@@ -239,6 +239,7 @@ void play(App& a) {
         if (w.settings.walker) {
             // Find a place to stand: a walkable floor under the point with head room above it. Tried in order:
             // under the camera (when it is not high up), in front of the orbit pivot, at the pivot, scene centre.
+            w.waitIdle();  // ray casts below need the current scene colliders
             glm::vec3 eye = viewEye(a);
             glm::vec2 f, r;
             flatAxes(a, f, r);

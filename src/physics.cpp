@@ -11,6 +11,10 @@
 #include <cstdarg>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <future>
+#include <thread>
+#include <memory>
 #include <unordered_map>
 
 const char* shapeName(ShapeType s) {
@@ -59,6 +63,17 @@ glm::vec3 rotateT(const mjtNum* xmat, const glm::vec3& v) {
 glm::vec3 v3(const mjtNum* p) { return {float(p[0]), float(p[1]), float(p[2])}; }
 }  // namespace
 
+// Result of a background model compile.
+struct CompileResult {
+    mjModel* m = nullptr;
+    mjData* d = nullptr;  // made (and reset) on the worker as well: allocating it is not free
+    std::string error;    // nothing could be compiled
+    std::string failure;  // the scene pieces were dropped
+    float ms = 0.0f;
+    bool withPieces = false;
+    size_t pieceCount = 0;
+};
+
 struct PhysicsWorld::Impl {
     mjModel* m = nullptr;
     mjData* d = nullptr;
@@ -73,6 +88,12 @@ struct PhysicsWorld::Impl {
     int walkerBody = -1, walkerGeom = -1, wq = -1, wv = -1;
     glm::vec3 walkerCenter0{0.0f};
     uint64_t structKey = 0;
+    // background compile
+    std::future<CompileResult> job;
+    bool jobFresh = false;
+    uint64_t jobKey = 0;
+    glm::vec3 jobSpawn{0.0f};
+    bool again = false, againFresh = false;
 
     void release() {
         if (d) mj_deleteData(d);
@@ -84,6 +105,11 @@ struct PhysicsWorld::Impl {
 
 PhysicsWorld::PhysicsWorld() : impl_(new Impl) {}
 PhysicsWorld::~PhysicsWorld() {
+    if (impl_->job.valid()) {
+        CompileResult r = impl_->job.get();
+        if (r.d) mj_deleteData(r.d);
+        if (r.m) mj_deleteModel(r.m);
+    }
     impl_->release();
     delete impl_;
 }
@@ -159,7 +185,7 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
     x += "  <compiler angle=\"radian\" autolimits=\"true\"/>\n";
     x += fmt("  <option timestep=\"%.9g\" gravity=\"%.9g %.9g %.9g\" iterations=\"%d\" integrator=\"implicitfast\" cone=\"elliptic\"/>\n",
              std::clamp(s.timestep, 0.0005f, 0.02f), s.gravity.x, s.gravity.y, s.gravity.z, std::clamp(s.iterations, 1, 1000));
-    x += "  <size memory=\"256M\"/>\n";
+    x += "  <size memory=\"64M\"/>\n";
     x += "  <default><geom condim=\"3\" solimp=\"0.95 0.99 0.001 0.5 2\"/></default>\n";
     x += "  <worldbody>\n";
     if (s.ground)
@@ -213,8 +239,114 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
 
 std::string PhysicsWorld::modelXml() const { return buildXml(walkerWanted_ && settings.walker && simulating()); }
 
-bool PhysicsWorld::rebuild(bool keepState) {
+// ---- background compilation
+// mj_compile of a big scene (thousands of collision pieces) takes a few hundred ms: it runs on a worker thread
+// while the current model keeps simulating; the new model is swapped in (carrying the motion over) when ready.
+
+static CompileResult compileModel(std::string xml, std::shared_ptr<const std::vector<std::vector<glm::vec3>>> pieces,
+                                  float friction) {
+    CompileResult r;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    bool withPieces = pieces && !pieces->empty();
+    for (int attempt = 0; attempt < 2 && !r.m; attempt++) {
+        char err[1024] = "";
+        mjSpec* spec = mj_parseXMLString(xml.c_str(), nullptr, err, sizeof(err));
+        if (!spec) {
+            r.error = std::string("Physics model: ") + err;
+            return r;
+        }
+        // Static scene pieces: added through the spec API (far too much data for XML text).
+        if (withPieces) {
+            mjsBody* world = mjs_findBody(spec, "world");
+            char nm[32];
+            std::vector<float> v;
+            for (size_t i = 0; i < pieces->size(); i++) {
+                v.clear();
+                for (const glm::vec3& p : (*pieces)[i]) v.insert(v.end(), {p.x, p.y, p.z});
+                mjsMesh* mesh = mjs_addMesh(spec, nullptr);
+                snprintf(nm, sizeof(nm), "scene%zu", i);
+                mjs_setName(mesh->element, nm);
+                mjs_setFloat(mesh->uservert, v.data(), (int)v.size());
+                mesh->maxhullvert = 64;
+                mesh->inertia = mjMESH_INERTIA_SHELL;
+                mjsGeom* g = mjs_addGeom(world, nullptr);
+                g->type = mjGEOM_MESH;
+                mjs_setString(g->meshname, nm);
+                g->friction[0] = std::max(friction, 0.0f);
+                g->solref[0] = 0.01;
+                g->solref[1] = 1.0;
+                g->solmix = 0.001;
+            }
+        }
+        r.m = mj_compile(spec, nullptr);
+        if (!r.m) {
+            r.failure = mjs_getError(spec);
+            fprintf(stderr, "Physics compile: %s\n", r.failure.c_str());
+            withPieces = false;  // retry without the scene geometry
+        }
+        mj_deleteSpec(spec);
+    }
+    if (!r.m) r.error = "Physics compile: " + r.failure;
+    else {
+        r.d = mj_makeData(r.m);
+        mj_resetData(r.m, r.d);
+    }
+    r.withPieces = withPieces;
+    r.pieceCount = withPieces ? pieces->size() : 0;
+    r.ms = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    return r;
+}
+
+void PhysicsWorld::requestCompile(bool fresh) {
     Impl& I = *impl_;
+    if (I.job.valid()) {  // one at a time: compile again (with the latest edits) when this one lands
+        I.again = true;
+        I.againFresh |= fresh;
+        return;
+    }
+    bool withWalker = walkerWanted_ && settings.walker && simulating();
+    I.jobFresh = fresh;
+    I.jobKey = structureKey(withWalker);
+    I.jobSpawn = walkerSpawn_;
+    auto pieces = settings.sceneCollision ? scenePieces_ : nullptr;
+    I.job = std::async(std::launch::async, compileModel, buildXml(withWalker), pieces, settings.groundFriction);
+}
+
+bool PhysicsWorld::pollCompile(bool wait) {
+    Impl& I = *impl_;
+    if (!I.job.valid()) return false;
+    if (!wait && I.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    CompileResult r = I.job.get();
+    if (r.m) applyModel(&r);
+    else error_ = r.error;
+    if (I.jobFresh) startPending_ = false;  // (even on failure: keep running the previous model)
+    if (I.again) {
+        bool f = I.againFresh;
+        I.again = I.againFresh = false;
+        requestCompile(f);
+    }
+    return true;
+}
+
+void PhysicsWorld::waitIdle() {
+    while (pollCompile(true)) {
+    }
+}
+
+bool PhysicsWorld::compiling() const { return impl_->job.valid(); }
+
+void PhysicsWorld::applyModel(void* result) {
+    CompileResult& r = *(CompileResult*)result;
+    struct Timer {
+        std::chrono::high_resolution_clock::time_point t = std::chrono::high_resolution_clock::now();
+        ~Timer() {
+            if (getenv("BRT_PHYS_DEBUG"))
+                fprintf(stderr, "physics model swap: %.2f ms%c",
+                        std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t).count(), 10);
+        }
+    } timer;
+    Impl& I = *impl_;
+    bool keepState = !I.jobFresh;
     // ---- carry the motion over
     std::unordered_map<uint32_t, SavedState> saved;
     bool hadWalker = false;
@@ -224,10 +356,10 @@ bool PhysicsWorld::rebuild(bool keepState) {
         for (auto& [id, mp] : I.byId) {
             SavedState st{};
             glm::vec3 p;
-            glm::quat r;
-            if (!pose(id, p, r)) continue;
+            glm::quat q;
+            if (!pose(id, p, q)) continue;
             st.pos = p;
-            st.rot = r;
+            st.rot = q;
             st.lin = st.ang = glm::vec3(0.0f);
             if (mp.qvel >= 0) {
                 st.lin = v3(I.d->qvel + mp.qvel);
@@ -244,93 +376,56 @@ bool PhysicsWorld::rebuild(bool keepState) {
         }
         time = I.d->time;
     }
-
-    bool withWalker = walkerWanted_ && settings.walker && simulating();
-    std::string xml = buildXml(withWalker);
-    mjModel* m = nullptr;
-    std::string failure;
-    bool withPieces = settings.sceneCollision && !scenePieces_.empty();
-    for (int attempt = 0; attempt < 2 && !m; attempt++) {
-        char err[1024] = "";
-        mjSpec* spec = mj_parseXMLString(xml.c_str(), nullptr, err, sizeof(err));
-        if (!spec) {
-            error_ = std::string("Physics model: ") + err;
-            fprintf(stderr, "%s\n", error_.c_str());
-            return false;
-        }
-        // Static scene pieces: added through the spec API (far too much data for XML text).
-        if (withPieces) {
-            mjsBody* world = mjs_findBody(spec, "world");
-            char nm[32];
-            std::vector<float> v;
-            for (size_t i = 0; i < scenePieces_.size(); i++) {
-                v.clear();
-                for (const glm::vec3& p : scenePieces_[i]) v.insert(v.end(), {p.x, p.y, p.z});
-                mjsMesh* mesh = mjs_addMesh(spec, nullptr);
-                snprintf(nm, sizeof(nm), "scene%zu", i);
-                mjs_setName(mesh->element, nm);
-                mjs_setFloat(mesh->uservert, v.data(), (int)v.size());
-                mesh->maxhullvert = 64;
-                mesh->inertia = mjMESH_INERTIA_SHELL;
-                mjsGeom* g = mjs_addGeom(world, nullptr);
-                g->type = mjGEOM_MESH;
-                mjs_setString(g->meshname, nm);
-                g->friction[0] = std::max(settings.groundFriction, 0.0f);
-                g->solref[0] = 0.01;
-                g->solref[1] = 1.0;
-                g->solmix = 0.001;
-            }
-        }
-        auto tc = std::chrono::high_resolution_clock::now();
-        m = mj_compile(spec, nullptr);
-        compileMs_ = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - tc).count();
-        if (!m) {
-            failure = mjs_getError(spec);
-            fprintf(stderr, "Physics compile: %s\n", failure.c_str());
-            withPieces = false;  // retry without the scene geometry
-        }
-        mj_deleteSpec(spec);
+    mjModel* m = r.m;
+    error_ = r.failure.empty() ? "" : "Scene collision disabled: " + r.failure;
+    compileMs_ = r.ms;
+    // Free the old model off the main thread (large arena).
+    if (I.m || I.d) {
+        mjModel* om = I.m;
+        mjData* od = I.d;
+        std::thread([om, od]() {
+            if (od) mj_deleteData(od);
+            if (om) mj_deleteModel(om);
+        }).detach();
+        I.m = nullptr;
+        I.d = nullptr;
     }
-    if (!m) {
-        error_ = "Physics compile: " + failure;
-        return false;
-    }
-    error_ = failure.empty() ? "" : "Scene collision disabled: " + failure;
-    I.release();
     I.m = m;
-    I.d = mj_makeData(m);
-    mj_resetData(m, I.d);
+    I.d = r.d;
 
-    // ---- name -> index maps
+    // ---- name -> index maps (the body type comes from the model: objects may have changed while it compiled)
     I.byId.clear();
     I.geomObject.assign(m->ngeom, 0);
     char name[32];
     for (const PhysicsObject& o : objects_) {
         Impl::Map mp;
-        mp.type = o.type;
         snprintf(name, sizeof(name), "g%u", o.id);
         mp.geom = mj_name2id(m, mjOBJ_GEOM, name);
         if (mp.geom < 0) continue;
         I.geomObject[mp.geom] = o.id;
         mp.body = m->geom_bodyid[mp.geom];
-        if (o.type == BodyType::Dynamic) {
-            snprintf(name, sizeof(name), "j%u", o.id);
-            int j = mj_name2id(m, mjOBJ_JOINT, name);
+        snprintf(name, sizeof(name), "j%u", o.id);
+        int j = mj_name2id(m, mjOBJ_JOINT, name);
+        if (j >= 0) {
+            mp.type = BodyType::Dynamic;
             mp.qpos = m->jnt_qposadr[j];
             mp.qvel = m->jnt_dofadr[j];
-        } else if (o.type == BodyType::Kinematic) {
+        } else if (mp.body > 0 && m->body_mocapid[mp.body] >= 0) {
+            mp.type = BodyType::Kinematic;
             mp.mocap = m->body_mocapid[mp.body];
+        } else {
+            mp.type = BodyType::Static;
         }
         I.byId[o.id] = mp;
     }
-    I.structKey = structureKey(withWalker);
+    I.structKey = I.jobKey;
     I.groundGeom = mj_name2id(m, mjOBJ_GEOM, "ground");
     I.sceneGeomBegin = I.sceneGeomEnd = 0;
-    if (int first = withPieces ? mj_name2id(m, mjOBJ_MESH, "scene0") : -1; first >= 0) {
+    if (int first = r.withPieces ? mj_name2id(m, mjOBJ_MESH, "scene0") : -1; first >= 0) {
         for (int gi = 0; gi < m->ngeom; gi++)
             if (m->geom_type[gi] == mjGEOM_MESH && m->geom_dataid[gi] == first) {
                 I.sceneGeomBegin = gi;
-                I.sceneGeomEnd = gi + (int)scenePieces_.size();
+                I.sceneGeomEnd = gi + (int)r.pieceCount;
                 break;
             }
     }
@@ -365,29 +460,30 @@ bool PhysicsWorld::rebuild(bool keepState) {
                 p[0] = st.pos.x, p[1] = st.pos.y, p[2] = st.pos.z;
                 q[0] = st.rot.w, q[1] = st.rot.x, q[2] = st.rot.y, q[3] = st.rot.z;
             }
-        } else if (mp.qvel >= 0) {
+        } else if (mp.qvel >= 0 && simulating()) {
             mjtNum* v = I.d->qvel + mp.qvel;
             v[0] = o.initialVelocity.x, v[1] = o.initialVelocity.y, v[2] = o.initialVelocity.z;
         }
     }
-    if (hadWalker && I.walkerBody >= 0 && !walkerFresh_) {
+    bool spawnApplied = I.walkerBody >= 0 && I.jobSpawn == walkerSpawn_;
+    if (hadWalker && I.walkerBody >= 0 && !(walkerFresh_ && spawnApplied)) {
         for (int k = 0; k < 3; k++) {
             I.d->qpos[I.wq + k] = walkerQ[k];
             I.d->qvel[I.wv + k] = walkerV[k];
         }
     }
-    walkerFresh_ = false;
+    if (spawnApplied) walkerFresh_ = false;
     I.d->time = time;
     mj_forward(m, I.d);
     if (grabId_ && !I.byId.count(grabId_)) grabId_ = 0;
-    return true;
 }
 
 void PhysicsWorld::ensureModel() {
-    if (!dirty_ && impl_->m) return;
+    pollCompile(false);
+    if (!dirty_ && (impl_->m || impl_->job.valid())) return;
     dirty_ = false;
     if (patchModel()) return;
-    rebuild(simulating());
+    requestCompile(!simulating());  // editing: start from the editor poses; simulating: keep the motion
 }
 
 uint64_t PhysicsWorld::structureKey(bool withWalker) const {
@@ -481,7 +577,8 @@ void PhysicsWorld::play() {
     accumulator_ = 0.0;
     jumpCooldown_ = 0.0f;
     dirty_ = false;
-    rebuild(false);  // fresh start from the editor poses (and with the walker)
+    startPending_ = true;  // stepping starts once the model (with the walker) is compiled
+    requestCompile(true);  // fresh start from the editor poses
 }
 
 void PhysicsWorld::pause() {
@@ -494,7 +591,8 @@ void PhysicsWorld::reset() {
     walkerWanted_ = false;
     walkMove_ = glm::vec2(0.0f);
     dirty_ = false;
-    rebuild(false);
+    startPending_ = false;
+    requestCompile(true);
 }
 
 void PhysicsWorld::stepOnce() {
@@ -503,15 +601,17 @@ void PhysicsWorld::stepOnce() {
         state_ = SimState::Paused;
     }
     ensureModel();
+    waitIdle();
     if (!impl_->m) return;
     int n = std::max(1, (int)std::lround(kFrame / impl_->m->opt.timestep));
     for (int i = 0; i < n; i++) stepPhysics();
 }
 
 void PhysicsWorld::update(float dt) {
-    if (simulating()) ensureModel();  // while editing the model is only needed for ray casts (compiled lazily)
+    pollCompile(false);
+    ensureModel();  // kept current in the background while editing too (picking, Play starts at once)
     stepsLastFrame_ = 0;
-    if (state_ != SimState::Playing || !impl_->m) return;
+    if (state_ != SimState::Playing || !impl_->m || startPending_) return;
     double ts = impl_->m->opt.timestep;
     accumulator_ += (double)dt * std::clamp(settings.timeScale, 0.0f, 8.0f);
     int maxSteps = std::max(1, (int)(0.1 / ts));  // never more than 0.1 s of simulation per frame
@@ -652,7 +752,7 @@ glm::vec3 PhysicsWorld::velocity(uint32_t id) const {
 }
 
 void PhysicsWorld::setSceneColliders(std::vector<std::vector<glm::vec3>> pieces) {
-    scenePieces_ = std::move(pieces);
+    scenePieces_ = std::make_shared<const std::vector<std::vector<glm::vec3>>>(std::move(pieces));
     sceneVersion_++;
     dirty_ = true;
 }
@@ -661,6 +761,7 @@ void PhysicsWorld::setSceneColliders(std::vector<std::vector<glm::vec3>> pieces)
 bool PhysicsWorld::raycast(const glm::vec3& origin, const glm::vec3& dir, float maxDist, RayHit& hit) {
     ensureModel();
     Impl& I = *impl_;
+    if (!I.m) waitIdle();  // nothing to cast against yet
     if (!I.m) return false;
     glm::vec3 dn = glm::normalize(dir);
     mjtNum pnt[3] = {origin.x, origin.y, origin.z}, vec[3] = {dn.x, dn.y, dn.z}, nrm[3] = {0, 0, 1};

@@ -568,6 +568,7 @@ int main(int argc, char** argv) {
     uint64_t frameIndex = 0;
     uint64_t physStartFrame = 0, physPlayFrame = 0;
     glm::vec3 physWalkStart(0.0f), physGrabTarget(0.0f);
+    float physMaxFrameMs = 0.0f;
     float cpuAccum = 0;
 
     while (!glfwWindowShouldClose(app.window)) {
@@ -642,6 +643,11 @@ int main(int argc, char** argv) {
                 }
                 if (f == 2) physWalkStart = app.physics.walkerFeet();
             }
+            // "add": add shapes while playing; the worst frame time around it shows any hitch.
+            if (physPlayFrame && app.opt.physScript == "add" && frameIndex >= physPlayFrame + 120 && frameIndex <= physPlayFrame + 180 &&
+                (frameIndex - physPlayFrame) % 20 == 0)
+                physapp::addShape(app, ShapeType::Box);
+            if (physPlayFrame && app.opt.physScript.rfind("add", 0) == 0 && frameIndex > physPlayFrame + 110) physMaxFrameMs = std::max(physMaxFrameMs, dt * 1000.0f);
             if (physPlayFrame && app.opt.physScript == "grab" && frameIndex == physPlayFrame + 60 && app.selectedBody) {
                 glm::vec3 p;
                 glm::quat q;
@@ -741,6 +747,8 @@ int main(int argc, char** argv) {
                     printf("WALKER start=(%.2f %.2f %.2f) feet=(%.2f %.2f %.2f) grounded=%d\n", physWalkStart.x, physWalkStart.y,
                            physWalkStart.z, f.x, f.y, f.z, (int)app.physics.walkerGrounded());
                 }
+                if (app.opt.physScript.rfind("add", 0) == 0) printf("HITCH max_frame_ms=%.1f compile_ms=%.1f objects=%zu%c", physMaxFrameMs,
+                                                        app.physics.compileMs(), app.physics.objects().size(), 10);
                 if (app.physics.grabbing()) {
                     glm::vec3 g = app.physics.grabPoint();
                     printf("GRAB target=(%.2f %.2f %.2f) point=(%.2f %.2f %.2f)\n", physGrabTarget.x, physGrabTarget.y,

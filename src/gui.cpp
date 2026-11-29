@@ -813,6 +813,7 @@ void physicsPage(App& app) {
     simButtons(app, false);
     const char* stName = w.state() == SimState::Playing ? "Playing" : w.state() == SimState::Paused ? "Paused" : "Editing";
     ImGui::TextDisabled("%s   t = %.2f s   %d contacts   %.2f ms / frame", stName, w.simTime(), w.contactCount(), w.stepMs());
+    if (w.compiling()) ImGui::TextColored(kAccent, "Updating physics model in the background...");
     if (!w.error().empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "%s", w.error().c_str());
 
     sectionLabel("Add");
@@ -1310,7 +1311,7 @@ void build(App& app) {
                     ImGui::SameLine();
                     bool playing = app.physics.state() == SimState::Playing;
                     ImGui::TextColored(playing ? ImVec4(0.4f, 0.9f, 0.55f, 1) : ImVec4(1, 0.8f, 0.3f, 1), "%s %.1f s",
-                                       playing ? "SIMULATING" : "PAUSED", app.physics.simTime());
+                                       app.physics.starting() ? "STARTING..." : playing ? "SIMULATING" : "PAUSED", app.physics.simTime());
                 }
             }
             // right-aligned status
