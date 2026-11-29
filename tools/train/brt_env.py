@@ -59,6 +59,13 @@ def build_model(task: dict) -> tuple[mujoco.MjModel, dict]:
         a.forcelimited = mujoco.mjtLimited.mjLIMITED_TRUE
         a.forcerange = [-torque, torque]
     m = spec.compile()
+    ph = task.get("physics", {})
+    if "timestep" in ph:
+        m.opt.timestep = float(ph["timestep"])
+    if "iterations" in ph:
+        m.opt.iterations = int(ph["iterations"])
+    if "ls_iterations" in ph:
+        m.opt.ls_iterations = int(ph["ls_iterations"])
     info = {"torque_limit": np.abs(src.actuator_ctrlrange[:, 1]).copy()}
     return m, info
 
@@ -207,7 +214,10 @@ class BrtEnv:
                 self.datas[i].qvel[0:2] += self.rng.uniform(-rz["push_speed"], rz["push_speed"], 2)
                 self.push_timer[i] = self.rng.uniform(*rz["push_interval_s"])
 
-        info = {"time_outs": time_out.copy(), "fell": fallen.copy()}
+        v_xy = quat_rotate_inverse(self.qpos[:, 3:7], self.qvel[:, 0:3])[:, :2]
+        info = {"time_outs": time_out.copy(), "fell": fallen.copy(),
+                "speed_error": float(np.mean(np.linalg.norm(self.commands[:, :2] - v_xy, axis=1))),
+                "turn_error": float(np.mean(np.abs(self.commands[:, 2] - self.qvel[:, 5])))}
         ids = np.nonzero(done)[0]
         if len(ids):
             info["episode"] = {k: float(np.mean(self.episode_sums[k][ids]) / (self.max_episode_length * self.dt))
@@ -219,6 +229,12 @@ class BrtEnv:
         self.last_actions = self.actions.copy()
         self.last_joint_vel = self.qvel[:, self.act_dadr].copy()
         return self._observations(), rew.astype(np.float32), done, info
+
+    def privileged(self) -> np.ndarray:
+        """Extra observations only the critic sees in training (not measurable on a real robot): true body
+        velocity, foot contacts, body height above the floor. (num_envs, 3 + feet + 1)"""
+        v = quat_rotate_inverse(self.qpos[:, 3:7], self.qvel[:, 0:3]) * 2.0
+        return np.concatenate([v, self.foot_contact.astype(np.float64), self.qpos[:, 2:3]], axis=1).astype(np.float32)
 
     def poses(self, ids) -> np.ndarray:
         """qpos of some environments (for the live view in the engine)."""

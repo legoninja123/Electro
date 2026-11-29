@@ -96,7 +96,10 @@ tools/
 third_party/mujoco/   (git-ignored) MuJoCo include/lib/bin + sample models (model/humanoid, car, tendon_arm...)
 tasks/                training tasks (JSON): robot, control (PD gains, action scale, rate), commands, observations,
                       rewards (weights), terminations, randomization. Shared by the trainer and the engine
-tools/train/          Python training side: brt_env.py (vectorized env), test_env.py (M1 checks), check_env.py
+tools/train/          Python training side: brt_env.py (vectorized env), rsl_env.py (rsl_rl adapter), train.py,
+                      play.py (checkpoint -> labelled clip), summary.py (curves start vs end), test_env.py,
+                      check_env.py, preview_env.py, profile_collect.py, bench_solver.py
+runs/                 (git-ignored) training runs: runs/<task>/<date_time>/ events, model_<it>.pt, task.json
 docs/PROJECT_GUIDE.md this file
 ```
 
@@ -252,6 +255,10 @@ Gotchas:
 ```bash
 cd /e/blender_rt && .venv/Scripts/python -I tools/train/check_env.py   # GPU + MuJoCo speed
 .venv/Scripts/python -I tools/train/test_env.py                         # environment checks (~1 min)
+.venv/Scripts/python -I tools/train/train.py --envs 1024 --minutes 10   # PPO (rsl_rl 6.0); Ctrl+C saves
+.venv/Scripts/python -I tools/train/summary.py runs/go2_walk/<run>      # curves: start vs end
+.venv/Scripts/python -I tools/train/play.py runs/go2_walk/<run>/model_<it>.pt out.gif
+.venv/Scripts/tensorboard --logdir runs                                 # http://localhost:6006
 # Menagerie on a fresh checkout:
 cd third_party && git clone --depth 1 --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git menagerie
 cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
@@ -263,8 +270,18 @@ cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
   around the keyframe pose x `action_scale`. Visual-only geoms are removed from the training model. Domain
   randomization uses `model_variants` model copies (friction, base mass) shared round-robin.
 - Feet / base / limb contacts come from the contact list against the geom named `floor`.
-- Measured (Go2, 512-1024 envs, 6 threads): ~12,500 env steps/s = ~125k physics steps/s (~250x real time); 1 thread
-  3,600. Zero action stands at 0.22-0.24 m.
+- Speed depends on what the robots do: standing calmly is cheap, a fresh policy flails (many contacts). With
+  flailing robots, 1024 envs, 6 threads: ~6,200 env steps/s at the file's 2 ms step, **~9,400 at 4 ms** (the task
+  uses `physics.timestep` 0.004, like MuJoCo Playground; stable, same 50 Hz control). Solver iteration limits barely
+  matter (Newton converges early); 4 iterations / 8 line-search steps is unstable. Zero action stands at 0.22-0.24 m.
+- Training (`train.py`): rsl_rl 6.0 `OnPolicyRunner`, observation groups `policy` (actor) and `policy` +
+  `privileged` (critic: true body velocity, foot contacts, height). MLP 512-256-128 ELU, observation normalization,
+  PPO with adaptive LR, 24 steps x 1024 envs per iteration (~3 s: ~2.7 s collecting, ~0.4 s learning on the GPU).
+  `torch.set_num_threads(1)`. Time limit: `RslEnv.deadline` raises `TimeUp` from step(). Logged: every reward term
+  (`/reward/*`), `/tracking/speed_error_mps`, `/episode/fall_fraction`, plus rsl_rl's Training / Loss / Model curves.
+- **First result (10 min, 4.6 M steps, 7,700 steps/s):** reward -0.08 -> 16.9, episode length 185 -> 971 / 1000,
+  speed error 0.48 -> 0.14 m/s, falls 6%. play.py: walk 0.5 -> 0.54, run 1.0 -> 0.94, sideways 0.4 -> 0.30,
+  turn 1.0 -> 0.95, backward 0.5 -> 0.40 m/s, stand still. Run `runs/go2_walk/20261129_114707`.
 
 ## 7. Architecture
 
@@ -603,7 +620,7 @@ gizmo; toasts; help window.
 
 Decided: **Option A**: the trainer is Python (official `mujoco` + PyTorch); Blender RT is the studio / viewer and
 plays policies back. Milestones: **M1** task file + vectorized env (**done**), **M2** PPO (rsl_rl) + TensorBoard
-per-term logging + clips, **M3** Go2 walks on flat ground (local run, measures whether renting is needed),
+per-term logging + clips (**done**: the Go2 walks after 10 min), **M3** Go2 walks on flat ground (local run, measures whether renting is needed),
 **M4** engine: Training tab, live pose streaming over TCP, C++ policy playback with WASD commands, Python/C++
 observation parity test, **M5** the same scripts on a rented GPU (RunPod / Vast.ai).
 

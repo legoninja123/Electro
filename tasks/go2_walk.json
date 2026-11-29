@@ -4,6 +4,11 @@
   "robot": "third_party/menagerie/unitree_go2/scene.xml",
   "keyframe": "home",
 
+  "physics": {
+    "timestep": 0.004,
+    "comment": "MuJoCo step used in training (the file's own is 0.002). Same 50 Hz control; 4 ms is what MuJoCo Playground uses for the Go2 and measured 1.5x faster here with no instability."
+  },
+
   "control": {
     "dt": 0.02,
     "kp": 35.0,

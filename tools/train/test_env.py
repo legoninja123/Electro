@@ -96,9 +96,9 @@ def main():
     for n, threads in ((512, 1), (512, None), (1024, None)):
         env = BrtEnv(task, num_envs=n, seed=4, threads=threads)
         env.reset()
-        acts = env.rng.normal(0.0, 0.3, (n, env.num_actions))
+        acts = env.rng.normal(0.0, 1.0, (n, env.num_actions))  # (like a fresh policy: flailing robots)
         for _ in range(5):
-            env.step(acts)
+            env.step(env.rng.normal(0.0, 1.0, (n, env.num_actions)))
         t = time.perf_counter()
         steps = 50
         tphys = 0.0
