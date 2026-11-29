@@ -10,3 +10,4 @@ third_party/mujoco/
 tools/tests/*.exe
 tools/tests/*.dll
 .venv/
+third_party/menagerie/
