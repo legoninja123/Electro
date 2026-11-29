@@ -24,6 +24,7 @@ LightingInput App::currentLighting() const {
     if (bridge.connected() && blenderHasLighting && useBlenderLighting) {
         LightingInput l = blenderLighting;
         l.fromBlender = true;
+        if (settings.emitterLights) l.lights.insert(l.lights.end(), emitterLights.begin(), emitterLights.end());
         return l;
     }
     LightingInput l;
@@ -194,9 +195,39 @@ static void handleMessage(App& app, BridgeMessage& m) {
                 l.areaSize.y = r.get<float>();
                 l.shadow = r.get<uint32_t>() != 0;
                 l.cutoff = r.get<float>();
+                if (app.addonProtocol >= 9) r.read(&l.tangent, 12);  // area light orientation
                 lights.push_back(l);
             }
             if (r.ok) app.blenderLighting.lights = std::move(lights);
+            break;
+        }
+        case MSG_EMITTERS: {
+            // Emissive surfaces as rectangle lights (LTC): exact, noise-free, one-sided.
+            uint32_t n = r.get<uint32_t>();
+            std::vector<LocalLight> ls;
+            std::vector<uint32_t> ids;
+            for (uint32_t i = 0; i < n && r.ok; i++) {
+                LocalLight l;
+                l.type = LIGHT_AREA;
+                uint32_t meshId = r.get<uint32_t>();
+                r.read(&l.position, 12);
+                r.read(&l.direction, 12);
+                r.read(&l.tangent, 12);
+                r.read(&l.areaSize, 8);
+                glm::vec3 radiance;
+                r.read(&radiance, 12);
+                float lum = std::max(radiance.r, std::max(radiance.g, radiance.b));
+                l.color = radiance / std::max(lum, 1e-6f);
+                l.power = 3.14159265f * lum * l.areaSize.x * l.areaSize.y;  // -> intensity = radiance x area
+                l.radius = 0.5f * std::max(l.areaSize.x, l.areaSize.y);
+                l.shadow = true;
+                ls.push_back(l);
+                ids.push_back(meshId);
+            }
+            if (r.ok) {
+                app.emitterLights = std::move(ls);
+                app.emitterMeshIds = std::move(ids);
+            }
             break;
         }
         case MSG_FOG: {
@@ -590,6 +621,9 @@ int main(int argc, char** argv) {
         }
         CameraInput cam = app.currentCamera();
         LightingInput light = app.currentLighting();
+        // Emitters shaded as rectangle lights leave the GI (only while the conversion is on and in use).
+        bool emittersOn = app.settings.emitterLights && light.fromBlender;
+        app.scene.setEmitterMeshes(emittersOn ? app.emitterMeshIds : std::vector<uint32_t>{});
         bool ok = app.renderer.drawFrame(app.scene, cam, light, app.settings,
                                          [&](VkCommandBuffer cmd) { gui::render(cmd); });
         {

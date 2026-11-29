@@ -36,6 +36,7 @@ struct RenderSettings {
     float shadowSoftness = 1.2f;
     bool softShadows = true;       // contact-hardening penumbrae from the real light size (sun angle, light radius)
     bool contactShadows = true;    // screen-space contact shadows for detail the shadow maps cannot resolve
+    bool emitterLights = true;     // bright emissive surfaces from Blender become LTC rectangle lights
     float shadowBias = 1.0f;
     float shadowSlopeBias = 2.0f;
     bool shadowSingleSided = true;  // cull caster backfaces (fast; correct for closed meshes)
@@ -119,6 +120,7 @@ struct LocalLight {
     float spotSize = 0.785f;   // full cone angle (radians)
     float spotBlend = 0.15f;
     glm::vec2 areaSize{1.0f};
+    glm::vec3 tangent{1.0f, 0.0f, 0.0f};  // area lights: direction of areaSize.x
     bool shadow = true;
     float cutoff = 0.0f;       // custom distance, 0 = automatic
 };
@@ -256,8 +258,9 @@ class Renderer {
 public:
     static constexpr uint32_t kFrames = Scene::kSlots;
     static constexpr uint32_t kCascades = 4;
-    static constexpr uint32_t kShadowTiles = 16;       // 4x4 tiles of 1024^2 in a 4096^2 atlas
-    static constexpr uint32_t kShadowTileSize = 1024;
+    static constexpr uint32_t kShadowGrid = 8;          // 8x8 tiles of 512^2 in a 4096^2 atlas
+    static constexpr uint32_t kShadowTiles = kShadowGrid * kShadowGrid;
+    static constexpr uint32_t kShadowTileSize = 512;
     static constexpr uint32_t kMaxLights = 256;
     static constexpr uint32_t kViewVoxel0 = 2 + kCascades;
     static constexpr uint32_t kVoxLevels = 4;  // GI clipmap levels (each twice the size of the previous)
@@ -362,6 +365,7 @@ private:
     uint32_t reflIndex = 0;
     bool reflValid = false;
     Image brdfLut;  // split-sum specular BRDF (64x64, computed at start-up)
+    Image ltcLut;   // LTC table for rectangle lights (tools/ltc_fit.cpp)
     std::vector<VkImageView> sceneColorMipViews;
     VkDescriptorSetLayout transSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout transLayout = VK_NULL_HANDLE;

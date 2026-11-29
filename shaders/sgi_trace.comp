@@ -20,6 +20,7 @@ layout(set = 0, binding = 4) uniform samplerCube uEnvSpec;
 layout(set = 0, binding = 5) uniform sampler3D uRadiance;
 layout(set = 0, binding = 6) uniform sampler3D uVoxNormal;
 layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOut;
+layout(set = 0, binding = 8) uniform sampler2D uEmission;  // a = 0: an emitter shaded as an LTC light
 layout(push_constant, scalar) uniform Push {
     FrameRef frame;
     LightRef lights;
@@ -78,6 +79,10 @@ bool screenTrace(vec3 origin, vec3 d, float maxDist, float startDepth, out vec3 
                 vec3 Nh = texelFetch(uNormal, ivec2(uh * res), 0).xyz;
                 if (dot(Nh, d) > 0.1 * length(Nh)) { radiance = vec3(0.0); return true; }
                 radiance = textureLod(uPrevColor, prevUV, 0.0).rgb;
+                // An emitter whose light is already added exactly as an LTC rectangle light: keep only its
+                // reflected light, or it would be counted twice.
+                vec4 em = texelFetch(uEmission, ivec2(uh * res), 0);
+                if (em.a < 0.5) radiance = max(radiance - em.rgb, vec3(0.0));
                 if (any(isnan(radiance)) || any(isinf(radiance))) radiance = vec3(0.0);
                 return true;
             }

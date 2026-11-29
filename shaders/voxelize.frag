@@ -29,7 +29,7 @@ void main() {
     float nl = length(vNormal);
     vec3 n = nl > 1e-6 ? vNormal / nl : vec3(0.0, 0.0, 1.0);
     imageAtomicMax(uVoxNormal, v, packUnorm2x16(octEncode(n)));
-    vec3 emission = inst.emission;
+    vec3 emission = (inst.flags & INST_EMITTER_LIGHT) != 0u ? vec3(0.0) : inst.emission;  // lit by LTC instead
     if (inst.texEmission >= 0) emission *= textureLod(uTextures[nonuniformEXT(inst.texEmission)], materialUV(inst, vUV), 5.0).rgb;
     if (any(greaterThan(emission, vec3(0.0)))) imageAtomicMax(uVoxEmission, v, encodeRGB9E5(emission));
 }

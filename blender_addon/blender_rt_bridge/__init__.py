@@ -15,8 +15,10 @@ import numpy as np
 from mathutils import Vector
 
 MAGIC = 0x31545242  # "BRT1"
-PROTOCOL_VERSION = 8  # bump whenever the renderer needs a newer add-on
+PROTOCOL_VERSION = 9  # bump whenever the renderer needs a newer add-on
 MSG_VIEW = 12
+MSG_EMITTERS = 13
+MAX_EMITTER_LIGHTS = 64
 VIEW_TRANSFORMS = {"AgX": 0, "Filmic": 1, "Standard": 2, "Khronos PBR Neutral": 3}
 MSG_HELLO = 1
 MSG_MESH = 2
@@ -555,6 +557,88 @@ def _matrix_bytes(m):
     return np.asarray(m, dtype=np.float32).T.tobytes()
 
 
+# --------------------------------------------------------------------------- emissive surfaces -> rectangle lights
+def _emitter_radiance(mat):
+    """Radiance of a material that can become a rectangle light (bright, untextured, opaque emission), else None."""
+    if mat.tex["emission"] is not None or mat.transmission > 0.0 or mat.alpha_mode != ALPHA_OPAQUE:
+        return None
+    e = tuple(float(c) for c in mat.emission[:3])
+    return e if max(e) >= 0.3 else None
+
+
+def _fit_emitter_quads(pos):
+    """Rectangles (object space) covering an emissive triangle soup: [(center, normal, tangent, sx, sy)], or [] when
+    rectangles cannot represent it (curved / ring-shaped / too many pieces): it then stays in the GI path."""
+    tris = np.asarray(pos, dtype=np.float64).reshape(-1, 3, 3)
+    if len(tris) == 0 or len(tris) > 4000:
+        return []
+    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    a2 = np.linalg.norm(cr, axis=1)
+    keep = a2 > 1e-12
+    if not keep.any():
+        return []
+    tris, n, area = tris[keep], cr[keep] / a2[keep, None], 0.5 * a2[keep]
+    cen = tris.mean(axis=1)
+    total = area.sum()
+    extent = float(np.linalg.norm(tris.reshape(-1, 3).max(axis=0) - tris.reshape(-1, 3).min(axis=0)))
+    tol = 0.005 + 0.01 * extent
+    clusters = []  # [normal, plane offset, [triangle indices]]
+    for i in np.argsort(-area):
+        for c in clusters:
+            if float(np.dot(n[i], c[0])) > 0.97 and abs(float(np.dot(cen[i], c[0])) - c[1]) < tol:
+                c[2].append(i)
+                break
+        else:
+            if len(clusters) >= 64:
+                return []
+            clusters.append([n[i], float(np.dot(cen[i], n[i])), [i]])
+    # Keep the biggest planes (up to 6); slivers such as bevels are ignored as long as 90 % of the emitting area
+    # is represented.
+    clusters.sort(key=lambda c: -float(area[np.asarray(c[2])].sum()))
+    clusters = clusters[:6]
+    quads = []
+    covered = 0.0
+    for nrm0, _, idx in clusters:
+        if float(area[np.asarray(idx)].sum()) < 0.01 * total:
+            continue
+        idx = np.asarray(idx)
+        nrm = (n[idx] * area[idx, None]).sum(axis=0)
+        nrm /= max(np.linalg.norm(nrm), 1e-12)
+        pts = tris[idx].reshape(-1, 3)
+        helper = np.array([0.0, 0.0, 1.0]) if abs(nrm[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        t0 = np.cross(helper, nrm); t0 /= np.linalg.norm(t0)
+        t1 = np.cross(nrm, t0)
+        o = pts.mean(axis=0)
+        uv = np.stack([(pts - o) @ t0, (pts - o) @ t1], axis=1)
+        # Minimum-area bounding rectangle: try the directions of the longest mesh edges (a rectangle's optimal
+        # orientation is along one of its hull edges) and keep the tightest.
+        tri2 = uv.reshape(-1, 3, 2)
+        edges = np.concatenate([tri2[:, 1] - tri2[:, 0], tri2[:, 2] - tri2[:, 1], tri2[:, 0] - tri2[:, 2]])
+        el = np.linalg.norm(edges, axis=1)
+        cand = edges[np.argsort(-el)[:48]]
+        cand = cand[np.linalg.norm(cand, axis=1) > 1e-9]
+        best = None
+        for d in cand:
+            d = d / np.linalg.norm(d)
+            e = np.array([-d[1], d[0]])
+            pu2, pv2 = uv @ d, uv @ e
+            a = (pu2.max() - pu2.min()) * (pv2.max() - pv2.min())
+            if best is None or a < best[0] - 1e-12:
+                best = (a, d)
+        ax = best[1] if best is not None else np.array([1.0, 0.0])
+        tangent = ax[0] * t0 + ax[1] * t1
+        bit = np.cross(nrm, tangent)
+        pu, pv = (pts - o) @ tangent, (pts - o) @ bit
+        su, sv = float(pu.max() - pu.min()), float(pv.max() - pv.min())
+        carea = float(area[idx].sum())
+        if su * sv <= 1e-8 or carea / (su * sv) < 0.55:
+            return []  # not rectangular enough (ring, L-shape...)
+        center = o + tangent * (0.5 * (pu.max() + pu.min())) + bit * (0.5 * (pv.max() + pv.min()))
+        quads.append((center, nrm, tangent, max(su, 1e-3), max(sv, 1e-3)))
+        covered += carea
+    return quads if covered >= 0.9 * total else []
+
+
 # --------------------------------------------------------------------------- bridge
 class Bridge:
     def __init__(self):
@@ -562,6 +646,7 @@ class Bridge:
         self.sender = None
         self.mesh_ids = {}  # legacy
         self.object_parts = {}  # object key -> [(material slot, mesh id)]
+        self.emitter_quads = {}  # mesh id -> ([quads in object space], radiance)
         self.next_mesh_id = 1
         self.dirty_objects = set()
         self.need_sync = False
@@ -609,6 +694,7 @@ class Bridge:
     def full_sync(self, depsgraph):
         self.mesh_ids.clear()
         self.object_parts.clear()
+        self.emitter_quads.clear()
         self.texture_ids.clear()
         self.sender.send(MSG_CLEAR)
         self.last_lighting = None
@@ -649,6 +735,7 @@ class Bridge:
 
         for key in [k for k in self.object_parts if k not in seen]:
             for _, mesh_id in self.object_parts.pop(key):
+                self.emitter_quads.pop(mesh_id, None)
                 self.sender.send(MSG_REMOVE_MESH, struct.pack("<I", mesh_id))
                 self.mesh_ids.pop((key, _), None)
 
@@ -659,6 +746,44 @@ class Bridge:
             mats = np.array([r[2] for r in rows], dtype=np.float32)  # (n, 4, 4) row-major
             arr["m"] = mats.transpose(0, 2, 1).reshape(-1, 16)
         self.sender.send(MSG_INSTANCES, struct.pack("<I", len(rows)), arr.tobytes())
+        self._send_emitters(rows)
+
+    def _send_emitters(self, rows):
+        """Emissive surfaces as world-space rectangle lights (the renderer shades them with LTC)."""
+        recs = []
+        for _, mesh_id, m in rows:
+            entry = self.emitter_quads.get(mesh_id)
+            if entry is None:
+                continue
+            quads, rad = entry
+            M = np.array(m, dtype=np.float64)
+            R = M[:3, :3]
+            try:
+                NI = np.linalg.inv(R).T
+            except np.linalg.LinAlgError:
+                continue
+            for c, nrm, tan, su, sv in quads:
+                cw = R @ c + M[:3, 3]
+                tw = R @ (tan * su)
+                bw = R @ (np.cross(nrm, tan) * sv)
+                nw = NI @ nrm
+                lt, lb, ln = np.linalg.norm(tw), np.linalg.norm(bw), np.linalg.norm(nw)
+                if lt < 1e-6 or lb < 1e-6 or ln < 1e-9:
+                    continue
+                power = max(rad) * lt * lb
+                recs.append((power, mesh_id, cw, nw / ln, tw / lt, lt, lb, rad))
+        if os.environ.get("BRT_NO_EMITTERS"):  # diagnostics
+            recs = []
+        recs.sort(key=lambda r: -r[0])
+        # A mesh is only handed over when ALL of its rectangles fit in the budget (its emission leaves the GI).
+        kept = recs
+        if len(recs) > MAX_EMITTER_LIGHTS:
+            dropped = {r[1] for r in recs[MAX_EMITTER_LIGHTS:]}
+            kept = [r for r in recs[:MAX_EMITTER_LIGHTS] if r[1] not in dropped]
+        payload = [struct.pack("<I", len(kept))]
+        for _, mesh_id, cw, nw, tw, lt, lb, rad in kept:
+            payload.append(struct.pack("<I3f3f3f2f3f", mesh_id, *cw, *nw, *tw, lt, lb, *rad))
+        self.sender.send(MSG_EMITTERS, *payload)
 
     def _texture(self, image):
         """Sends an image once (or again after it changed). Returns its texture id, or -1."""
@@ -707,6 +832,12 @@ class Bridge:
             if uv is not None:
                 chunks.append(uv.tobytes())
             self.sender.send(MSG_MESH, *chunks)
+            rad = _emitter_radiance(mat)
+            quads = _fit_emitter_quads(pos) if rad is not None else []
+            if quads:
+                self.emitter_quads[mesh_id] = (quads, rad)
+            else:
+                self.emitter_quads.pop(mesh_id, None)
             self.meshes_sent += 1
             new_parts.append((slot, mesh_id))
         for mesh_id in old.values():  # material slots that disappeared
@@ -749,9 +880,10 @@ class Bridge:
                     size_y = d.size_y if d.shape in ("RECTANGLE", "ELLIPSE") else d.size
                 cutoff = d.cutoff_distance if getattr(d, "use_custom_distance", False) else 0.0
                 lights.append(struct.pack(
-                    "<I3f3f3fffffffIf", ltype, *mw.translation, *direction, *d.color, d.energy,
+                    "<I3f3f3fffffffIf3f", ltype, *mw.translation, *direction, *d.color, d.energy,
                     getattr(d, "shadow_soft_size", 0.0), getattr(d, "spot_size", 0.785), getattr(d, "spot_blend", 0.15),
-                    size_x, size_y, 1 if d.use_shadow else 0, cutoff))
+                    size_x, size_y, 1 if d.use_shadow else 0, cutoff,
+                    *(mw.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()))
             elif ob.type in MESH_TYPES and _volume_only(ob):
                 vp = _volume_params(ob)
                 if vp is None:

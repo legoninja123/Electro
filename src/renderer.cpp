@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "ltc_table.inc"
 
 #include <cassert>
 #include <glm/gtc/matrix_transform.hpp>
@@ -321,10 +322,28 @@ void Renderer::init(VkContext* c, TextureManager* t) {
                          VK_IMAGE_LAYOUT_GENERAL);
             dispatch(cmd, brdfLutPass, {{VK_NULL_HANDLE, brdfLut.view, VK_IMAGE_LAYOUT_GENERAL}}, nullptr, 0, 8, 8);
         });
+        // LTC table (rectangle lights).
+        ltcLut = ctx->createImage(VK_FORMAT_R32G32B32A32_SFLOAT, {64, 64}, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  VK_IMAGE_ASPECT_COLOR_BIT);
+        Buffer staging = ctx->createBuffer(sizeof(kLtcTable), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemType::Upload);
+        memcpy(staging.mapped, kLtcTable, sizeof(kLtcTable));
+        ctx->flush(staging);
+        ctx->immediateSubmit([&](VkCommandBuffer cmd) {
+            imageBarrier(cmd, ltcLut.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                         VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy bic{};
+            bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            bic.imageExtent = {64, 64, 1};
+            vkCmdCopyBufferToImage(cmd, staging.buffer, ltcLut.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+            imageBarrier(cmd, ltcLut.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        });
+        ctx->destroyBuffer(staging);
     }
     createShadowMap(2048);
     {
-        const uint32_t atlas = kShadowTileSize * 4;
+        const uint32_t atlas = kShadowTileSize * kShadowGrid;
         shadowAtlas = ctx->createImageEx(VK_FORMAT_D32_SFLOAT, atlas, atlas, 1, 1,
                                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                          VK_IMAGE_ASPECT_DEPTH_BIT, false);
@@ -680,10 +699,10 @@ void Renderer::createPipelines() {
 
     // ---- compute passes
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S, S, S, S, S}, sizeof(FramePush));
-    sgiTracePass = makeCompute("sgi_trace.comp.spv", {S, S, S, S, S, S, S, I}, sizeof(FramePush));
+    lightingPass = makeCompute("lighting.comp.spv", {S, S, S, S, S, S, S, S, S, I, S, S, S, S, S, S, S, S, S, S, S, S, S}, sizeof(FramePush));
+    sgiTracePass = makeCompute("sgi_trace.comp.spv", {S, S, S, S, S, S, S, I, S}, sizeof(FramePush));
     sgiFilterPass = makeCompute("sgi_filter.comp.spv", {S, S, S, S, S, I}, sizeof(FramePush));
-    reflTracePass = makeCompute("refl_trace.comp.spv", {S, S, S, S, S, S, S, S, I, I}, sizeof(FramePush));
+    reflTracePass = makeCompute("refl_trace.comp.spv", {S, S, S, S, S, S, S, S, I, I, S}, sizeof(FramePush));
     reflResolvePass = makeCompute("refl_resolve.comp.spv", {S, S, S, S, S, S, S, I}, sizeof(FramePush));
     brdfLutPass = makeCompute("brdf_lut.comp.spv", {I}, 0);
     giDiffusePass = makeCompute("gi_diffuse.comp.spv", {S, S, S, S, I, S}, sizeof(FramePush));
@@ -967,7 +986,7 @@ void Renderer::destroy() {
     vkDestroyPipeline(dev, shadowPipeline, nullptr);
     vkDestroyPipeline(dev, voxelPipeline, nullptr);
     vkDestroyPipeline(dev, localShadowPipeline, nullptr);
-    for (Image* img : {&shadowAtlas, &fogScatter[0], &fogScatter[1], &fogIntegrated, &brdfLut}) ctx->destroyImage(*img);
+    for (Image* img : {&shadowAtlas, &fogScatter[0], &fogScatter[1], &fogIntegrated, &brdfLut, &ltcLut}) ctx->destroyImage(*img);
     for (Image* img : {&voxAlbedo, &voxNormal, &voxEmission, &voxRadiance, &voxNormalVol}) ctx->destroyImage(*img);
     for (auto v : voxNormalMipViews) vkDestroyImageView(dev, v, nullptr);
     vkDestroyImageView(dev, voxNormalUpper, nullptr);
@@ -1289,17 +1308,26 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         g.spotCos = std::cos(halfAngle);
         g.spotBlend = std::max((1.0f - g.spotCos) * ll.spotBlend, 1e-4f);
         g.areaSize = ll.areaSize;
+        if (ll.type == LIGHT_AREA) {  // rectangle orientation (spot fields are unused for area lights)
+            glm::vec3 t = ll.tangent - g.direction * glm::dot(ll.tangent, g.direction);
+            t = glm::length(t) > 1e-6f ? glm::normalize(t) : glm::normalize(glm::cross(g.direction, std::fabs(g.direction.z) < 0.9f ? glm::vec3(0, 0, 1) : glm::vec3(1, 0, 0)));
+            g.spotCos = t.x;
+            g.spotBlend = t.y;
+            g.pad0 = t.z;
+        }
         g.shadowIndex = -1;
         uint32_t need = ll.type == LIGHT_POINT ? 6u : 1u;
         if (rs.localShadows && ll.shadow && tilesUsed + need <= kShadowTiles && imax > 0.0f) {
             g.shadowIndex = (int32_t)tilesUsed;
-            float nearZ = std::max(0.05f, std::min(ll.radius, 0.5f));
+            // Area lights: a close near plane, or the fixture around the light (its housing, a lip) would not
+            // shadow it. Point / spot: keep the light's own sphere out of its shadow map.
+            float nearZ = ll.type == LIGHT_AREA ? 0.03f : std::max(0.05f, std::min(ll.radius, 0.5f));
             static const glm::vec3 cubeDirs[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
             for (uint32_t f = 0; f < need; f++) {
                 glm::vec3 dir = ll.type == LIGHT_POINT ? cubeDirs[f] : g.direction;
                 float fov = ll.type == LIGHT_POINT ? glm::radians(90.0f)
                           : ll.type == LIGHT_SPOT  ? std::min(ll.spotSize * 1.05f + 0.02f, glm::radians(170.0f))
-                                                   : glm::radians(150.0f);
+                                                   : glm::radians(160.0f);  // area: almost the whole half-space
                 glm::vec3 up = std::fabs(dir.z) > 0.99f ? glm::vec3(0, 1, 0) : glm::vec3(0, 0, 1);
                 glm::mat4 P = glm::perspectiveRH_ZO(fov, 1.0f, nearZ, g.range);
                 P[1][1] *= -1.0f;
@@ -1307,7 +1335,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                 uint32_t t = tilesUsed + f;
                 GpuShadowView sv;
                 sv.viewProj = M;
-                sv.rect = glm::vec4((float)(t % 4) * 0.25f, (float)(t / 4) * 0.25f, 0.25f,
+                sv.rect = glm::vec4((float)(t % kShadowGrid) / kShadowGrid, (float)(t / kShadowGrid) / kShadowGrid, 1.0f / kShadowGrid,
                                     2.0f * std::tan(fov * 0.5f) / (float)kShadowTileSize);
                 float lightSize = ll.type == LIGHT_AREA ? 0.5f * std::max(ll.areaSize.x, ll.areaSize.y) : ll.radius;
                 sv.params = glm::vec4(nearZ, g.range, rs.softShadows ? lightSize : 0.0f, 0.0f);
@@ -1544,7 +1572,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
     if (renderAtlas && sv.taskCount > 0) {
         imageBarrier(cmd, shadowAtlas.image, VK_IMAGE_ASPECT_DEPTH_BIT, kFragCompute, 0, kDepthStages, kDepthRW,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
-        const uint32_t atlasSize = kShadowTileSize * 4;
+        const uint32_t atlasSize = kShadowTileSize * kShadowGrid;
         VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         da.imageView = shadowAtlas.view;
         da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
@@ -1559,7 +1587,7 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, localShadowPipeline);
         pushHzb();
         for (uint32_t t = 0; t < tilesUsed; t++) {
-            float x = (float)((t % 4) * kShadowTileSize), y = (float)((t / 4) * kShadowTileSize);
+            float x = (float)((t % kShadowGrid) * kShadowTileSize), y = (float)((t / kShadowGrid) * kShadowTileSize);
             VkViewport vp{x, y, (float)kShadowTileSize, (float)kShadowTileSize, 0, 1};
             VkRect2D sc{{(int32_t)x, (int32_t)y}, {kShadowTileSize, kShadowTileSize}};
             vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1791,7 +1819,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                   {volumeSampler, voxRadiance.view, GEN},
                   {volumeSampler, voxNormalVol.view, GEN},
                   {VK_NULL_HANDLE, reflRay.view, GEN},
-                  {VK_NULL_HANDLE, reflRayDir.view, GEN}},
+                  {VK_NULL_HANDLE, reflRayDir.view, GEN},
+                  {pointSampler, gEmission.view, RO}},
                  &rp, sizeof(rp), (reflRay.extent.width + 7) / 8, (reflRay.extent.height + 7) / 8);
         computeToCompute(cmd);
         reflIndex ^= 1;
@@ -1824,7 +1853,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
                   {cubeSampler, envSpec.view, GEN},
                   {volumeSampler, voxRadiance.view, GEN},
                   {volumeSampler, voxNormalVol.view, GEN},
-                  {VK_NULL_HANDLE, giHalf.view, GEN}},
+                  {VK_NULL_HANDLE, giHalf.view, GEN},
+                  {pointSampler, gEmission.view, RO}},
                  &fp, sizeof(fp), (giHalf.extent.width + 7) / 8, (giHalf.extent.height + 7) / 8);
         computeToCompute(cmd);
         FramePush gp = fp;
@@ -1874,7 +1904,8 @@ bool Renderer::drawFrame(Scene& scene, const CameraInput& cam, const LightingInp
               {pointSampler, reflHist[reflIndex].view, GEN},
               {linearSampler, brdfLut.view, GEN},
               {pointSampler, shadowMap.view, RO},
-              {pointSampler, shadowAtlas.view, RO}},
+              {pointSampler, shadowAtlas.view, RO},
+              {linearSampler, ltcLut.view, RO}},
              &fp, sizeof(fp), gx, gy);
     computeToCompute(cmd);
     stamp(8);

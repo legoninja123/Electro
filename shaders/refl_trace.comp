@@ -19,6 +19,7 @@ layout(set = 0, binding = 6) uniform sampler3D uRadiance;
 layout(set = 0, binding = 7) uniform sampler3D uVoxNormal;
 layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D uRay;     // rgb radiance, a pdf (0 = no ray)
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D uRayDir;  // xyz direction, w hit distance
+layout(set = 0, binding = 10) uniform sampler2D uEmission;  // a = 0: an emitter shaded as an LTC light
 layout(push_constant, scalar) uniform Push {
     FrameRef frame;
     LightRef lights;
@@ -135,6 +136,8 @@ void main() {
             hitDist = distance(origin, hitPos);
         } else if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)))) {
             radiance = textureLod(uPrevColor, prevUV, 0.0).rgb;
+            vec4 em = texelFetch(uEmission, ivec2(clamp(hitUV, 0.0, 1.0) * vec2(res)), 0);
+            if (em.a < 0.5) radiance = max(radiance - em.rgb, vec3(0.0));  // its highlight comes from LTC
             vec2 e = smoothstep(vec2(0.0), vec2(0.05), hitUV) * smoothstep(vec2(0.0), vec2(0.05), 1.0 - hitUV);
             screenW = e.x * e.y;
             hitDist = distance(origin, hitPos);

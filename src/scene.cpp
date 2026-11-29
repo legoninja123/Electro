@@ -345,6 +345,7 @@ void Scene::rebuildCpuArrays() {
         if (m.mat.normalFlipY) g.flags |= INST_NORMAL_FLIP_Y;
         g.roughRemap = m.mat.roughRemap;
         g.uvTransform = m.mat.uvTransform;
+        if (std::binary_search(emitterMeshes.begin(), emitterMeshes.end(), inst.meshId)) g.flags |= INST_EMITTER_LIGHT;
         g.texAlpha = m.mat.alphaFromTexture ? textures->slot(m.mat.texAlpha) : -1;
         g.alphaChannel = std::min(m.mat.alphaChannel, 3u);
         if (m.mat.transparent()) g.flags |= INST_TRANSPARENT;
@@ -381,6 +382,13 @@ void Scene::ensure(Buffer& b, size_t bytes) {
     if (b.buffer && b.size >= bytes) return;
     ctx->destroyBuffer(b);  // safe: this slot's previous frame has completed
     b = ctx->createBuffer(bytes + bytes / 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemType::Upload);
+}
+
+void Scene::setEmitterMeshes(std::vector<uint32_t> ids) {
+    std::sort(ids.begin(), ids.end());
+    if (ids == emitterMeshes) return;
+    emitterMeshes = std::move(ids);
+    markDirty();
 }
 
 SceneGpuView Scene::prepare(uint32_t slot, const glm::vec3& camPos) {

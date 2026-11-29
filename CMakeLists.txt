@@ -102,7 +102,7 @@ foreach(entry ${SHADERS})
     OUTPUT ${SHADER_OUT}/${out}
     COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -I${SHADER_SRC} ${defs}
             ${SHADER_SRC}/${src} -o ${SHADER_OUT}/${out}
-    DEPENDS ${SHADER_SRC}/${src} ${SHADER_SRC}/common.glsl ${SHADER_SRC}/sky.glsl ${SHADER_SRC}/lights.glsl ${SHADER_SRC}/post.glsl ${SHADER_SRC}/voxel.glsl ${SHADER_SRC}/gi_common.glsl ${SHADER_SRC}/refl_common.glsl
+    DEPENDS ${SHADER_SRC}/${src} ${SHADER_SRC}/common.glsl ${SHADER_SRC}/sky.glsl ${SHADER_SRC}/lights.glsl ${SHADER_SRC}/post.glsl ${SHADER_SRC}/voxel.glsl ${SHADER_SRC}/gi_common.glsl ${SHADER_SRC}/refl_common.glsl ${SHADER_SRC}/ltc.glsl
     COMMENT "Compiling shader ${out}"
     VERBATIM)
   list(APPEND SPV_FILES ${SHADER_OUT}/${out})

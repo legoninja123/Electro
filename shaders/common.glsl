@@ -12,6 +12,7 @@
 #define INST_ALPHA_TEX    16u
 #define INST_ALPHA_CLIP   32u
 #define INST_NORMAL_FLIP_Y 64u
+#define INST_EMITTER_LIGHT 128u  // emission handled by LTC rectangle lights
 
 #define VIEW_ORTHO        1u
 #define VIEW_SHADOW       2u

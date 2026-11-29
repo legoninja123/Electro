@@ -318,9 +318,14 @@ void lightPage(App& app) {
     ImGui::SliderFloat("Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
     ImGui::ColorEdit3("Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
     ImGui::EndDisabled();
-    if (blenderLit && app.useBlenderLighting)
+    if (blenderLit && app.useBlenderLighting) {
         ImGui::TextDisabled("%zu lights, %zu fog volumes from Blender", app.blenderLighting.lights.size(),
                             app.blenderLighting.fogs.size());
+        ImGui::Checkbox("Emissive surfaces as lights", &rs.emitterLights);
+        helpMarker("Bright, flat emissive surfaces (light panels, strips) are shaded as exact rectangle lights (LTC) "
+                   "with soft shadows instead of through the GI: no noise, no leaks. Costs more with many of them.");
+        if (!app.emitterLights.empty()) ImGui::TextDisabled("%zu emissive rectangles", app.emitterLights.size());
+    }
     sectionLabel("Sky & world");
     if (blenderLit && app.useBlenderLighting) {
         ImGui::Checkbox("Override Blender world", &rs.overrideBlenderWorld);

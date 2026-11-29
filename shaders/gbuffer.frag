@@ -99,5 +99,5 @@ void main() {
     }
     outBase = vec4(base, roughness);
     outNormal = vec4(N, metallic);
-    outEmission = vec4(emission, 1.0);
+    outEmission = vec4(emission, (inst.flags & INST_EMITTER_LIGHT) != 0u ? 0.0 : 1.0);  // a = 0: light source
 }

@@ -20,7 +20,7 @@ std::vector<SettingRef> settingRegistry(App& a) {
         {"shadowdistance", T::Float, &r.shadowDistance}, {"shadowsoftness", T::Float, &r.shadowSoftness},
         {"shadowbias", T::Float, &r.shadowBias}, {"slopebias", T::Float, &r.shadowSlopeBias},
         {"cascadesplit", T::Float, &r.cascadeLambda}, {"shadowcache", T::Bool, &r.shadowCache},
-        {"localshadows", T::Bool, &r.localShadows}, {"softshadows", T::Bool, &r.softShadows}, {"contactshadows", T::Bool, &r.contactShadows},
+        {"localshadows", T::Bool, &r.localShadows}, {"softshadows", T::Bool, &r.softShadows}, {"contactshadows", T::Bool, &r.contactShadows}, {"emitterlights", T::Bool, &r.emitterLights},
         {"sky", T::Float, &r.skyIntensity}, {"proceduralsky", T::Bool, &r.proceduralSky}, {"ibl", T::Float, &r.iblIntensity},
         {"overrideworld", T::Bool, &r.overrideBlenderWorld},
         {"lod", T::Bool, &r.lod}, {"lodpx", T::Float, &r.lodPixels}, {"occlusion", T::Bool, &r.occlusionCulling},

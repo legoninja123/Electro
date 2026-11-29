@@ -21,14 +21,15 @@ enum BridgeMsg : uint32_t {
     MSG_TEXTURE = 8,         // u32 id, u32 width, u32 height, u32 format (TextureFormat), pixels (bottom row first)
     MSG_REMOVE_TEXTURE = 9,  // u32 id
     MSG_LIGHTS = 10,  // u32 count; per light: u32 type, f32 pos[3], f32 dir[3], f32 color[3], f32 power, f32 radius,
-                      // f32 spotSize, f32 spotBlend, f32 sizeX, f32 sizeY, u32 shadow, f32 cutoff
-    MSG_FOG = 11,
-    MSG_VIEW = 12,    // u32 viewTransform, u32 look, f32 exposure, f32 gamma     // u32 count; per volume: f32 min[3], f32 max[3], f32 density, f32 color[3], f32 anisotropy
+                      // f32 spotSize, f32 spotBlend, f32 sizeX, f32 sizeY, u32 shadow, f32 cutoff, (protocol 9) f32 tangent[3]
+    MSG_FOG = 11,       // u32 count; per volume: f32 min[3], f32 max[3], f32 density, f32 color[3], f32 anisotropy
+    MSG_VIEW = 12,      // u32 viewTransform, u32 look, f32 exposure, f32 gamma
+    MSG_EMITTERS = 13,  // u32 count; per rectangle: u32 mesh id, f32 center[3], normal[3], tangent[3], size[2], radiance[3]
     MSG_CONNECTED = 100,     // internal
     MSG_DISCONNECTED = 101,  // internal
 };
 constexpr uint32_t kBridgeMagic = 0x31545242;  // "BRT1"
-constexpr uint32_t kBridgeProtocol = 8;        // add-on protocol this renderer expects
+constexpr uint32_t kBridgeProtocol = 9;        // add-on protocol this renderer expects
 
 struct BridgeMessage {
     uint32_t type = 0;

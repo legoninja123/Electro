@@ -69,7 +69,7 @@ static_assert(sizeof(GpuMesh) == 40);
 static_assert(sizeof(GpuInstance) == 308);
 
 enum : uint32_t { MAT_DOUBLE_SIDED = 1u };
-enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u, INST_TRANSPARENT = 8u, INST_ALPHA_TEX = 16u, INST_ALPHA_CLIP = 32u, INST_NORMAL_FLIP_Y = 64u };
+enum : uint32_t { INST_MIRRORED = 1u, INST_NONUNIFORM = 2u, INST_DOUBLE_SIDED = 4u, INST_TRANSPARENT = 8u, INST_ALPHA_TEX = 16u, INST_ALPHA_CLIP = 32u, INST_NORMAL_FLIP_Y = 64u, INST_EMITTER_LIGHT = 128u };
 enum : uint32_t { ALPHA_OPAQUE = 0u, ALPHA_CLIP = 1u, ALPHA_BLEND = 2u };
 
 struct Material {
@@ -146,6 +146,8 @@ public:
     void update(uint64_t frameIndex);
     // camPos: transparent objects are sorted back to front from it every frame.
     SceneGpuView prepare(uint32_t slot, const glm::vec3& camPos);
+    // Meshes whose emission is shaded as LTC rectangle lights (removed from the GI to avoid counting it twice).
+    void setEmitterMeshes(std::vector<uint32_t> ids);
 
     uint64_t totalTriangles() const { return totalTris; }
     uint64_t totalClusters() const { return totalClusterCount; }
@@ -221,7 +223,8 @@ private:
     };
     std::vector<TransGroup> transGroups;   // glass / alpha-blended objects
     std::vector<glm::uvec2> cpuTransTasks;
-    std::vector<glm::uvec2> cpuMaskTasks;  // alpha-clipped + transparent (shadow mask pass)
+    std::vector<glm::uvec2> cpuMaskTasks;
+    std::vector<uint32_t> emitterMeshes;  // sorted  // alpha-clipped + transparent (shadow mask pass)
     uint64_t totalTris = 0;
     uint64_t totalClusterCount = 0;
     glm::vec3 boundsCenter{0.0f};
