@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <unordered_set>
 #include <cmath>
@@ -1590,6 +1591,37 @@ void robotPage(App& app) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Release the joints you moved: servos go back to holding the starting pose");
     }
 
+    // ---- joint loads: how hard each motor works, against what it can give
+    if (w.simulating() && !info->actuators.empty()) {
+        sectionLabel("Joint loads");
+        for (const RobotActuator& a : info->actuators) {
+            const RobotJoint* j = a.joint >= 0 ? &info->joints[a.joint] : nullptr;
+            bool slide = j && j->type == 2;
+            float f = std::fabs(w.actuatorForce(a.index)), fmax = a.maxForce();
+            bool limit = j && w.jointLimitActive(*j), full = fmax > 0.0f && f >= 0.98f * fmax;
+            ImGui::PushID(a.index);
+            float lw = ui::labelWidth();
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::TextUnformatted(a.name.c_str());
+            ImGui::SameLine(lw);
+            char ov[96];
+            const char* unit = slide ? "N" : "N*m";
+            if (fmax > 0.0f) snprintf(ov, sizeof(ov), "%.2f / %.1f %s%s", f, fmax, unit, limit ? "   AT LIMIT" : "");
+            else snprintf(ov, sizeof(ov), "%.2f %s%s", f, unit, limit ? "   AT LIMIT" : "");
+            ImVec4 bar = full ? ImVec4(0.85f, 0.25f, 0.2f, 1) : limit ? ImVec4(0.9f, 0.6f, 0.15f, 1) : kAccent;
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar);
+            ImGui::ProgressBar(fmax > 0.0f ? std::min(f / fmax, 1.0f) : 0.0f, ImVec2(-FLT_MIN, ImGui::GetTextLineHeight() + 4), ov);
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s now gives %.3f %s%s%s", a.name.c_str(), f, unit,
+                                  fmax > 0.0f ? "" : " (its model sets no maximum)",
+                                  limit ? "\nIts joint is pressed against a limit" : "");
+            (void)p;
+            ImGui::PopID();
+        }
+        ImGui::TextDisabled("Torque (N*m) or force (N) each motor gives now, out of its maximum.");
+    }
+
     // ---- plot
     if (g_plot.robot == rd->id && g_plot.joint >= 0 && g_plot.joint < (int)info->joints.size()) {
         const RobotJoint& j = info->joints[g_plot.joint];
@@ -2625,10 +2657,49 @@ void collisionOverlay(App& app) {
     dl->PopClipRect();
 }
 
+// Contacts while simulating: a dot at each contact and an arrow along the push (on the thing a robot presses, or on
+// the second body), its length growing with the force; robot contacts orange with their force in newtons, others blue,
+// overlaps deeper than 6 mm red.
+void contactOverlay(App& app) {
+    if (!app.showContacts || !app.physics.simulating()) return;
+    static std::vector<ContactInfo> cs;
+    app.physics.contacts(cs);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    dl->PushClipRect(g_viewMin, g_viewMax, true);
+    for (const ContactInfo& c : cs) {
+        bool robot = c.robotA || c.robotB;
+        ImU32 col = c.depth > 0.006f ? IM_COL32(255, 70, 60, 255) : robot ? IM_COL32(255, 170, 40, 255) : IM_COL32(90, 180, 255, 230);
+        glm::vec3 dir = (c.robotB && !c.robotA) ? -c.normal : c.normal;  // (the push on what the robot touches)
+        float len = std::min(0.011f * std::cbrt(std::max(c.force, 0.0f)), 0.25f);  // (6 N: ~2 cm)
+        glm::vec2 a, b;
+        if (!physapp::project(app, c.pos, a)) continue;
+        dl->AddCircleFilled(ImVec2(a.x, a.y), 3.0f, col);
+        if (len > 0.003f && physapp::project(app, c.pos + dir * len, b)) {
+            ImVec2 pa(a.x, a.y), pb(b.x, b.y);
+            dl->AddLine(pa, pb, col, 2.0f);
+            glm::vec2 d = b - a;
+            float l = glm::length(d);
+            if (l > 6.0f) {
+                d /= l;
+                glm::vec2 side(-d.y, d.x);
+                glm::vec2 h1 = b - d * 7.0f + side * 4.0f, h2 = b - d * 7.0f - side * 4.0f;
+                dl->AddTriangleFilled(pb, ImVec2(h1.x, h1.y), ImVec2(h2.x, h2.y), col);
+            }
+            if (robot && c.force > 0.3f) {
+                char t[32];
+                snprintf(t, sizeof(t), "%.1f N", c.force);
+                dl->AddText(ImVec2(pb.x + 4, pb.y - 8), col, t);
+            }
+        }
+    }
+    dl->PopClipRect();
+}
+
 // Selection box, grab line and crosshair drawn over the viewport.
 void physicsOverlay(App& app) {
     PhysicsWorld& w = app.physics;
     collisionOverlay(app);
+    contactOverlay(app);
     tgizmo::draw(app);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();  // (under the panels)
     for (uint32_t sid : app.editor.bodies) {
@@ -3377,6 +3448,8 @@ void topBar(App& app) {
         ImGui::MenuItem("Statistics", nullptr, &app.showStats);
         ImGui::MenuItem("Navigation gizmo", nullptr, &app.showGizmo);
         ImGui::MenuItem("Collision shapes", nullptr, &app.showCollision);
+        ImGui::MenuItem("Contacts and forces", nullptr, &app.showContacts);
+        ImGui::MenuItem("Physics warnings", nullptr, &app.showHealth);
         ImGui::Separator();
         viewMenuItems(app);
         ImGui::Separator();
@@ -3625,9 +3698,97 @@ void viewportToolbar(App& app) {
         drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), 0xec7c /*cube-transparent*/,
                  on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(200, 200, 200, 255), ImGui::GetFontSize() * 1.2f);
         if (hov) ImGui::SetTooltip("Show collision shapes (%s)\nThe shapes physics uses for every object and robot", on ? "on" : "off");
+        p = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##contacts", ImVec2(bs, bs))) app.showContacts = !app.showContacts;
+        hov = ImGui::IsItemHovered(), on = app.showContacts;
+        if (on) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), col32(kAccent), 5.0f);
+        else if (hov) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 22), 5.0f);
+        drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), 0xe09a /*arrows-in*/,
+                 on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(200, 200, 200, 255), ImGui::GetFontSize() * 1.2f);
+        if (hov)
+            ImGui::SetTooltip("Show contacts (%s)\nWhile simulating: where things touch and how hard they push (arrows, newtons on "
+                              "robot contacts; red = overlapping)", on ? "on" : "off");
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
+}
+
+// Physics warnings in plain words (bottom left of the viewport while simulating); click one to select what it is about.
+void healthPanel(App& app) {
+    struct Seen {
+        PhysicsIssue issue;
+        double first = 0.0, last = 0.0;
+    };
+    static std::map<std::string, Seen> seen;
+    PhysicsWorld& w = app.physics;
+    double now = ImGui::GetTime();
+    if (!w.simulating()) {
+        seen.clear();
+        return;
+    }
+    static std::vector<PhysicsIssue> issues;
+    w.health(issues);
+    for (const PhysicsIssue& is : issues) {
+        // (key without the numbers: a value that changes is the same warning)
+        std::string key;
+        for (char ch : is.text)
+            if (!(ch >= '0' && ch <= '9') && ch != '.') key += ch;
+        auto it = seen.find(key);
+        if (it == seen.end()) seen[key] = {is, now, now};
+        else it->second.issue = is, it->second.last = now;
+    }
+    // events (a slip, an overlap, instability) can be over in a tenth of a second: shown at once and kept 4 s; states
+    // (a joint on its limit, a blocked servo, a motor at full force) once they last 0.3 s, kept 1.5 s
+    auto isEvent = [](const PhysicsIssue& i) {
+        return i.kind == PhysicsIssue::Slipping || i.kind == PhysicsIssue::Overlap || i.kind == PhysicsIssue::Unstable;
+    };
+    for (auto it = seen.begin(); it != seen.end();)
+        it = now - it->second.last > (isEvent(it->second.issue) ? 4.0 : 1.5) ? seen.erase(it) : std::next(it);
+    std::vector<const Seen*> show;
+    for (auto& [k, s] : seen)
+        if (isEvent(s.issue) || s.last - s.first >= 0.3) show.push_back(&s);
+    if (!app.showHealth || show.empty()) return;
+    std::sort(show.begin(), show.end(), [](const Seen* a, const Seen* b) { return a->issue.kind > b->issue.kind; });
+    float wrap = ImGui::GetFontSize() * 26.0f;
+    ImGui::SetNextWindowPos(ImVec2(g_viewMin.x + g_toolbarW + 14, g_viewMax.y - 12), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.9f);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.65f, 0.2f, 0.7f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+    ImGui::Begin("##health", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking);
+    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1), "%s  Physics (%zu)", icon(0xe4e0).c_str(), show.size());
+    ImGui::SameLine();
+    ImGui::TextDisabled("  click to select");
+    int n = 0;
+    for (const Seen* s : show) {
+        if (n++ == 6) {
+            ImGui::TextDisabled("... and %zu more", show.size() - 6);
+            break;
+        }
+        const PhysicsIssue& is = s->issue;
+        ImVec4 col = is.kind == PhysicsIssue::Unstable || is.kind == PhysicsIssue::Overlap ? ImVec4(1.0f, 0.45f, 0.4f, 1)
+                     : is.kind == PhysicsIssue::Slipping || is.kind == PhysicsIssue::ForceLimit ? ImVec4(1.0f, 0.75f, 0.3f, 1)
+                                                                                                  : ImVec4(0.85f, 0.85f, 0.85f, 1);
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+        ImGui::Bullet();
+        ImGui::SameLine();
+        ImGui::TextWrapped("%s", is.text.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (ImGui::IsItemClicked()) {
+            if (is.object) editor::select(app, is.object, 0);
+            else if (is.robot) {
+                editor::select(app, 0, is.robot);
+                applyWorkspace(app, 2);
+            }
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
 }
 
 void aboutWindow() {
@@ -3783,6 +3944,7 @@ void build(App& app) {
         if (g_showCurves) curvesWindow(app);
         viewportHeader(app);
         viewportToolbar(app);
+        healthPanel(app);
         if (app.showHelp) helpWindow(app);
         aboutWindow();
         toasts(app);

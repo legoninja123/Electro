@@ -2216,6 +2216,218 @@ bool PhysicsWorld::geomWire(int geom, std::vector<glm::vec3>& S) const {
     }
 }
 
+float RobotActuator::maxForce() const {
+    if (forceLimited) return std::max(std::fabs(forceLo), std::fabs(forceHi));
+    if (kind == ActuatorKind::Motor && limited) return std::max(std::fabs(lo), std::fabs(hi)) * std::fabs(gear);
+    return 0.0f;
+}
+
+std::string PhysicsWorld::geomLabel(int g) const {
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    if (!m || g < 0 || g >= m->ngeom) return "something";
+    if (g == I.groundGeom) return "the floor";
+    if (g >= I.sceneGeomBegin && g < I.sceneGeomEnd) return "the scene";
+    if (g < (int)I.geomObject.size() && I.geomObject[g]) {
+        const PhysicsObject* o = lookup(I.geomObject[g]);
+        return o ? o->name : "an object";
+    }
+    if (g < (int)I.geomRobot.size() && I.geomRobot[g]) {
+        uint32_t rid = I.geomRobot[g];
+        std::string robot = "a robot";
+        for (const RobotDesc& r : robots_)
+            if (r.id == rid) robot = r.name;
+        const char* bn = mj_id2name(m, mjOBJ_BODY, m->geom_bodyid[g]);
+        std::string body = bn ? bn : "";
+        size_t slash = body.find('/');
+        if (slash != std::string::npos) body = body.substr(slash + 1);
+        return body.empty() ? robot : robot + ": " + body;
+    }
+    return "something";
+}
+
+void PhysicsWorld::contacts(std::vector<ContactInfo>& out) const {
+    out.clear();
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    const mjData* d = I.d;
+    if (!m || !d || !simulating()) return;
+    auto pointVel = [&](int b, const mjtNum* p) {  // world velocity of the point p moving with body b
+        if (b <= 0) return glm::dvec3(0.0);
+        mjtNum v[6];
+        mj_objectVelocity(m, d, mjOBJ_XBODY, b, v, 0);
+        const mjtNum* o = d->xpos + 3 * b;
+        glm::dvec3 w(v[0], v[1], v[2]), lin(v[3], v[4], v[5]), r(p[0] - o[0], p[1] - o[1], p[2] - o[2]);
+        return lin + glm::cross(w, r);
+    };
+    for (int i = 0; i < d->ncon; i++) {
+        const mjContact& c = d->contact[i];
+        if (c.geom[0] < 0 || c.geom[1] < 0 || c.exclude) continue;
+        mjtNum f[6];
+        mj_contactForce(m, d, i, f);
+        ContactInfo ci;
+        ci.pos = glm::vec3((float)c.pos[0], (float)c.pos[1], (float)c.pos[2]);
+        ci.normal = glm::vec3((float)c.frame[0], (float)c.frame[1], (float)c.frame[2]);
+        ci.force = (float)std::fabs(f[0]);
+        ci.friction = (float)std::sqrt(f[1] * f[1] + f[2] * f[2]);
+        ci.depth = (float)std::max(0.0, -c.dist);
+        ci.geomA = c.geom[0], ci.geomB = c.geom[1];
+        ci.bodyA = m->geom_bodyid[ci.geomA], ci.bodyB = m->geom_bodyid[ci.geomB];
+        auto ours = [&](int g, uint32_t& obj, uint32_t& rob) {
+            obj = g < (int)I.geomObject.size() ? I.geomObject[g] : 0;
+            rob = g < (int)I.geomRobot.size() ? I.geomRobot[g] : 0;
+        };
+        ours(ci.geomA, ci.objectA, ci.robotA);
+        ours(ci.geomB, ci.objectB, ci.robotB);
+        glm::dvec3 rel = pointVel(ci.bodyB, c.pos) - pointVel(ci.bodyA, c.pos), n(ci.normal);
+        ci.slip = (float)glm::length(rel - n * glm::dot(rel, n));
+        out.push_back(ci);
+    }
+}
+
+bool PhysicsWorld::jointLimitActive(const RobotJoint& j) const {
+    const Impl& I = *impl_;
+    const mjData* d = I.d;
+    if (!I.m || !d || j.qpos < 0) return false;
+    for (int i = 0; i < d->nefc; i++)
+        if (d->efc_type[i] == mjCNSTR_LIMIT_JOINT && I.m->jnt_qposadr[d->efc_id[i]] == j.qpos && d->efc_force[i] > 1e-6) return true;
+    return false;
+}
+
+void PhysicsWorld::health(std::vector<PhysicsIssue>& out) const {
+    out.clear();
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    const mjData* d = I.d;
+    if (!m || !d || !simulating()) return;
+    char buf[256];
+    auto robotName = [&](uint32_t id) {
+        for (const RobotDesc& r : robots_)
+            if (r.id == id) return r.name;
+        return std::string("robot");
+    };
+    // ---- unstable: the solver gave up (MuJoCo reset the state) or something moves absurdly fast
+    {
+        int bad = d->warning[mjWARN_BADQACC].number;
+        static int seen = 0;  // (counts only grow until a reset)
+        if (bad < seen) seen = 0;
+        if (bad > seen) {
+            seen = bad;
+            out.push_back({PhysicsIssue::Unstable, "Simulation unstable: the solver failed and the motion was reset. Try a higher "
+                                                   "solver rate, fewer overlapping parts, or lighter servo gains."});
+        }
+        double fastest = 0.0;
+        int fastBody = -1;
+        for (int b = 1; b < m->nbody; b++) {
+            mjtNum v[6];
+            mj_objectVelocity(m, d, mjOBJ_XBODY, b, v, 0);
+            double s = std::sqrt(v[3] * v[3] + v[4] * v[4] + v[5] * v[5]);
+            if (!(s == s)) s = 1e9;  // NaN
+            if (s > fastest) fastest = s, fastBody = b;
+        }
+        if (fastest > 60.0 && fastBody > 0) {
+            int g = m->body_geomnum[fastBody] > 0 ? m->body_geomadr[fastBody] : -1;
+            snprintf(buf, sizeof(buf), "Simulation unstable: %s is moving at %.0f m/s (energy is rising).",
+                     g >= 0 ? geomLabel(g).c_str() : "a part", fastest);
+            PhysicsIssue is{PhysicsIssue::Unstable, buf};
+            if (g >= 0 && g < (int)I.geomObject.size()) is.object = I.geomObject[g];
+            if (g >= 0 && g < (int)I.geomRobot.size()) is.robot = I.geomRobot[g];
+            out.push_back(is);
+        }
+    }
+    // ---- contacts: overlaps, and held objects slipping
+    std::vector<ContactInfo> cs;
+    contacts(cs);
+    std::unordered_map<uint64_t, float> overlap;  // geom pair -> deepest
+    std::unordered_map<uint64_t, size_t> pairAt;
+    for (size_t i = 0; i < cs.size(); i++) {
+        const ContactInfo& c = cs[i];
+        if (c.depth < 0.006f) continue;
+        uint64_t key = ((uint64_t)std::min(c.bodyA, c.bodyB) << 32) | (uint32_t)std::max(c.bodyA, c.bodyB);
+        if (c.depth > overlap[key]) overlap[key] = c.depth, pairAt[key] = i;
+    }
+    for (auto& [key, depth] : overlap) {
+        const ContactInfo& c = cs[pairAt[key]];
+        snprintf(buf, sizeof(buf), "%s sinks into %s by %.0f mm.", geomLabel(c.geomA).c_str(), geomLabel(c.geomB).c_str(), depth * 1000.0f);
+        PhysicsIssue is{PhysicsIssue::Overlap, buf, c.objectA ? c.objectA : c.objectB, c.robotA ? c.robotA : c.robotB};
+        out.push_back(is);
+    }
+    struct Held {
+        int robotContacts = 0;
+        bool resting = false;  // also on the floor / scene / another object: not lifted
+        float slip = 0.0f;
+        uint32_t robot = 0;
+    };
+    std::unordered_map<uint32_t, Held> held;
+    for (const ContactInfo& c : cs)
+        for (int side = 0; side < 2; side++) {
+            uint32_t obj = side ? c.objectB : c.objectA, otherRobot = side ? c.robotA : c.robotB;
+            uint32_t otherObj = side ? c.objectA : c.objectB;
+            if (!obj) continue;
+            Held& h = held[obj];
+            if (otherRobot) {
+                h.robotContacts++, h.robot = otherRobot;
+                h.slip = std::max(h.slip, c.slip);
+            } else if (!otherObj || otherObj != obj) h.resting = true;
+        }
+    for (auto& [obj, h] : held) {
+        if (h.robotContacts < 2 || h.resting || h.slip < 0.02f) continue;
+        const PhysicsObject* o = lookup(obj);
+        snprintf(buf, sizeof(buf), "%s is slipping in %s's grip (%.0f cm/s). More grip force, friction or Grip assist help.",
+                 o ? o->name.c_str() : "An object", robotName(h.robot).c_str(), h.slip * 100.0f);
+        out.push_back({PhysicsIssue::Slipping, buf, obj, h.robot});
+    }
+    // ---- robots: joints pressed against their limits, servos that cannot get there, motors at full force
+    auto touching = [&](int body) {  // something touches this body or a part below it
+        for (const ContactInfo& c : cs)
+            for (int b : {c.bodyA, c.bodyB})
+                for (int x = b; x > 0; x = m->body_parentid[x])
+                    if (x == body) return true;
+        return false;
+    };
+    for (const auto& rt : I.robots) {
+        if (rt.pol) continue;  // (a trained policy drives it: its motors are meant to work hard)
+        std::string rn = robotName(rt.info.id);
+        for (size_t k = 0; k < rt.info.joints.size(); k++) {
+            const RobotJoint& j = rt.info.joints[k];
+            if (j.type < 2 || !jointLimitActive(j)) continue;
+            float q = (float)d->qpos[j.qpos];
+            bool commanded = false;  // (a servo sent there on purpose: resting on the end of its travel is fine)
+            for (const RobotActuator& a : rt.info.actuators)
+                if (a.joint == (int)k && a.kind == ActuatorKind::Position)
+                    commanded |= std::fabs(d->ctrl[a.index] - q) < (j.type == 3 ? 0.02 : 0.002);
+            if (commanded) continue;
+            snprintf(buf, sizeof(buf), j.type == 3 ? "%s: joint '%s' is forced against its limit (%.0f deg)."
+                                                   : "%s: joint '%s' is forced against its limit (%.0f mm).",
+                     rn.c_str(), j.name.c_str(), std::round(j.type == 3 ? q * 57.2958f : q * 1000.0f) + 0.0f);  // (no "-0")
+            out.push_back({PhysicsIssue::JointLimit, buf, 0, rt.info.id});
+        }
+        for (const RobotActuator& a : rt.info.actuators) {
+            float f = (float)std::fabs(d->actuator_force[a.index]), fmax = a.maxForce();
+            if (fmax > 0.0f && f >= 0.98f * fmax) {
+                snprintf(buf, sizeof(buf), "%s: '%s' is at its maximum force (%.1f of %.1f). It may be too weak for the load.",
+                         rn.c_str(), a.name.c_str(), f, fmax);
+                out.push_back({PhysicsIssue::ForceLimit, buf, 0, rt.info.id});
+            }
+            if (a.kind != ActuatorKind::Position || a.joint < 0) continue;
+            const RobotJoint& j = rt.info.joints[a.joint];
+            double err = d->ctrl[a.index] - d->qpos[j.qpos], vel = d->qvel[j.dof];
+            bool hinge = j.type == 3;
+            if (std::fabs(err) < (hinge ? 0.09 : 0.008) || std::fabs(vel) > (hinge ? 0.05 : 0.005)) continue;
+            // (pressing on something is not a fault: a gripper closing on an object. Checked from the joint's parent, so
+            // a finger coupled to its twin (mimic) counts the twin's contacts too)
+            int jb = m->jnt_bodyid[rt.jointIds[a.joint]];
+            if (touching(m->body_parentid[jb] > 0 ? m->body_parentid[jb] : jb)) continue;
+            snprintf(buf, sizeof(buf), hinge ? "%s: joint '%s' can't reach its target (%.0f deg short): too weak for the load, "
+                                               "or blocked by its limit."
+                                             : "%s: joint '%s' can't reach its target (%.0f mm short): too weak for the load, "
+                                               "or blocked by its limit.",
+                     rn.c_str(), j.name.c_str(), hinge ? std::fabs(err) * 57.2958 : std::fabs(err) * 1000.0);
+            out.push_back({PhysicsIssue::ServoBlocked, buf, 0, rt.info.id});
+        }
+    }
+}
+
 bool PhysicsWorld::textureRGBA(int tex, int& w, int& h, std::vector<uint8_t>& rgba) const {
     const mjModel* m = impl_->m;
     if (!m || tex < 0 || tex >= m->ntex || m->tex_type[tex] != mjTEXTURE_2D) return false;
@@ -2382,6 +2594,12 @@ void PhysicsWorld::mapRobots() {
         if (m->actuator_trntype[a] == mjTRN_JOINT)
             for (size_t k = 0; k < rt.jointIds.size(); k++)
                 if (rt.jointIds[k] == trn) ra.joint = (int)k;
+        ra.forceLimited = m->actuator_forcelimited[a] != 0;
+        if (ra.forceLimited) {
+            ra.forceLo = (float)m->actuator_forcerange[2 * a];
+            ra.forceHi = (float)m->actuator_forcerange[2 * a + 1];
+        }
+        ra.gear = (float)m->actuator_gear[6 * a];
         rt.info.actuators.push_back(ra);
     }
     // sensors (named ones)

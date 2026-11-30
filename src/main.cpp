@@ -1175,6 +1175,25 @@ int main(int argc, char** argv) {
                                p.y - r->position.y, fl, 10);
                     }
                 }
+                if (f0 && std::getenv("BRT_GRIP_STOP_AT") && w.simulating() && w.simTime() > atof(std::getenv("BRT_GRIP_STOP_AT")))
+                    physapp::pause(app);  // (UI capture of a moment: e.g. the warnings during a slip)
+                if (f0 && std::getenv("BRT_GRIP_VIEW")) {  // (UI capture: contacts shown, the robot's page open)
+                    app.showContacts = true;
+                    if (!app.selectedRobot) editor::select(app, 0, r->id);
+                }
+                static double healthAt = 0.95;
+                if (f0 && w.simulating() && w.simTime() > healthAt && healthAt < 1.6) {
+                    healthAt += 0.05;
+                    std::vector<PhysicsIssue> is;
+                    w.health(is);
+                    std::vector<ContactInfo> cs;
+                    w.contacts(cs);
+                    float pressing = 0.0f;
+                    for (const ContactInfo& c : cs)
+                        if (c.robotA || c.robotB) pressing += c.force;
+                    printf("HEALTH t=%.2f contacts=%zu robot_force=%.1fN issues=%zu%c", w.simTime(), cs.size(), pressing, is.size(), 10);
+                    for (const PhysicsIssue& i : is) printf("HEALTH   [%d] %s%c", (int)i.kind, i.text.c_str(), 10);
+                }
                 if (f0 && w.simulating() && w.simTime() > 1.0 && !r->ctrl.count("lift")) {
                     r->ctrl["lift"] = 0.15f;
                 } else if (f0 && w.simulating() && w.simTime() > 3.0 && info && cube) {

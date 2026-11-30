@@ -155,6 +155,8 @@ struct App {
     bool showStats = true;
     bool showGizmo = true;
     bool showCollision = false;  // collision shapes of every object and robot drawn as outlines
+    bool showContacts = false;   // contact points and force arrows while simulating
+    bool showHealth = true;      // plain-words physics warnings in the viewport while simulating
     bool showHelp = false;
     float frameTimes[240] = {};
     int frameTimeIndex = 0;

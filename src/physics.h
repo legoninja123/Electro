@@ -155,6 +155,11 @@ struct RobotActuator {
     bool limited = false;
     float lo = -1.0f, hi = 1.0f;  // control range
     float kp = 0.0f, kv = 0.0f;   // servo gains (position: kp, kv; velocity: kv)
+    bool forceLimited = false;    // the model caps its force (forcerange)
+    float forceLo = 0.0f, forceHi = 0.0f;
+    float gear = 1.0f;
+    // The most force / torque it can give (0: no limit known): forcerange, else a torque motor's control range x gear.
+    float maxForce() const;
 };
 struct RobotSensor {
     std::string name;
@@ -188,6 +193,23 @@ struct RobotVisual {
     float roughness = 0.5f, metallic = 0.0f;
     int texture = -1;            // MuJoCo 2D base-color texture (meshes with texture coordinates only), -1 = none
     uint64_t textureKey = 0;     // identifies it across model recompiles (file + texture name)
+};
+
+// ---- what the physics is doing (debug views, health warnings)
+struct ContactInfo {
+    glm::vec3 pos{0.0f}, normal{0.0f, 0.0f, 1.0f};  // normal: from A towards B
+    float force = 0.0f;     // pressing force (N)
+    float friction = 0.0f;  // sideways (friction) force (N)
+    float depth = 0.0f;     // overlap (m)
+    float slip = 0.0f;      // sliding speed at the contact (m/s)
+    int geomA = -1, geomB = -1, bodyA = -1, bodyB = -1;
+    uint32_t objectA = 0, objectB = 0, robotA = 0, robotB = 0;  // ours (0: floor / scene / other)
+};
+struct PhysicsIssue {
+    enum Kind { Overlap, Slipping, JointLimit, ServoBlocked, ForceLimit, Unstable };
+    Kind kind = Overlap;
+    std::string text;     // in plain words
+    uint32_t object = 0, robot = 0;  // what to select
 };
 
 struct RayHit {
@@ -310,6 +332,11 @@ public:
     uint64_t modelGeneration() const { return generation_; }
     const std::vector<RobotVisual>& robotVisuals() const { return robotVisuals_; }
     bool geomPose(int geom, glm::mat4& m) const;
+    // ---- contacts and health (while simulating; between frames)
+    void contacts(std::vector<ContactInfo>& out) const;
+    void health(std::vector<PhysicsIssue>& out) const;
+    std::string geomLabel(int geom) const;               // "Box.003", "Braccio: gripper_movable", "the floor", "the scene"
+    bool jointLimitActive(const RobotJoint& j) const;    // the joint is pressed against its limit right now
     // Collision shapes (debug view): the geoms that collide (not the ground plane or the walker), and one geom's
     // outline as line segments (pairs of points) in its own frame (place it with geomPose). Meshes: the convex hull
     // MuJoCo collides with, only its sharp edges.

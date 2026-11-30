@@ -687,6 +687,24 @@ Caches that depend on scene changes:
   core count); results cached in `%TEMP%lender_rt_urdf\collision` (key: path, size, time, params). Braccio: 8 parts
   in ~0.2 s (CoACD needed 14-90 s per part), 34 pieces, 100% of the surface covered, 20-80% less volume than one hull
   per part, 0.16 ms physics a frame. Benchmark: `tools/tests/decomp_bench.cpp` (build line in the file).
+- **Seeing what physics does (2026-11-29):**
+  - *Contacts* (left toolbar under the collision toggle, View > Contacts and forces): `PhysicsWorld::contacts` lists
+    every contact (point, normal, pressing and friction force from `mj_contactForce`, overlap, sliding speed from
+    both bodies' point velocities, and which objects / robots touch); `contactOverlay` draws a dot and an arrow along
+    the push on what a robot touches (length 1.1 cm x cbrt(N)), newtons on robot contacts; orange robot, blue
+    others, red overlaps > 6 mm.
+  - *Physics warnings* (`PhysicsWorld::health`, `healthPanel`, bottom left of the viewport while simulating, View >
+    Physics warnings): plain-words issues with what to select: parts sinking into each other (> 6 mm), a held object
+    slipping (>= 2 robot contacts, not resting on anything, sliding > 2 cm/s), a joint forced against its limit
+    (active limit constraint, not where its servo was sent), a servo that cannot reach its target (> 5 deg / 8 mm off,
+    not moving, nothing touching below its parent: grips are not faults), a motor at its maximum force, instability
+    (MuJoCo's bad-acceleration reset, or a body faster than 60 m/s). Events show at once and stay 4 s; states need
+    0.3 s and stay 1.5 s. Policy-driven robots are skipped for motor warnings.
+  - *Joint loads* card (Robots page while simulating): each motor's force / torque now against `RobotActuator::
+    maxForce()` (forcerange, or a torque motor's control range x gear; Electro's own servos have none), red at the
+    maximum, orange when its joint is on a limit (`jointLimitActive`).
+  - Test: `--phys-script grip` prints `HEALTH` lines during the lift (`BRT_GRIP_MASS=5`: slipping;
+    `BRT_GRIP_VIEW=1`: contacts on; `BRT_GRIP_STOP_AT=<s>`: pause there for a capture).
 - **Frame rate while simulating:** measured with the user's Blender scene (8078 static colliders) + the Braccio:
   44 fps editing, 47 fps simulating; physics ~0.7 ms a frame on its worker; the lighting pass of that scene
   (14-17 ms) sets the frame rate. Ultra performance / Physics as fast as possible redraws at `renderHz` (30) on
