@@ -1129,6 +1129,12 @@ void graspSettings(App& app) {
     helpMarker("How fast position servos move to a new command: 1x = 2 rad/s (115 deg/s) on hinges, 0.3 m/s on slides. "
                "Real servos have a top speed; jumping instantly throws the arm and tears held objects out of the grip. "
                "0 = instant (the old behaviour). Trained policies are not affected.");
+    const char* detail[] = {"Single hull", "Fast", "Balanced", "Detailed"};
+    changed |= ui::Combo("Collision shapes", &ps.collisionDetail, detail, 4);
+    helpMarker("How imported robots' (URDF) parts collide. Single hull: one convex shape per part, which fills every gap "
+               "(a gripper jaw, a hook). Fast / Balanced / Detailed: each part is split into a few convex pieces that "
+               "follow its shape, computed once per robot and cached (a part takes ~10-200 ms). Turn on the collision "
+               "view (left toolbar) to see them.");
     ImGui::TextDisabled("Imported robots without motors get servos sized for their load;\nthe last joint of a chain (a finger) squeezes ~15 N.");
     if (changed) app.physics.changed();
 }

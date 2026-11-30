@@ -856,6 +856,7 @@ void PhysicsWorld::requestCompile(bool fresh) {
     I.jobKey = structureKey(withWalker);
     I.jobSpawn = walkerSpawn_;
     auto pieces = settings.sceneCollision ? scenePieces_ : nullptr;
+    urdf::setCollisionDetail(settings.collisionDetail);
     I.jobRobots.clear();
     for (const RobotDesc& rd : robots_)
         I.jobRobots.push_back({rd.id, rd.path, rd.position, rd.yaw, settings.gripAssist, std::clamp(settings.noslipIterations, 0, 50)});
@@ -1109,6 +1110,7 @@ uint64_t PhysicsWorld::structureKey(bool withWalker) const {
     mix(&settings.sleep, sizeof(bool));
     mix(&settings.gripAssist, sizeof(bool));
     mix(&settings.noslipIterations, sizeof(int));
+    mix(&settings.collisionDetail, sizeof(int));
     mix(&sceneVersion_, sizeof(sceneVersion_));
     if (withWalker) {
         mix(&walkerSpawn_, 12);
@@ -1702,6 +1704,7 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
     // Load and compile it alone now, to report errors right away (the real load happens with the model compile).
     std::string err;
     std::unordered_map<std::string, float> startPose;
+    urdf::setCollisionDetail(settings.collisionDetail);
     mjSpec* s = loadRobotSpec(path, err, warnings, &startPose);
     float lift = 0.0f;  // raise so nothing starts below the floor (e.g. a URDF base plate under the file's origin)
     if (s) {

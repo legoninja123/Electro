@@ -18,5 +18,8 @@ bool isUrdf(const std::string& path);   // .urdf (any case)
 bool isXacro(const std::string& path);  // a ROS xacro template: expanded with tools/xacro_expand.py (project .venv)
 // Returns the path of the fixed copy, or "" (err set). warnings: things dropped or guessed, for the user.
 std::string prepare(const std::string& path, std::string& warnings, std::string& err);
+// Collision meshes are split into optimized convex pieces (convex_decomp.h) at this detail: 0 off (MuJoCo takes one
+// hull of each mesh), 1 fast, 2 balanced (default), 3 detailed. Set by the physics world from its settings.
+void setCollisionDetail(int detail);
 
 }  // namespace urdf

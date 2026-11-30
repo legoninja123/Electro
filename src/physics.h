@@ -108,6 +108,9 @@ struct PhysicsSettings {
     // slides) instead of jumping: a step command no longer throws the arm (and tears a held object out of the
     // grip). 0 = instant.
     float servoSpeed = 1.0f;
+    // Collision shapes of imported URDF robots: 0 one convex hull per mesh, 1 fast, 2 balanced, 3 detailed
+    // (optimized convex pieces that follow each part's shape, see convex_decomp.h).
+    int collisionDetail = 2;
     bool sleep = true;            // bodies at rest stop costing solver time
     bool maxSpeed = false;
     float renderHz = 30.0f;

@@ -1,5 +1,7 @@
 #include "urdf_fix.h"
 
+#include "convex_decomp.h"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -9,7 +11,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <future>
+#include <thread>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -239,6 +244,9 @@ std::map<std::string, Converted> convertDae(const std::vector<std::string>& file
 bool isUrdf(const std::string& path) { return endsWith(lower(path), ".urdf"); }
 bool isXacro(const std::string& path) { return endsWith(lower(path), ".xacro"); }
 
+std::atomic<int> g_collisionDetail{2};
+void setCollisionDetail(int detail) { g_collisionDetail = std::clamp(detail, 0, 3); }
+
 std::string prepare(const std::string& path, std::string& warnings, std::string& err) {
     if (!fs::exists(path)) {
         err = "cannot open " + path;
@@ -393,6 +401,59 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
     }
     out += s.substr(pos);
     s.swap(out);
+
+    // ---- collision meshes -> optimized convex pieces (all parts in parallel; cached per mesh file and detail)
+    if (int detail = g_collisionDetail.load(); detail > 0) {
+        std::vector<std::string> files;
+        size_t cp = 0, cb, ce;
+        bool csc;
+        while (nextElement(s, "collision", cp, cb, ce, csc)) {
+            std::string mesh = meshOf(s.substr(cb, ce - cb));
+            cp = ce;
+            std::string f = mesh.empty() ? "" : attr(mesh, "filename");
+            if (!f.empty() && (ext(f) == ".stl" || ext(f) == ".obj") && std::find(files.begin(), files.end(), f) == files.end())
+                files.push_back(f);
+        }
+        std::map<std::string, std::vector<std::string>> pieces;
+        cdecomp::Params prm = cdecomp::preset(detail);
+        std::string dir = (cacheDir() / "collision").string();
+        size_t threads = std::max(1u, std::thread::hardware_concurrency());
+        for (size_t i = 0; i < files.size(); i += threads) {
+            std::vector<std::future<std::vector<std::string>>> jobs;
+            for (size_t k = i; k < std::min(files.size(), i + threads); k++)
+                jobs.push_back(std::async(std::launch::async, [&, k] {
+                    std::string e;
+                    return cdecomp::decomposeFile(files[k], prm, dir, e);
+                }));
+            for (size_t k = i; k < std::min(files.size(), i + threads); k++) pieces[files[k]] = jobs[k - i].get();
+        }
+        int split = 0, total = 0;
+        std::string rebuilt;
+        size_t pos2 = 0;
+        cp = 0;
+        while (nextElement(s, "collision", cp, cb, ce, csc)) {
+            std::string blk = s.substr(cb, ce - cb), mesh = meshOf(blk);
+            cp = ce;
+            std::string f = mesh.empty() ? "" : attr(mesh, "filename");
+            auto it = f.empty() ? pieces.end() : pieces.find(f);
+            if (it == pieces.end() || it->second.empty()) continue;
+            size_t ob, oe;
+            bool osc;
+            std::string origin = nextElement(blk, "origin", 0, ob, oe, osc) ? blk.substr(ob, oe - ob) : "";
+            std::string scale = attr(mesh, "scale"), rep;
+            for (const std::string& piece : it->second)
+                rep += "<collision>" + origin + "<geometry><mesh filename=\"" + piece + "\"" +
+                       (scale.empty() ? "" : " scale=\"" + scale + "\"") + "/></geometry></collision>\n";
+            rebuilt += s.substr(pos2, cb - pos2) + rep;
+            pos2 = ce;
+            split++, total += (int)it->second.size();
+        }
+        if (split) {
+            rebuilt += s.substr(pos2);
+            s.swap(rebuilt);
+            warnings += std::to_string(split) + " collision mesh(es) split into " + std::to_string(total) + " convex pieces. ";
+        }
+    }
 
     // ---- compiler options right after <robot ...>
     size_t rb, re;

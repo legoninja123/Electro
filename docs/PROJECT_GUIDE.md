@@ -84,6 +84,8 @@ src/
   settings.*          settings registry (--set, ini persistence, presets, performanceSettings())
   gui.*               ImGui theme, ui:: widgets, dock layout, Outliner, Properties panel (tabs, pop-out pages),
                       Training Curves, toolbar, Edit menu, overlays
+  convex_decomp.*     optimized collision shapes: voxel-based approximate convex decomposition, exact integer
+                      quickhull, OBJ cache (URDF import); no MuJoCo, no Python
   editor.*            undo / redo (automatic scene snapshots), multi-selection, copy / paste, hide, snapping,
                       group moves
   test_scene.cpp      procedural rock benchmark scene
@@ -671,6 +673,20 @@ Caches that depend on scene changes:
   - Test: `--no-test-scene --robot tools/tests/grip_test.urdf --phys-script grip --capture-frames 2400` (a gripper
     with a mimic finger lifts a 5 cm cube 15 cm; `BRT_GRIP_OFF=1`, `BRT_GRIP_SPHERE=1`, `BRT_GRIP_MASS=1.0`). Results:
     before: dropped; now held with 0-1 mm slip with grip assist (0.2 kg cube, 0.5 kg ball, 1 kg cube).
+- **Optimized collision shapes for imported robots (2026-11-29, `convex_decomp.*`):** `urdf::prepare` splits every
+  STL / OBJ collision mesh (the file's own, or the copies made from visuals) into convex pieces that follow the part's
+  shape, then writes one `<collision>` per piece (same origin and scale). Algorithm (V-HACD-like, our own code): solid
+  voxelization (dense triangle samples + flood fill from a 1.5-voxel padding), split the most concave piece by the
+  best of up to 36 axis-aligned planes (concavity = hull volume of the boundary voxel centres minus the voxel volume),
+  until every piece is under the concavity limit or the piece budget is used; each piece's hull comes from the real
+  surface samples in it plus points on its cut faces, reduced by a progressive hull (axis extremes, then the point that
+  sticks out farthest) to the point budget. Hulls: exact quickhull on integers (`cdecomp::quickhull`, coordinates
+  quantized to 2^18). Presets (`PhysicsSettings::collisionDetail`, "Collision shapes" in the Robot grasping card,
+  saved as `coll`): 0 single hull, 1 fast (32 voxels, 8 pieces, 24 points), 2 balanced (48, 16, 32), 3 detailed
+  (72, 32, 48). A one-piece result keeps the original mesh. Parts run in parallel (one thread each, batches of the
+  core count); results cached in `%TEMP%lender_rt_urdf\collision` (key: path, size, time, params). Braccio: 8 parts
+  in ~0.2 s (CoACD needed 14-90 s per part), 34 pieces, 100% of the surface covered, 20-80% less volume than one hull
+  per part, 0.16 ms physics a frame. Benchmark: `tools/tests/decomp_bench.cpp` (build line in the file).
 - **Frame rate while simulating:** measured with the user's Blender scene (8078 static colliders) + the Braccio:
   44 fps editing, 47 fps simulating; physics ~0.7 ms a frame on its worker; the lighting pass of that scene
   (14-17 ms) sets the frame rate. Ultra performance / Physics as fast as possible redraws at `renderHz` (30) on
