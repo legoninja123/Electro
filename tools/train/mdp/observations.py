@@ -64,3 +64,16 @@ def base_height(env):
 def feet_contact(env, part: str = "feet", against: str = "ground"):
     """1 for each shape of a part touching another part (default: the feet touching the ground), else 0."""
     return (env.contacts(part, against) > 0).astype(np.float64)
+
+
+@register("observation")
+def body_position(env, body):
+    """Where a body (or a part's first body, e.g. the profile's "hand") is, in the base's frame (m)."""
+    return env.to_base_frame(env.body_pos(body))
+
+
+@register("observation")
+def object_position(env, object):
+    """Where an object's centre is, in the base's frame (m)."""
+    env.object(object)
+    return env.to_base_frame(env.body_pos(object))

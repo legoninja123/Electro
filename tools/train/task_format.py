@@ -13,6 +13,10 @@ Format 2 (the building-block format; see docs/PROJECT_GUIDE.md "Training tasks")
     rewards       {key: {"type": ..., "weight": w, settings}}        mdp/rewards.py
     terminations  {key: {...}}                          mdp/terminations.py
     events        {"model_variants": n, key: {...}}     mdp/events.py
+    objects       {name: {"shape": ..., ...}}           mdp/objects.py
+    curriculum    {key: {"setting": ..., ...}}          mdp/curriculum.py
+    code          ["my_terms.py", ...]: the task's own blocks (next to the task file)
+    learning      the network and PPO settings (LEARNING below; the rest are rsl_rl's defaults in train.py)
 
 "type" defaults to the key. Format-1 files (the first go2_walk layout) are upgraded on load to the same task.
 """
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 
 FORMAT = 2
@@ -27,7 +32,58 @@ FORMAT = 2
 
 def load_task(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
-        return upgrade(json.load(f))
+        task = upgrade(json.load(f))
+    task["_dir"] = os.path.dirname(os.path.abspath(path))  # (where its code files are; never saved)
+    return task
+
+
+# "learning": the task's network and PPO settings -> rsl_rl's (train.py's TRAIN_CFG keys)
+LEARNING = {
+    "actor": "actor hidden layer sizes, e.g. [512, 256, 128]",
+    "critic": "critic hidden layer sizes",
+    "activation": "elu, relu or tanh (both networks)",
+    "init_std": "starting spread of the actions (exploration)",
+    "learning_rate": "Adam's step size (adapted to keep KL near desired_kl)",
+    "desired_kl": "target policy change per update",
+    "epochs": "passes over each batch",
+    "mini_batches": "batches each pass is split into",
+    "steps_per_env": "control steps each robot collects per iteration",
+    "entropy": "bonus for keeping actions varied",
+    "gamma": "discount: how far ahead rewards count",
+    "lam": "GAE lambda",
+    "clip": "PPO's clip range",
+    "max_grad_norm": "gradient clipping",
+    "envs": "robots training at once (the engine's slider overrides it)",
+}
+ACTIVATIONS = ("elu", "relu", "tanh")
+
+
+def train_cfg(task: dict, base: dict) -> dict:
+    """rsl_rl's settings: base (train.py's defaults) with the task's "learning" section applied."""
+    cfg = copy.deepcopy(base)
+    lr = {k: v for k, v in task.get("learning", {}).items() if k != "comment"}
+    bad = set(lr) - set(LEARNING)
+    if bad:
+        raise ValueError(f"learning: unknown setting {', '.join(sorted(bad))} (it takes: {', '.join(LEARNING)})")
+    if "activation" in lr and lr["activation"] not in ACTIVATIONS:
+        raise ValueError(f"learning: activation must be one of {', '.join(ACTIVATIONS)}")
+    a, c, alg = cfg["actor"], cfg["critic"], cfg["algorithm"]
+    for k, (d, key) in {"actor": (a, "hidden_dims"), "critic": (c, "hidden_dims")}.items():
+        if k in lr:
+            d[key] = [int(x) for x in lr[k]]
+    if "activation" in lr:
+        a["activation"] = c["activation"] = lr["activation"]
+    if "init_std" in lr:
+        a["distribution_cfg"]["init_std"] = float(lr["init_std"])
+    names = {"learning_rate": "learning_rate", "desired_kl": "desired_kl", "epochs": "num_learning_epochs",
+             "mini_batches": "num_mini_batches", "entropy": "entropy_coef", "gamma": "gamma", "lam": "lam",
+             "clip": "clip_param", "max_grad_norm": "max_grad_norm"}
+    for k, rk in names.items():
+        if k in lr:
+            alg[rk] = int(lr[k]) if rk in ("num_learning_epochs", "num_mini_batches") else float(lr[k])
+    if "steps_per_env" in lr:
+        cfg["num_steps_per_env"] = int(lr["steps_per_env"])
+    return cfg
 
 
 def upgrade(task: dict) -> dict:

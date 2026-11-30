@@ -37,6 +37,8 @@ def main():
     mean = sd["obs_normalizer._mean"].double().numpy().reshape(-1)
     den = sd["obs_normalizer._std"].double().numpy().reshape(-1) + EPS
     layers = actor_layers(sd)
+    cfg_path = os.path.join(run_dir, "train_cfg.json")
+    activation = json.load(open(cfg_path, encoding="utf-8")).get("actor", {}).get("activation", "elu") if os.path.exists(cfg_path) else "elu"
     layout = env.obs_layout("policy")
     terms = [o["term"] for o in layout]
     sizes = [o["size"] for o in layout]
@@ -67,7 +69,7 @@ def main():
         py = np.concatenate([values[t] * scales[t] for t in terms])
         for t, a, n in zip(terms, starts, sizes):
             worst[t] = max(worst[t], float(np.max(np.abs(py[a:a + n] - eng[a:a + n]))))
-        act = run_actor(py, mean, den, layers)
+        act = run_actor(py, mean, den, layers, activation)
         worst_act = max(worst_act, float(np.max(np.abs(act - np.asarray(s["action"])))))
     env.close()
     print(f"{len(probe['samples'])} samples from {path}")

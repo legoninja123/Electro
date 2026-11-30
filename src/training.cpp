@@ -242,11 +242,15 @@ bool Training::loadTask(int index, std::string& err) {
         if (d.contains("observations") && d["observations"].is_object())
             for (auto& [g, v] : d["observations"].items()) nobs += v.is_object() ? countTerms(d["observations"], g.c_str()) : 0;
         int na = countTerms(d, "actions"), nc = countTerms(d, "commands");
-        char b[200];
-        snprintf(b, sizeof(b), "%d observations, %d action group%s, %d command%s, %d rewards, %d end conditions, %d events",
-                 nobs, na, na == 1 ? "" : "s", nc, nc == 1 ? "" : "s", countTerms(d, "rewards"), countTerms(d, "terminations"),
-                 countTerms(d, "events"));
+        char b[300];
+        int n = snprintf(b, sizeof(b), "%d observations, %d action group%s, %d command%s, %d rewards, %d end conditions, %d events",
+                         nobs, na, na == 1 ? "" : "s", nc, nc == 1 ? "" : "s", countTerms(d, "rewards"),
+                         countTerms(d, "terminations"), countTerms(d, "events"));
+        if (int no = countTerms(d, "objects")) n += snprintf(b + n, sizeof(b) - n, ", %d object%s", no, no == 1 ? "" : "s");
+        if (int nk = countTerms(d, "curriculum")) n += snprintf(b + n, sizeof(b) - n, ", %d curriculum step%s", nk, nk == 1 ? "" : "s");
+        if (d.contains("code") && !d["code"].empty()) n += snprintf(b + n, sizeof(b) - n, ", its own code");
         t.blocks = b;
+        if (d.contains("learning") && d["learning"].is_object()) t.learningEnvs = (int)jf(d["learning"], "envs", 0.0f);
     }
     if (t.format < 2 && d.contains("control")) {
         const json& c = d["control"];
@@ -282,6 +286,7 @@ bool Training::loadTask(int index, std::string& err) {
     }
     impl_->doc = std::move(d);
     task = std::move(t);
+    if (task.learningEnvs > 0) envs = task.learningEnvs;  // (the task's own robot count; the slider still changes it)
     taskIndex = index;
     taskDirty = false;
     return true;
@@ -430,6 +435,7 @@ bool Training::start(App& app, std::string& err) {
     removeViewRobots(app);
     stats_.clear();
     terms_.clear();
+    curriculum_.clear();
     logTail_.clear();
     runDir_.clear();
     // The live view stands where the view centre is, on the ground.
@@ -631,11 +637,14 @@ void Training::handleLine(App& app, const std::string& line) {
             else if (k == "speed_err") s.speedErr = (float)x;
             else if (k == "turn_err") s.turnErr = (float)x;
             else if (k == "falls") s.falls = (float)x;
+            else if (k == "success") s.success = (float)x;
             else if (k.rfind("term:", 0) == 0) terms_[k.substr(5)] = (float)x;
+            else if (k.rfind("curr:", 0) == 0) curriculum_[k.substr(5)] = (float)x;
         }
         if (!s.hasEpisodes && !stats_.empty()) {  // (no episode ended in this iteration: keep the last values)
             s.eplen = stats_.back().eplen;
             s.falls = stats_.back().falls;
+            s.success = stats_.back().success;
         }
         stats_.push_back(s);
         if (stats_.size() > 20000) stats_.erase(stats_.begin(), stats_.begin() + 10000);

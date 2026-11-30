@@ -26,7 +26,7 @@ struct Policy {
     std::vector<float> obsScale, obsMean, obsDen;  // network input = (value * scale - mean) / den
     struct Layer {
         int in = 0, out = 0;
-        bool elu = false;
+        int act = 0;  // after the layer: 0 none (last layer), 1 ELU, 2 ReLU, 3 tanh
         std::vector<float> w, b;  // w: out x in, row major
     };
     std::vector<Layer> layers;

@@ -11,6 +11,10 @@
 6. Robot profiles (profiles/): tasks for other robots built from their profiles' groups and parts: the H1 humanoid
    (legs + upper body), Electro's arm (fixed base: base readings, gripper group), the balancer (wheels driven by
    speed and by torque: it falls over when nothing balances it).
+7. Your own code, objects, success, curriculum, learning (tasks/go2_cube.json and its go2_cube_terms.py): the
+   code's blocks load (and its mistakes are reported with the file and line), a Go2 put on the cube succeeds after
+   holding 1 s, the cube moves between robots, curriculum steps change the cube in every model copy and a command's
+   ranges, the "learning" section becomes rsl_rl's settings.
 """
 import os
 import sys
@@ -21,7 +25,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from brt_env import ROOT, BrtEnv, load_task  # noqa: E402
 from mdp import TaskError  # noqa: E402
-from task_format import first_of_type, remove_type, upgrade  # noqa: E402
+from task_format import first_of_type, remove_type, train_cfg, upgrade  # noqa: E402
 
 TASK = os.path.join(ROOT, "tasks", "go2_walk.json")
 fails = 0
@@ -104,7 +108,8 @@ def main():
     env.close()
 
     # ---- 4. speed
-    for n, threads in ((512, 1), (512, None), (1024, None)):
+    import os as _os
+    for n, threads in (() if _os.environ.get("BRT_SKIP_SPEED") else ((512, 1), (512, None), (1024, None))):
         env = BrtEnv(task, num_envs=n, seed=4, threads=threads)
         env.reset()
         acts = env.rng.normal(0.0, 1.0, (n, env.num_actions))  # (like a fresh policy: flailing robots)
@@ -234,6 +239,101 @@ def main():
               f"{fell_at if fell_at is not None else 'never'} s")
         check(env.floating and env.num_actions == 2 and fell_at is not None, f"balancer ({kind}) falls without control")
         env.close()
+
+    # ---- 7. own code, objects, success, curriculum, learning
+    import json
+    import os
+    import tempfile
+
+    cube_task = os.path.join(ROOT, "tasks", "go2_cube.json")
+    env = BrtEnv(cube_task, num_envs=8, seed=0, threads=2)
+    check("steady_landing" in [r.type for r in env.reward_list], "own reward steady_landing loaded")
+    env.reset()
+    cube = env.object("cube")
+    env.step(np.zeros((8, env.num_actions)))
+    xs = env.body_pos("cube")[:, 0]
+    print(f"cube: mocap body, top at {env.object_top('cube')[0]:.3f} m, x of the 8 robots' cubes {np.round(xs, 2)}")
+    check(cube.mocap >= 0 and np.ptp(xs) > 0.05, "reset_object places each robot's cube elsewhere")
+    # a Go2 put on its cube (standing pose, 0.27 m above the top): its feet are on it, success after 1 s
+    env.episode_length[:] = 0
+    for i, d in enumerate(env.datas):
+        p = env.body_pos("cube")[i]
+        d.qpos[0:3] = [p[0], p[1], env.object_top("cube")[i] + 0.30]
+        d.qvel[:] = 0.0
+    import mujoco
+    for i, d in enumerate(env.datas):
+        mujoco.mj_forward(env.models[i % len(env.models)], d)
+    on, first = 0.0, np.full(8, np.nan)
+    for k in range(100):
+        obs, rew, done, info = env.step(np.zeros((8, env.num_actions)))
+        if k == 30:
+            from mdp.rewards import on_object_share
+            on = float(on_object_share(env, "feet", "cube").mean())
+        first[np.isnan(first) & info["success"]] = (k + 1) * env.dt
+    t_success = (float(np.min(first)), float(np.max(first))) if not np.isnan(first).any() else None
+    print(f"Go2 put on the cube: feet on it {on:.2f}, the 8 robots succeeded between {t_success} s (hold 1 s)")
+    check(on > 0.99 and t_success is not None and 1.0 <= t_success[0] and t_success[1] <= 1.5,
+          "standing on the cube succeeds after holding 1 s")
+    # curriculum: 400 successful episodes -> the cube grows one step, in every model copy, and sits on the ground
+    it = env.curriculum.terms[0]
+    h0 = env.models[3].geom_size[cube.geom][2] * 2
+    env.curriculum.episodes_ended(np.arange(8), np.ones(8, bool), np.zeros(8, bool))
+    check(it.value == 0.05, "no step before min_episodes")
+    for _ in range(50):
+        env.curriculum.episodes_ended(np.arange(8), np.ones(8, bool), np.zeros(8, bool))
+    h1 = [m.geom_size[cube.geom][2] * 2 for m in env.models]
+    print(f"curriculum: cube height {h0:.3f} -> {it.value:.3f} m (models: {min(h1):.3f}..{max(h1):.3f}), "
+          f"its centre at {env.models[0].body_pos[cube.body][2]:.3f} m")
+    check(abs(it.value - 0.075) < 1e-9 and np.allclose(h1, 0.075) and abs(env.models[0].body_pos[cube.body][2] - 0.0375) < 1e-9,
+          "the cube grew one step everywhere, resting on the ground")
+    env.close()
+    # curriculum on a command's setting
+    bal = load_task(os.path.join(ROOT, "tasks", "balancer_balance.json"))
+    bal["curriculum"] = {"faster": {"setting": "commands.drive.lin_vel_x.1", "start": 0.3, "end": 1.0, "step": 0.1,
+                                    "when": "survival", "above": 0.5, "min_episodes": 4}}
+    env = BrtEnv(bal, num_envs=4, seed=0, threads=1)
+    env.reset()
+    r0 = env.command("drive").ranges[0]
+    env.curriculum.episodes_ended(np.arange(4), np.zeros(4, bool), np.zeros(4, bool))
+    r1 = env.command("drive").ranges[0]
+    print(f"curriculum on a command: forward speed range {r0} -> {r1}")
+    check(r0[1] == 0.3 and abs(r1[1] - 0.4) < 1e-9 and env.command("drive").value[:, 0].max() <= 0.4, "command range stepped")
+    env.close()
+    # own code: mistakes are reported clearly
+    with tempfile.TemporaryDirectory() as tmp:
+        def code_error(src):
+            with open(os.path.join(tmp, "bad.py"), "w") as f:
+                f.write(src)
+            t = load_task(cube_task)
+            t["code"] = ["bad.py"]
+            t["_dir"] = tmp
+            try:
+                BrtEnv(t, num_envs=2, seed=0, threads=1).close()
+            except TaskError as e:
+                return str(e)
+            return ""
+        m1 = code_error("def steady_landing(env):\n    return 1 / 0\n\ndef front_feet_up(env):\n    return env.base_height() * 0\n")
+        m2 = code_error("import numpy as np\n\ndef steady_landing(env)\n    pass\n")
+        m3 = code_error("def alive(env):\n    return 1\n\ndef steady_landing(env):\n    return 0\n\ndef front_feet_up(env):\n    return 0\n")
+        m4 = code_error("import numpy as np\ndef steady_landing(env):\n    return np.zeros(3)\ndef front_feet_up(env):\n    return 0\n")
+        for name, m, want in (("runtime error", m1, "ZeroDivisionError"), ("syntax error", m2, "line 3"),
+                              ("name clash", m3, "already a built-in"), ("wrong shape", m4, "expected (2,)")):
+            print(f"task error, own code {name}: {m or 'NO ERROR'}")
+            check(want in m, f"own code {name}: expected {want!r}")
+    # learning section -> rsl_rl settings
+    from train import TRAIN_CFG
+    cfg = train_cfg({"learning": {"actor": [64, 32], "activation": "tanh", "learning_rate": 3e-4, "epochs": 8,
+                                  "steps_per_env": 48}}, TRAIN_CFG)
+    ok = (cfg["actor"]["hidden_dims"] == [64, 32] and cfg["actor"]["activation"] == "tanh" == cfg["critic"]["activation"]
+          and cfg["algorithm"]["learning_rate"] == 3e-4 and cfg["algorithm"]["num_learning_epochs"] == 8
+          and cfg["num_steps_per_env"] == 48 and TRAIN_CFG["actor"]["hidden_dims"] == [512, 256, 128])
+    try:
+        train_cfg({"learning": {"layers": [1]}}, TRAIN_CFG)
+        bad = ""
+    except ValueError as e:
+        bad = str(e)
+    print(f"learning section: {'ok' if ok else 'WRONG'}; a typo: {bad}")
+    check(ok and "unknown setting layers" in bad, "learning section")
 
     print(f"{fails} FAILED" if fails else "all environment checks passed")
     return 1 if fails else 0

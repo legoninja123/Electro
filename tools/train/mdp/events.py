@@ -79,3 +79,15 @@ class push:
 
     def reset(self, ids):
         self.timer[ids] = self.env.rng.uniform(*self.interval, len(ids))
+
+
+@register("event", mode="reset")
+def reset_object(env, ids, object, x=(0.0, 0.0), y=(0.0, 0.0), yaw=(0.0, 0.0)):
+    """Places an object at its task position plus uniform offsets (m) and a turn (degrees) at each episode start."""
+    o = env.object(object)
+    for i in ids:
+        p = o.pos + np.array([env.rng.uniform(*x), env.rng.uniform(*y), 0.0])
+        a = np.radians(env.rng.uniform(*yaw))
+        q = np.array([np.cos(a / 2), 0.0, 0.0, np.sin(a / 2)])
+        q = np.array([q[0] * o.quat[0] - q[3] * o.quat[3], 0.0, 0.0, q[0] * o.quat[3] + q[3] * o.quat[0]])
+        o.place(env.datas[i], p, q)

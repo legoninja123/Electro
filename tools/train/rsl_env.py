@@ -28,6 +28,7 @@ class RslEnv(VecEnv):
         self.device = device
         self.cfg = self.env.task
         self.has_critic = sum(self.env.obs_sizes.get("critic", [])) > 0
+        self.has_success = any(t.cfg.get("success") for t in self.env.termination_list)
         self._obs = self.env.reset()
         self.deadline = None  # time.time() value after which step() raises TimeUp
         self.stream: Stream | None = None
@@ -55,6 +56,8 @@ class RslEnv(VecEnv):
         self._w_rew = 0.0
         self._w_n = 0
         self._w_metrics = {}
+        self._w_success = []
+        self._w_curr = {}
         self._w_eplen = []
         self._w_falls = []
         self._w_terms = {}
@@ -77,6 +80,8 @@ class RslEnv(VecEnv):
             self._w_falls.append(float((info["fell"] & ~info["time_outs"]).sum()) / ended)
             for k, v in info["episode"].items():
                 self._w_terms.setdefault(k, []).append(v)
+            self._w_success.append(float(info["success"].sum()) / ended)
+        self._w_curr = info.get("curriculum", self._w_curr)
         if self._calls % self.steps_per_iteration == 0:
             el = time.time() - self._t0
             steps = self._calls * self.num_envs
@@ -85,6 +90,9 @@ class RslEnv(VecEnv):
             parts += [f"{k}={fmt(np.mean(v))}" for k, v in self._w_metrics.items()]  # (commands' metrics: speed_err...)
             if self._w_eplen:
                 parts += [f"eplen={fmt(np.mean(self._w_eplen))}", f"falls={fmt(np.mean(self._w_falls))}"]
+                if self.has_success:
+                    parts.append(f"success={fmt(np.mean(self._w_success))}")
+            parts += [f"curr:{k}={fmt(v)}" for k, v in self._w_curr.items()]
             parts += [f"term:{k}={fmt(np.mean(v))}" for k, v in self._w_terms.items()]
             s.send("STAT " + " ".join(parts))
             self._reset_window()
@@ -126,6 +134,10 @@ class RslEnv(VecEnv):
             log["/episode/length_s"] = info["episode_length_s"]
             ended = max(1, int(done.sum()))
             log["/episode/fall_fraction"] = float((info["fell"] & ~info["time_outs"]).sum()) / ended
+            if self.has_success:
+                log["/episode/success_fraction"] = float(info["success"].sum()) / ended
+            for k, v in info.get("curriculum", {}).items():
+                log[f"/curriculum/{k}"] = v
             for k, v in info["metrics"].items():
                 log[f"/metrics/{k}"] = v
             extras["log"] = log

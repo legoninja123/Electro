@@ -42,7 +42,10 @@ def main():
     e.episode_length[:] = 0
     from rsl_rl.runners import OnPolicyRunner
 
-    runner = OnPolicyRunner(env, env.train_cfg(json.loads(json.dumps(TRAIN_CFG))), log_dir=None, device=device)
+    cfg_path = os.path.join(run_dir, "train_cfg.json")  # (the network the run was trained with)
+    cfg = json.load(open(cfg_path, encoding="utf-8")) if os.path.exists(cfg_path) else json.loads(json.dumps(TRAIN_CFG))
+    cfg.pop("envs", None), cfg.pop("seed", None)
+    runner = OnPolicyRunner(env, env.train_cfg(cfg), log_dir=None, device=device)
     runner.load(ckpt)
     policy = runner.get_inference_policy(device)
 

@@ -20,7 +20,7 @@ void Policy::run(const float* obs, float* action) const {
             const float* w = L.w.data() + (size_t)o * L.in;
             float s = L.b[o];
             for (int i = 0; i < L.in; i++) s += w[i] * a[i];
-            b[o] = L.elu ? (s > 0.0f ? s : std::expm1(s)) : s;
+            b[o] = L.act == 1 ? (s > 0.0f ? s : std::expm1(s)) : L.act == 2 ? std::max(s, 0.0f) : L.act == 3 ? std::tanh(s) : s;
         }
         a.swap(b);
     }
@@ -100,7 +100,9 @@ std::shared_ptr<const Policy> load(const std::string& path, std::string& err) {
             Policy::Layer L;
             L.in = l.at("in");
             L.out = l.at("out");
-            L.elu = l.value("activation", "linear") == "elu";
+            std::string a = l.value("activation", "linear");
+            L.act = a == "elu" ? 1 : a == "relu" ? 2 : a == "tanh" ? 3 : 0;
+            if (L.act == 0 && a != "linear") throw std::runtime_error("unknown activation " + a);
             L.w = take("w" + std::to_string(k));
             L.b = take("b" + std::to_string(k));
             if ((int)L.w.size() != L.in * L.out || (int)L.b.size() != L.out) throw std::runtime_error("bad layer size");

@@ -1,0 +1,61 @@
+{
+  "format": 2,
+  "name": "balancer_balance",
+  "description": "Electro's two-wheel balancer stays upright and follows commanded forward and turning speeds, driving its wheels with torque.",
+  "robot": "robots/electro_balancer.xml",
+  "profile": "auto",
+
+  "control": {"dt": 0.01, "comment": "100 Hz: balancing needs quicker corrections than walking."},
+  "episode_s": 10.0,
+
+  "actions": {
+    "wheels": {"type": "joint_torque", "group": "wheels", "scale": 1.0, "clip": 3.0,
+               "comment": "Wheel torque (N m) = scale x action, limited to the motors' 2.5 N m."}
+  },
+
+  "commands": {
+    "drive": {"type": "base_velocity", "lin_vel_x": [-0.5, 0.8], "lin_vel_y": [0.0, 0.0], "ang_vel_z": [-1.5, 1.5],
+              "resample_s": 4.0, "zero_prob": 0.25, "min_speed": 0.05}
+  },
+
+  "observations": {
+    "policy": {
+      "projected_gravity": {"noise": 0.02},
+      "base_ang_vel": {"scale": 0.25, "noise": 0.05},
+      "joint_vel": {"scale": 0.05, "noise": 0.2, "comment": "Wheel speeds (rad/s): the robot's odometry."},
+      "command": {"scale": [2.0, 2.0, 0.5]},
+      "last_action": {}
+    },
+    "critic": {
+      "base_lin_vel": {"scale": 2.0},
+      "base_height": {}
+    }
+  },
+
+  "rewards": {
+    "alive": {"type": "alive", "weight": 1.0},
+    "track_lin_vel": {"type": "track_lin_vel_xy_exp", "weight": 1.5, "sigma": 0.1},
+    "track_ang_vel": {"type": "track_ang_vel_z_exp", "weight": 0.75, "sigma": 0.25},
+    "upright": {"type": "flat_orientation_l2", "weight": -2.0},
+    "torques": {"type": "joint_torques_l2", "weight": -0.01},
+    "action_rate": {"type": "action_rate_l2", "weight": -0.02},
+    "termination": {"type": "is_terminated", "weight": -50.0}
+  },
+
+  "terminations": {
+    "tilt": {"type": "bad_orientation", "max_deg": 40.0}
+  },
+
+  "events": {
+    "model_variants": 8,
+    "friction": {"type": "friction", "range": [0.6, 1.2]},
+    "body_mass": {"type": "add_mass", "body": "root", "range": [-0.3, 0.6]},
+    "nudge": {"type": "reset_base_velocity", "speed": 0.2},
+    "push": {"type": "push", "interval_s": [3.0, 6.0], "speed": 0.3}
+  },
+
+  "learning": {
+    "actor": [128, 128], "critic": [128, 128], "activation": "elu",
+    "learning_rate": 1e-3, "entropy": 0.005, "envs": 1024
+  }
+}

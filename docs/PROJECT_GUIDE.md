@@ -376,6 +376,53 @@ by the task's name patterns, joints by the action's pattern, the base by the fre
   engine knows (`export_policy.ENGINE_OBS`); export refuses others with a clear message for now.
 - Format 1 (the first go2_walk layout, runs before 2026-11-30) is upgraded on load (`task_format.upgrade`): same
   parts as its name rules, its `termination` reward weight / dt (format 1 added it once per step, not times dt).
+#### Your own code, objects, success, curriculum, learning (2026-11-30)
+
+- **Own blocks** (`"code": ["go2_cube_terms.py"]`, files next to the task; `mdp.load_code`): every public function or
+  class defined in them is a block usable by name in any section, like a built-in one (same signatures; an event
+  gives `"mode"` in the task or as an attribute). A name that is already a built-in block is refused. Errors name
+  the term, the file and the line: import errors (`bad.py: SyntaxError ... line 3`), errors when the term is first
+  run at load (`reward 'steady_landing': ZeroDivisionError: division by zero (bad.py line 2)`), wrong shapes. A run
+  keeps copies of its code files next to its task.json (train.py), so playback and export use the code it was
+  trained with.
+- **Objects** (`mdp/objects.py`): `"objects": {"cube": {"shape": "box", "size": [0.6, 0.6, 0.1], "pos": [0.8, 0],
+  "fixed": true}}`: box (full size), sphere / cylinder / capsule (radius, length), pos [x, y] resting on the ground
+  or [x, y, z], yaw (deg), fixed (a mocap body: placed per robot in the data) or mass (a free joint), friction,
+  color. Added to the training model before it compiles (the robot file's keyframes get their pose). Each object is
+  a part of its own name (`"against": "cube"`). Reading: `env.body_pos(name)`, `env.object_top(name)`,
+  `env.geom_pos(geoms)` (world positions gathered only for what terms asked for), `env.to_base_frame(p)`.
+- **Success**: a termination with `"success": true` ends the episode as a success (not a failure: `is_terminated`
+  does not count it; `info["success"]`, logged as `/episode/success_fraction`, streamed as `success=`, plotted in
+  the Training tab). `"hold_s": t` on any termination: its condition must hold t seconds in a row.
+- **Curriculum** (`mdp/curriculum.py`): `"curriculum": {"cube_height": {"setting": "objects.cube.size.2", "start": 0.05,
+  "end": 0.3, "step": 0.025, "when": "success", "above": 0.6, "min_episodes": 400}}`. setting: a dotted path into the
+  task (list indices as numbers). The value starts at start and steps towards end when the measure over the episodes
+  ended since the last check (at least min_episodes) is at least above: success, survival (did not fail),
+  episode_length (/ episode_s), reward:<key> (per second). Objects change size / place in every model copy (geom
+  size, bounds, start pose, keyframes); a term's setting rebuilds that term (a command draws new targets); reward
+  weights and hold_s are read live; startup events and actions cannot change. Values: `/curriculum/<key>`,
+  streamed as `curr:<key>=`, shown in the Training tab.
+- **Learning** (`task_format.train_cfg`): `"learning": {"actor": [128, 128], "critic": [128, 128], "activation":
+  "elu" | "relu" | "tanh", "init_std", "learning_rate", "desired_kl", "epochs", "mini_batches", "steps_per_env",
+  "entropy", "gamma", "lam", "clip", "max_grad_norm", "envs"}` over train.py's defaults (rsl_rl's legged-robot
+  settings); unknown keys are errors. The run's train_cfg.json is what play.py loads. `envs` is the default robot
+  count (train.py `--envs` and the engine's slider, which takes it when the task loads, win). ReLU and tanh
+  networks export and run in the engine too (`policy.cpp` Layer::act).
+- New blocks: observations body_position (a body or a part's first body, e.g. "hand", in the base frame),
+  object_position; command target_position (a point in the base frame, x / y / z ranges, metric pos_err for its
+  body); rewards position_tracking_exp / _l2, alive, joint_deviation_l1 (group), base_height_exp (above the ground
+  or an object's top), approach_object, on_object (share of a part's shapes standing on an object's top: touching
+  it and above its top - tolerance); terminations on_object (share), base_too_far; event reset_object (offsets and
+  turn per episode).
+- Tasks: `balancer_balance.json` (torque on the wheels, 100 Hz, alive + speed / turn tracking + upright),
+  `arm_reach.json` (fixed-base arm, target_position for the profile's hand), `go2_cube.json` + `go2_cube_terms.py`
+  (walk to a cube and climb on it: approach, front feet up, feet on cube, body over cube, own steady_landing reward;
+  success = 4 feet on top for 1 s; the cube grows 5 -> 30 cm by curriculum). Policies using objects or target
+  points train but do not export for the engine yet (step 4).
+- Tests: `test_env.py` section 7 (own code and its errors, cube per robot, a Go2 put on the cube succeeds after the
+  1 s hold, curriculum steps on the cube and on a command, learning settings). `BRT_SKIP_SPEED=1` skips the speed
+  section (e.g. while a training run uses the memory).
+
 #### Robot profiles (2026-11-30)
 
 What a robot is, for training, stored per robot file in `profiles/*.json` (found by its `"robot"` path, relative to

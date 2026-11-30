@@ -1,0 +1,49 @@
+{
+  "format": 2,
+  "name": "arm_reach",
+  "description": "Electro's arm (fixed to the floor) moves its hand to random points in front of it.",
+  "robot": "robots/electro_arm.xml",
+  "profile": "auto",
+
+  "control": {"dt": 0.02},
+  "episode_s": 6.0,
+
+  "actions": {
+    "arm": {"type": "joint_position", "group": "arm", "scale": 0.5, "kp": 40.0, "kd": 2.0,
+            "comment": "Joint-angle offsets around the default pose for the profile's arm joints (the gripper stays put)."}
+  },
+
+  "commands": {
+    "target": {"type": "target_position", "x": [0.15, 0.4], "y": [-0.3, 0.3], "z": [0.1, 0.45], "resample_s": 3.0,
+               "body": "hand", "comment": "A point in the base's frame (m); the profile's hand should reach it."}
+  },
+
+  "observations": {
+    "policy": {
+      "joint_pos": {"noise": 0.01},
+      "joint_vel": {"scale": 0.1, "noise": 0.05},
+      "command": {},
+      "last_action": {}
+    },
+    "critic": {
+      "hand": {"type": "body_position", "body": "hand"}
+    }
+  },
+
+  "rewards": {
+    "reach": {"type": "position_tracking_exp", "body": "hand", "sigma": 0.01, "weight": 2.0},
+    "distance": {"type": "position_tracking_l2", "body": "hand", "weight": -1.0},
+    "action_rate": {"type": "action_rate_l2", "weight": -0.02},
+    "joint_vel": {"type": "joint_acc_l2", "weight": -1e-6}
+  },
+
+  "terminations": {},
+
+  "events": {
+    "start_pose": {"type": "reset_joints_offset", "range": 0.3}
+  },
+
+  "learning": {
+    "actor": [128, 128], "critic": [128, 128], "activation": "elu", "learning_rate": 1e-3, "envs": 512
+  }
+}

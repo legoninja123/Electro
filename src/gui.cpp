@@ -2739,7 +2739,9 @@ void trainingPage(App& app) {
     if (!t.description.empty()) ImGui::TextWrapped("%s", t.description.c_str());
     ImGui::TextDisabled("Robot: %s", t.robot.c_str());
     if (!t.blocks.empty()) {
-        ImGui::TextDisabled("Building blocks: %s", t.blocks.c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("Building blocks: %s", t.blocks.c_str());
+        ImGui::PopStyleColor();
         helpMarker("The task is made of building blocks (observations, actions, commands, rewards, end conditions, "
                    "randomization events), listed in its file under tasks\\. The settings below edit the common ones; "
                    "the file holds them all.");
@@ -2794,8 +2796,16 @@ void trainingPage(App& app) {
         ImGui::TextDisabled("Iteration %d · %.2f M steps · %.0f steps/s · %d:%02d", s.it, s.steps / 1e6, s.sps, sec / 60, sec % 60);
         statPlot("Reward per step", st, [](const train::Stat& x) { return x.reward; }, "%.3f");
         statPlot("Episode length", st, [](const train::Stat& x) { return x.eplen; }, "%.1f s");
-        statPlot("Speed error", st, [](const train::Stat& x) { return x.speedErr; }, "%.2f m/s");
+        if (s.success >= 0.0f) statPlot("Success", st, [](const train::Stat& x) { return std::max(x.success, 0.0f) * 100.0f; }, "%.0f %%");
+        if (t.hasVelocity) statPlot("Speed error", st, [](const train::Stat& x) { return x.speedErr; }, "%.2f m/s");
         statPlot("Falls", st, [](const train::Stat& x) { return x.falls * 100.0f; }, "%.0f %%");
+        for (const auto& [k, v] : tr.curriculum()) {
+            ImGui::TextDisabled("Curriculum: %s", k.c_str());
+            ImGui::SameLine(ui::labelWidth());
+            ImGui::Text("%.3g", v);
+        }
+        if (!tr.curriculum().empty())
+            helpMarker("Settings the curriculum changes as the robots get better (the task's \"curriculum\"): their value now.");
         if (!tr.terms().empty() && ImGui::TreeNode("Reward terms (per second)")) {
             for (const auto& [k, v] : tr.terms()) {
                 ImGui::TextDisabled("%s", k.c_str());

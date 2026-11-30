@@ -42,12 +42,16 @@ def actor_layers(sd: dict) -> list[tuple[np.ndarray, np.ndarray]]:
     return layers
 
 
-def run_actor(obs: np.ndarray, mean: np.ndarray, den: np.ndarray, layers) -> np.ndarray:
+ACTIVATIONS = {"elu": lambda x: np.where(x > 0, x, np.expm1(x)), "relu": lambda x: np.maximum(x, 0.0), "tanh": np.tanh}
+
+
+def run_actor(obs: np.ndarray, mean: np.ndarray, den: np.ndarray, layers, activation: str = "elu") -> np.ndarray:
     x = (obs - mean) / den
+    f = ACTIVATIONS[activation]
     for i, (w, b) in enumerate(layers):
         x = x @ w.T + b
         if i < len(layers) - 1:
-            x = np.where(x > 0, x, np.expm1(x))  # ELU
+            x = f(x)
     return x
 
 
@@ -60,7 +64,7 @@ def export(ckpt: str, out: str | None = None) -> str:
     if os.path.exists(cfg_path):
         with open(cfg_path, encoding="utf-8") as f:
             activation = json.load(f).get("actor", {}).get("activation", "elu")
-    if activation != "elu":
+    if activation not in ACTIVATIONS:
         raise SystemExit(f"unsupported activation {activation}")
 
     sd = torch.load(ckpt, map_location="cpu", weights_only=False)["actor_state_dict"]
@@ -98,7 +102,7 @@ def export(ckpt: str, out: str | None = None) -> str:
     samples = []
     obs = env.reset()
     for step in range(60):
-        act = run_actor(obs.astype(np.float64), mean, den, layers)
+        act = run_actor(obs.astype(np.float64), mean, den, layers, activation)
         if step % 15 == 14:
             for i in range(2):
                 samples.append({"obs": [float(v) for v in obs[i]], "action": [float(v) for v in act[i].astype(np.float32)]})

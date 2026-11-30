@@ -1,0 +1,78 @@
+{
+  "format": 2,
+  "name": "go2_cube",
+  "description": "Unitree Go2 walks to a cube and climbs onto it; the cube grows as it succeeds (curriculum).",
+  "robot": "third_party/menagerie/unitree_go2/scene.xml",
+  "profile": "auto",
+  "keyframe": "home",
+  "code": ["go2_cube_terms.py"],
+
+  "physics": {"timestep": 0.004},
+  "control": {"dt": 0.02},
+  "episode_s": 10.0,
+
+  "objects": {
+    "cube": {"shape": "box", "size": [0.6, 0.6, 0.05], "pos": [0.8, 0.0], "fixed": true,
+             "comment": "Its height is set by the curriculum below."}
+  },
+
+  "parts": {
+    "ground": {"geoms": "^floor$"}
+  },
+
+  "actions": {
+    "legs": {"type": "joint_position", "group": "legs", "scale": 0.4, "clip": 10.0, "kp": 35.0, "kd": 0.5}
+  },
+
+  "observations": {
+    "policy": {
+      "base_ang_vel": {"scale": 0.25, "noise": 0.2},
+      "projected_gravity": {"noise": 0.05},
+      "joint_pos": {"noise": 0.01},
+      "joint_vel": {"scale": 0.05, "noise": 1.5},
+      "last_action": {},
+      "cube": {"type": "object_position", "object": "cube", "noise": 0.02,
+               "comment": "Where the cube is from the robot (as a camera or depth sensor would tell)."}
+    },
+    "critic": {
+      "base_lin_vel": {"scale": 2.0},
+      "feet_contact": {"part": "feet"},
+      "feet_on_cube": {"type": "feet_contact", "part": "feet", "against": "cube"},
+      "base_height": {}
+    }
+  },
+
+  "rewards": {
+    "approach": {"type": "approach_object", "object": "cube", "sigma": 0.5, "weight": 1.0},
+    "front_feet_up": {"type": "front_feet_up", "weight": 1.0},
+    "feet_on_cube": {"type": "on_object", "part": "feet", "object": "cube", "weight": 3.0},
+    "body_over_cube": {"type": "base_height_exp", "object": "cube", "height": 0.27, "sigma": 0.02, "weight": 1.0},
+    "steady_landing": {"type": "steady_landing", "weight": 1.0},
+    "orientation": {"type": "flat_orientation_l2", "weight": -1.0},
+    "torques": {"type": "joint_torques_l2", "weight": -0.0002},
+    "action_rate": {"type": "action_rate_l2", "weight": -0.01},
+    "termination": {"type": "is_terminated", "weight": -50.0}
+  },
+
+  "terminations": {
+    "base_contact": {"type": "illegal_contact", "part": "base"},
+    "base_on_cube": {"type": "illegal_contact", "part": "base", "against": "cube"},
+    "tilt": {"type": "bad_orientation", "max_deg": 70.0},
+    "on_cube": {"type": "on_object", "part": "feet", "object": "cube", "success": true, "hold_s": 1.0,
+                "comment": "The goal: all four feet on top of the cube for 1 s."}
+  },
+
+  "events": {
+    "model_variants": 8,
+    "friction": {"type": "friction", "range": [0.6, 1.25]},
+    "joint_offsets": {"type": "reset_joints_offset", "range": 0.1},
+    "cube_place": {"type": "reset_object", "object": "cube", "x": [-0.1, 0.3], "y": [-0.3, 0.3], "yaw": [-30, 30]}
+  },
+
+  "curriculum": {
+    "cube_height": {"setting": "objects.cube.size.2", "start": 0.05, "end": 0.3, "step": 0.025,
+                    "when": "success", "above": 0.6, "min_episodes": 400}
+  },
+
+  "learning": {"envs": 1024}
+}

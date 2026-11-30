@@ -28,7 +28,9 @@ from concurrent.futures import ThreadPoolExecutor
 import mujoco
 import numpy as np
 
-from mdp import Term, TaskError, lookup, section, settings
+from mdp import Term, TaskError, load_code, lookup, section, settings
+from mdp import objects as task_objects
+from mdp.curriculum import Curriculum
 from mdp.parts import resolve as resolve_parts
 from robot_profile import ProfileError, profile_for_task
 from task_format import load_task, upgrade
@@ -59,6 +61,7 @@ def build_model(task: dict, groups: dict | None = None) -> tuple[mujoco.MjModel,
     for mesh in list(spec.meshes):
         if mesh.name not in used:
             spec.delete(mesh)
+    task_objects.add_to_spec(spec, task)
     for key, cfg in section(task, "actions"):
         cls = lookup("action", cfg.get("type", key), f"action '{key}'")
         try:
@@ -89,8 +92,11 @@ class BrtEnv:
             raise TaskError(str(e)) from None
         prof = self.profile or {}
         self.groups = prof.get("groups", {})
+        load_code(t)  # (the task's own blocks)
         self.model, self.model_info = build_model(t, self.groups)
         m = self.model
+        self.objects = {k: task_objects.SceneObject(m, k, c) for k, c in task_objects.objects_of(t).items()}
+        object_bodies = {o.body for o in self.objects.values()}
 
         # ---- timing
         self.dt = float(t["control"]["dt"])
@@ -113,7 +119,7 @@ class BrtEnv:
                 if j < 0:
                     raise TaskError(f"robot profile: default pose names unknown joint '{jn}'")
                 self.default_qpos[m.jnt_qposadr[j]] = float(v)
-        free = [j for j in range(m.njnt) if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE]
+        free = [j for j in range(m.njnt) if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE and m.jnt_bodyid[j] not in object_bodies]
         base = prof.get("base", {})
         if base.get("body"):
             b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, base["body"])
@@ -135,7 +141,14 @@ class BrtEnv:
         self.act_dadr = m.jnt_dofadr[jnt].copy()
         self.default_joint = self.default_qpos[self.act_qadr].copy()
         self.joint_lo, self.joint_hi = m.jnt_range[jnt, 0].copy(), m.jnt_range[jnt, 1].copy()
-        self.parts = resolve_parts(m, {**prof.get("parts", {}), **t.get("parts", {})}, self.base_body)
+        self.part_cfgs = {**{k: {"bodies": [k]} for k in self.objects}, **prof.get("parts", {}), **t.get("parts", {})}
+        self.parts = resolve_parts(m, self.part_cfgs, self.base_body)
+        self._bodies: dict[str, int] = {}     # bodies whose world positions are gathered (body_pos)
+        self._body_ids: list[int] = []
+        self._body_xpos = np.zeros((n, 0, 3))
+        self._geom_slot: dict[int, int] = {}  # geoms whose world positions are gathered (geom_pos)
+        self._geom_ids: list[int] = []
+        self._geom_xpos = np.zeros((n, 0, 3))
         self._contact_queries: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
         self._contacts: dict[tuple[str, str], np.ndarray] = {}
 
@@ -172,12 +185,15 @@ class BrtEnv:
             if not isinstance(r.cfg.get("weight"), (int, float)):
                 raise TaskError(f"reward '{r.key}': needs a weight (a number)")
         self.termination_list = [Term("termination", k, c, self) for k, c in section(t, "terminations")]
+        self.succeeded = np.zeros(n, dtype=bool)
+        self._hold = {term.key: np.zeros(n) for term in self.termination_list if term.cfg.get("hold_s")}
         events = [Term("event", k, c, self, leading=2) for k, c in section(t, "events")]
         self.startup_events = [e for e in events if e.mode == "startup"]
         self.reset_events = [e for e in events if e.mode == "reset"]
         self.interval_events = [e for e in events if e.mode == "interval"]
         self.reward_terms = [r.key for r in self.reward_list]
         self.episode_sums = {k: np.zeros(n) for k in self.reward_terms}
+        self.curriculum = Curriculum(self)  # (sets its settings' start values; models are made below)
 
         # ---- model variants (startup events: domain randomization) and data
         nvar = max(1, int(t.get("events", {}).get("model_variants", 1)))
@@ -193,6 +209,10 @@ class BrtEnv:
             d = mujoco.MjData(mk)
             mujoco.mj_setConst(mk, d)
             self.datas.append(d)
+        for o in self.objects.values():  # (a curriculum may have changed their size)
+            o.apply_shape([self.model, *self.models])
+            if o.qadr is not None:
+                self.default_qpos[o.qadr:o.qadr + 3] = o.pos
 
         # ---- threads: contiguous chunks of environments
         self.threads = threads or os.cpu_count() or 4
@@ -231,6 +251,56 @@ class BrtEnv:
         if self.base_dadr is None:
             return np.zeros((self.num_envs, 3))
         return self.qvel[:, self.base_dadr + 3:self.base_dadr + 6]
+
+    def base_pos(self) -> np.ndarray:
+        """The base's world position (num_envs, 3)."""
+        if self.base_qadr is None:
+            return self.base_xpos
+        return self.qpos[:, self.base_qadr:self.base_qadr + 3]
+
+    def to_base_frame(self, p_world: np.ndarray) -> np.ndarray:
+        """World points (num_envs, 3) in the base's frame."""
+        return quat_rotate_inverse(self.base_quat(), p_world - self.base_pos())
+
+    def body_id(self, name: str) -> int:
+        """A body by name, or the first body of a part made of bodies (e.g. a profile's "hand")."""
+        b = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, name)
+        if b >= 0:
+            return b
+        cfg = self.part_cfgs.get(name, {})
+        if isinstance(cfg.get("bodies"), list) and cfg["bodies"]:
+            return self.body_id(cfg["bodies"][0])
+        raise TaskError(f"no body or part '{name}'")
+
+    def body_pos(self, name: str) -> np.ndarray:
+        """World position of a body (or of a part's first body), (num_envs, 3)."""
+        if name not in self._bodies:
+            self._bodies[name] = len(self._body_ids)
+            self._body_ids.append(self.body_id(name))
+            self._body_xpos = np.zeros((self.num_envs, len(self._body_ids), 3))
+            self._gather_bodies(range(self.num_envs))
+        return self._body_xpos[:, self._bodies[name]]
+
+    def geom_pos(self, geoms) -> np.ndarray:
+        """World positions of geoms, (num_envs, len(geoms), 3)."""
+        new = [int(g) for g in geoms if int(g) not in self._geom_slot]
+        if new:
+            for g in new:
+                self._geom_slot[g] = len(self._geom_ids)
+                self._geom_ids.append(g)
+            self._geom_xpos = np.zeros((self.num_envs, len(self._geom_ids), 3))
+            self._gather_bodies(range(self.num_envs))
+        return self._geom_xpos[:, [self._geom_slot[int(g)] for g in geoms]]
+
+    def object(self, name: str):
+        if name not in self.objects:
+            raise TaskError(f"no object '{name}' (objects: {', '.join(self.objects) or 'none'})")
+        return self.objects[name]
+
+    def object_top(self, name: str) -> np.ndarray:
+        """Height of an object's top (num_envs,): its centre plus its half height (upright objects)."""
+        o = self.object(name)
+        return self.body_pos(name)[:, 2] + o.half_height
 
     def free_base_dofs(self) -> int:
         """The base's first velocity index (for events that push it): only for a free-moving base."""
@@ -301,11 +371,20 @@ class BrtEnv:
 
         # ---- terminations, then rewards (they may read them)
         fallen = np.zeros(self.num_envs, dtype=bool)
+        success = np.zeros(self.num_envs, dtype=bool)
         for term in self.termination_list:
-            fallen |= term.call(self)
+            cond = term.call(self)
+            if term.key in self._hold:  # (true for hold_s seconds in a row)
+                h = self._hold[term.key]
+                h[:] = np.where(cond, h + self.dt, 0.0)
+                cond = h >= float(term.cfg["hold_s"]) - 1e-9
+            if term.cfg.get("success"):
+                success |= cond
+            else:
+                fallen |= cond
         time_out = self.episode_length >= self.max_episode_length
-        self.terminated, self.time_outs = fallen, time_out
-        done = fallen | time_out
+        self.terminated, self.time_outs, self.succeeded = fallen, time_out, success
+        done = fallen | success | time_out
         rew = np.zeros(self.num_envs)
         for term in self.reward_list:
             wv = term.cfg["weight"] * term.call(self) * self.dt
@@ -318,7 +397,7 @@ class BrtEnv:
         for e in self.interval_events:
             e.impl.step(self)
 
-        info = {"time_outs": time_out.copy(), "fell": fallen.copy(), "metrics": {}}
+        info = {"time_outs": time_out.copy(), "fell": fallen.copy(), "success": success.copy(), "metrics": {}}
         for c in self.command_terms.values():
             if hasattr(c.impl, "metrics"):
                 info["metrics"].update(c.impl.metrics(self))
@@ -327,8 +406,11 @@ class BrtEnv:
             info["episode"] = {k: float(np.mean(self.episode_sums[k][ids]) / (self.max_episode_length * self.dt))
                                for k in self.reward_terms}
             info["episode_length_s"] = float(np.mean(self.episode_length[ids]) * self.dt)
+            self.curriculum.episodes_ended(ids, success[ids], fallen[ids])
             self._reset_envs(ids)
             self._gather(ids)
+        if self.curriculum.terms:
+            info["curriculum"] = self.curriculum.values()
 
         self.last_actions = self.actions.copy()
         self.last_joint_vel = self.joint_vel().copy()
@@ -384,6 +466,12 @@ class BrtEnv:
             v = np.asarray(term.call(self))
         except TaskError as e:
             raise TaskError(f"{where}: {e}") from None
+        except Exception as e:  # (the task's own code: where in its file)
+            import traceback
+            tb = [f for f in traceback.extract_tb(e.__traceback__) if "brt_task_code" in f.filename or f.filename.endswith(".py")
+                  and "tools" not in f.filename.replace("\\", "/").split("/")[-3:]]
+            at = f" ({os.path.basename(tb[-1].filename)} line {tb[-1].lineno})" if tb else ""
+            raise TaskError(f"{where}: {type(e).__name__}: {e}{at}") from None
         if shape is not None and v.shape != shape:
             raise TaskError(f"{where}: gives an array of shape {v.shape}, expected {shape} (one value per robot)")
         if shape is None and (v.ndim not in (1, 2) or v.shape[0] != self.num_envs):
@@ -417,6 +505,17 @@ class BrtEnv:
                 self.base_xquat[i] = d.xquat[self.base_body]
         if self._contact_queries:
             self._gather_contacts(rng, list(self._contact_queries))
+        if self._body_ids or self._geom_ids:
+            self._gather_bodies(rng)
+
+    def _gather_bodies(self, rng):
+        bids, gids = self._body_ids, self._geom_ids
+        for i in rng:
+            d = self.datas[i]
+            if bids:
+                self._body_xpos[i] = d.xpos[bids]
+            if gids:
+                self._geom_xpos[i] = d.geom_xpos[gids]
 
     def _gather_contacts(self, rng, keys):
         # Grouped by the part touched (usually all "ground"): each contact with it counts once for the shape on the
@@ -459,6 +558,8 @@ class BrtEnv:
         self.last_actions[ids] = 0.0
         self.last_joint_vel[ids] = 0.0
         self.episode_length[ids] = 0
+        for h in self._hold.values():
+            h[ids] = 0.0
         for k in self.reward_terms:
             self.episode_sums[k][ids] = 0.0
         for term in (*self.reward_list, *self.termination_list, *[t for g in self.obs_groups.values() for t in g]):

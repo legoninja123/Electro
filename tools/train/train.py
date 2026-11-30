@@ -12,6 +12,7 @@ import argparse
 import datetime
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -20,7 +21,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from brt_env import ROOT  # noqa: E402
 from rsl_env import RslEnv, TimeUp  # noqa: E402
-from task_format import load_task  # noqa: E402
+from task_format import load_task, train_cfg  # noqa: E402
 
 # PPO settings: rsl_rl's legged-robot defaults (the ones Isaac Lab uses for flat-ground locomotion).
 TRAIN_CFG = {
@@ -62,7 +63,7 @@ TRAIN_CFG = {
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default="tasks/go2_walk.json")
-    ap.add_argument("--envs", type=int, default=1024)
+    ap.add_argument("--envs", type=int, default=0, help="robots training at once (default: the task's learning.envs, else 1024)")
     ap.add_argument("--minutes", type=float, default=0.0, help="stop after this much wall time (0 = use --iterations)")
     ap.add_argument("--iterations", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=1)
@@ -78,13 +79,26 @@ def main():
     task = load_task(task_path)
     if args.model:  # (kept in the run's task.json: playback, export and parity checks use the same model)
         task["model"] = args.model.replace("\\", "/")
+    try:
+        cfg = train_cfg(task, TRAIN_CFG)
+    except ValueError as e:
+        raise SystemExit(f"task {task_path}: {e}")
+    args.envs = args.envs or int(task.get("learning", {}).get("envs", 1024))
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     log_dir = os.path.join(ROOT, "runs", task["name"], stamp)
     os.makedirs(log_dir, exist_ok=True)
+    # the run keeps its own copy of the task and its code files (playback and export use them, whatever changes later)
+    saved = {k: v for k, v in task.items() if k != "_dir"}
+    code = saved.get("code", [])
+    for k, f in enumerate([code] if isinstance(code, str) else code):
+        src = f if os.path.isabs(f) else os.path.join(task["_dir"], f)
+        shutil.copy2(src, os.path.join(log_dir, os.path.basename(src)))
+    if code:
+        saved["code"] = [os.path.basename(f) for f in ([code] if isinstance(code, str) else code)]
     with open(os.path.join(log_dir, "task.json"), "w", encoding="utf-8") as f:
-        json.dump(task, f, indent=2)
+        json.dump(saved, f, indent=2)
     with open(os.path.join(log_dir, "train_cfg.json"), "w", encoding="utf-8") as f:
-        json.dump({**TRAIN_CFG, "envs": args.envs, "seed": args.seed}, f, indent=2)
+        json.dump({**cfg, "envs": args.envs, "seed": args.seed}, f, indent=2)
 
     torch.manual_seed(args.seed)
     # The network runs on the GPU; PyTorch's CPU thread pool would only compete with MuJoCo's stepping threads.
@@ -92,14 +106,14 @@ def main():
     env = RslEnv(task, num_envs=args.envs, seed=args.seed, device=args.device)
     from rsl_rl.runners import OnPolicyRunner
 
-    runner = OnPolicyRunner(env, env.train_cfg(json.loads(json.dumps(TRAIN_CFG))), log_dir=log_dir, device=args.device)
+    runner = OnPolicyRunner(env, env.train_cfg(json.loads(json.dumps(cfg))), log_dir=log_dir, device=args.device)
     stream = None
     if args.stream:
         from stream import Stream
 
         try:
             stream = Stream(args.stream)
-            env.attach_stream(stream, args.view, TRAIN_CFG["num_steps_per_env"], task["robot"])
+            env.attach_stream(stream, args.view, cfg["num_steps_per_env"], task["robot"])
             stream.send(f"LOG run {log_dir}")
         except OSError as e:
             print("no engine link:", e)
@@ -107,7 +121,7 @@ def main():
         runner.load(args.resume)
         print("resumed from", args.resume)
 
-    steps_per_it = args.envs * TRAIN_CFG["num_steps_per_env"]
+    steps_per_it = args.envs * cfg["num_steps_per_env"]
     print(f"task {task['name']}: {args.envs} envs, {env.env.num_obs} obs, {env.num_actions} actions, "
           f"{steps_per_it} steps / iteration, log dir {log_dir}")
 
@@ -119,6 +133,9 @@ def main():
         runner.learn(num_learning_iterations=args.iterations if args.minutes <= 0 else 10 ** 7, init_at_random_ep_len=False)
     except (KeyboardInterrupt, TimeUp) as e:
         print("stopped:", type(e).__name__)
+    if env.env.curriculum.terms:  # (the level reached: evaluate.py and later runs start from it)
+        with open(os.path.join(log_dir, "curriculum.json"), "w", encoding="utf-8") as f:
+            json.dump(env.env.curriculum.values(), f, indent=2)
     done_its = runner.current_learning_iteration + 1
     path = os.path.join(log_dir, f"model_{runner.current_learning_iteration}.pt")
     runner.save(path)

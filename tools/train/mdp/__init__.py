@@ -6,7 +6,12 @@ key, so {"action_rate": {"weight": -0.01}} works). Settings other than the reser
 block as keyword arguments and checked against what it accepts, so a typo is an error, not a silently ignored
 value.
 
-    reserved: type, weight (rewards), scale and noise (observations), comment (any)
+    reserved: type, weight (rewards), scale and noise (observations), success and hold_s (terminations),
+              mode (events), comment (any)
+
+Your own blocks: the task lists Python files ("code": ["my_terms.py"], next to the task file); every public
+function or class defined in them can be used by name in any section, like a built-in block (an event gives its
+"mode" in the task, or as an attribute: my_event.mode = "reset").
 
 A building block is a plain function, or a class when it keeps state between steps:
 
@@ -33,7 +38,8 @@ import inspect
 
 KINDS = ("observation", "action", "command", "reward", "termination", "event")
 REGISTRY: dict[str, dict[str, object]] = {k: {} for k in KINDS}
-RESERVED = {"type", "weight", "scale", "noise", "comment"}
+RESERVED = {"type", "weight", "scale", "noise", "comment", "mode", "success", "hold_s"}
+CUSTOM: dict[str, object] = {}  # the task's own blocks (load_code)
 
 
 class TaskError(ValueError):
@@ -64,9 +70,50 @@ def available(kind: str) -> list[str]:
 
 
 def lookup(kind: str, type_name: str, where: str):
+    if type_name in CUSTOM:
+        return CUSTOM[type_name]
     if type_name not in REGISTRY[kind]:
-        raise TaskError(f"{where}: unknown {kind} type '{type_name}'. Available: {', '.join(available(kind))}")
+        own = f"; the task's own code: {', '.join(sorted(CUSTOM))}" if CUSTOM else ""
+        raise TaskError(f"{where}: unknown {kind} type '{type_name}'. Available: {', '.join(available(kind))}{own}")
     return REGISTRY[kind][type_name]
+
+
+def load_code(task: dict) -> dict[str, object]:
+    """Imports the task's own Python files ("code", relative to the task file) and makes their public functions and
+    classes available as blocks. A name that is already a built-in block is an error (rename it)."""
+    import importlib.util
+    import os
+    import traceback
+
+    CUSTOM.clear()
+    files = task.get("code", [])
+    if isinstance(files, str):
+        files = [files]
+    base = task.get("_dir") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))), "tasks")
+    builtin = {k for kind in KINDS for k in REGISTRY[kind]}
+    for k, f in enumerate(files):
+        path = f if os.path.isabs(f) else os.path.join(base, f)
+        if not os.path.exists(path):
+            raise TaskError(f"code file {f} not found (looked in {base})")
+        name = f"brt_task_code_{k}_{os.path.splitext(os.path.basename(path))[0]}"
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as e:  # (show where in the user's file)
+            tb = traceback.extract_tb(e.__traceback__)
+            line = next((f" line {fr.lineno}" for fr in reversed(tb) if fr.filename == path), "")
+            raise TaskError(f"{os.path.basename(path)}{line}: {type(e).__name__}: {e}") from None
+        for n, obj in vars(mod).items():
+            if n.startswith("_") or not callable(obj) or getattr(obj, "__module__", None) != name:
+                continue
+            if n in builtin:
+                raise TaskError(f"{os.path.basename(path)}: '{n}' is already a built-in block: give yours another name")
+            if not hasattr(obj, "term_name"):
+                obj.term_name = n
+            CUSTOM[n] = obj
+    return CUSTOM
 
 
 def settings(cfg: dict) -> dict:
@@ -111,18 +158,30 @@ class Term:
         obj = lookup(kind, self.type, where)
         params = settings(cfg)
         _check(obj, params, leading, where)
-        self.mode = obj.mode
+        self.mode = cfg.get("mode") or getattr(obj, "mode", None)
+        if kind == "event" and self.mode not in ("startup", "reset", "interval"):
+            raise TaskError(f"{where}: an event needs \"mode\": \"startup\", \"reset\" or \"interval\"")
+        self.where, self._obj, self._env, self._leading = where, obj, env, leading
+        self._bind()
+
+    def _bind(self):
+        obj, params = self._obj, settings(self.cfg)
         if inspect.isclass(obj):
             try:
-                self.impl = obj(env, **params)
+                self.impl = obj(self._env, **params)
             except TaskError as e:
-                raise TaskError(f"{where}: {e}") from None
+                raise TaskError(f"{self.where}: {e}") from None
             self.call = self.impl
             self.reset = getattr(self.impl, "reset", _noop)
         else:
             self.impl = obj
             self.call = functools.partial(obj, **params)
             self.reset = _noop
+
+    def rebuild(self):
+        """After a setting changed (curriculum): the block bound to the new settings (a class starts afresh)."""
+        _check(self._obj, settings(self.cfg), self._leading, self.where)
+        self._bind()
 
 
 def section(task: dict, name: str) -> list[tuple[str, dict]]:

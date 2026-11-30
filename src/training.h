@@ -30,6 +30,7 @@ struct TaskSettings {
     int format = 1;
     bool hasVelocity = true, hasJointAction = true, hasTilt = true, hasFriction = true, hasMass = true;
     std::string blocks;
+    int learningEnvs = 0;  // the task's learning.envs (0: none)
 };
 
 // One iteration's numbers from the trainer.
@@ -37,6 +38,7 @@ struct Stat {
     int it = 0;
     double steps = 0, sps = 0, elapsed = 0;
     float reward = 0, eplen = 0, speedErr = 0, turnErr = 0, falls = 0;
+    float success = -1.0f;  // share of episodes ended by success (-1: the task has no success condition)
     bool hasEpisodes = false;
 };
 
@@ -90,6 +92,7 @@ public:
     const std::string& statusText() const { return status_; }
     const std::vector<Stat>& stats() const { return stats_; }
     const std::map<std::string, float>& terms() const { return terms_; }
+    const std::map<std::string, float>& curriculum() const { return curriculum_; }  // its settings' current values
     const std::deque<std::string>& logTail() const { return logTail_; }
     const std::string& runDir() const { return runDir_; }
     int viewCount() const { return (int)view_.size(); }
@@ -117,7 +120,7 @@ private:
     State state_ = State::Idle;
     std::string status_, runDir_;
     std::vector<Stat> stats_;
-    std::map<std::string, float> terms_;
+    std::map<std::string, float> terms_, curriculum_;
     std::deque<std::string> logTail_;
     struct ViewRobot {
         uint32_t robotId = 0;

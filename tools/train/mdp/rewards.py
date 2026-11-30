@@ -117,3 +117,64 @@ def undesired_contacts(env, part, against="ground"):
 def is_terminated(env):
     """1 on the step a robot fails (falls, forbidden contact...), not when its episode just ran out of time."""
     return (env.terminated & ~env.time_outs).astype(np.float64)
+
+
+# ---- reaching and posture
+@register("reward")
+def position_tracking_exp(env, body, sigma=0.05, command=None):
+    """exp(-|body - target|^2 / sigma): 1 when the body (e.g. "hand") is on the command's point."""
+    err = np.sum((env.to_base_frame(env.body_pos(body)) - env.command(command).value) ** 2, axis=1)
+    return np.exp(-err / sigma)
+
+
+@register("reward")
+def position_tracking_l2(env, body, command=None):
+    """Distance (m) from the body to the command's point (a penalty with a negative weight)."""
+    return np.linalg.norm(env.to_base_frame(env.body_pos(body)) - env.command(command).value, axis=1)
+
+
+@register("reward", aliases=("is_alive",))
+def alive(env):
+    """1 every step the robot has not failed: rewards staying up (balancing)."""
+    return (~env.terminated).astype(np.float64)
+
+
+@register("reward")
+class joint_deviation_l1:
+    """How far the joints (all, or a profile group's) are from the default pose, summed (rad)."""
+
+    def __init__(self, env, group=None):
+        from .actions import select_actuators
+        ids = select_actuators(env.model, ".*", group, env.groups)
+        self.cols = np.asarray(ids)
+
+    def __call__(self, env):
+        return np.sum(np.abs(env.joint_pos()[:, self.cols] - env.default_joint[self.cols]), axis=1)
+
+
+@register("reward")
+def base_height_exp(env, height, sigma=0.01, object=None):
+    """exp(-(base height - target)^2 / sigma); target: height above the ground, or above an object's top."""
+    target = height + (env.object_top(object) if object else 0.0)
+    return np.exp(-(env.base_height() - target) ** 2 / sigma)
+
+
+# ---- objects
+@register("reward")
+def approach_object(env, object, sigma=1.0):
+    """exp(-(horizontal distance from the base to the object)^2 / sigma): grows as the robot gets closer."""
+    d = env.body_pos(object)[:, :2] - env.base_pos()[:, :2]
+    return np.exp(-np.sum(d ** 2, axis=1) / sigma)
+
+
+def on_object_share(env, part, object, tolerance=0.01):
+    """Share (0-1) of a part's shapes that touch an object and are above its top (standing on it)."""
+    touching = env.contacts(part, object) > 0
+    above = env.geom_pos(env.part(part))[:, :, 2] > env.object_top(object)[:, None] - tolerance
+    return np.mean(touching & above, axis=1)
+
+
+@register("reward")
+def on_object(env, part, object, tolerance=0.01):
+    """Share (0-1) of a part's shapes (e.g. the feet) standing on top of an object."""
+    return on_object_share(env, part, object, tolerance)
