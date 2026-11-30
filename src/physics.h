@@ -74,6 +74,7 @@ struct PhysicsObject {
     float roughness = 0.45f;
     float metallic = 0.0f;
     bool hidden = false;  // editor: not drawn and not pickable (still simulated)
+    std::string folder;   // editor: Outliner group ("" = none)
     bool operator==(const PhysicsObject&) const = default;
 };
 
@@ -120,6 +121,7 @@ struct RobotDesc {
     std::string policy;
     glm::vec3 command{0.0f};
     bool hidden = false;  // editor: not drawn and not pickable (still simulated)
+    std::string folder;   // editor: Outliner group ("" = none)
 };
 enum class ActuatorKind { Motor, Position, Velocity, Other };
 const char* actuatorKindName(ActuatorKind k);

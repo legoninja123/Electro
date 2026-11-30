@@ -80,6 +80,15 @@ void duplicateSelection(App& a);
 void copySelection(App& a);
 void paste(App& a);
 void setHidden(App& a, bool hidden);   // on every selected item
+
+// ---- Outliner groups (folders): a name on each item; a group exists while it has items
+std::vector<std::string> folders(const App& a);             // in the order they first appear
+std::string groupSelection(App& a);                         // into a new group ("Group 1", ...); returns its name
+void moveToFolder(App& a, const std::string& folder);       // the selection ("" = out of any group)
+void selectFolder(App& a, const std::string& folder, bool add);
+void renameFolder(App& a, const std::string& from, const std::string& to);
+void ungroup(App& a, const std::string& folder);            // its items stay, the group goes
+void deleteFolder(App& a, const std::string& folder);       // the group and everything in it
 void focusSelection(App& a);           // camera orbits around the selection
 
 // ---- snapping and group moves

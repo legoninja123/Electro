@@ -92,6 +92,8 @@ Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--n
 | Ctrl + C / X / V, Ctrl + D | Copy / cut / paste, duplicate |
 | Shift + click, Ctrl + A, Esc | Add to the selection, select all, select nothing |
 | H / Alt + H, F | Hide the selection / show all, frame the selection |
+| Ctrl + G / Ctrl + Shift + G | Group the selection in the Outliner / take it out of its group |
+| Double-click, F2 (Outliner) | Rename |
 | Q / W / E | Select / Move / Rotate gizmo (toolbar magnet = grid snapping, Ctrl inverts) |
 | Ctrl + Space | Hide/show UI |
 | F11 | Fullscreen |

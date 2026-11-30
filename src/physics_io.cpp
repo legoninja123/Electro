@@ -25,6 +25,7 @@ bool PhysicsWorld::save(const std::string& path) const {
         if (!r.policy.empty()) fprintf(f, "rpolicy %s\n", r.policy.c_str());
         fprintf(f, "rname %s\n", r.name.c_str());
         if (r.hidden) fprintf(f, "rhidden\n");
+        if (!r.folder.empty()) fprintf(f, "rfolder %s\n", r.folder.c_str());
     }
     for (const PhysicsObject& o : objects_) {
         glm::quat q = glm::normalize(o.rotation);
@@ -33,6 +34,7 @@ bool PhysicsWorld::save(const std::string& path) const {
                 q.x, q.y, q.z, o.initialVelocity.x, o.initialVelocity.y, o.initialVelocity.z, o.mass, o.friction, o.bounciness,
                 o.damping, (int)o.collide, o.color.r, o.color.g, o.color.b, o.roughness, o.metallic, o.name.c_str());
         if (o.hidden) fprintf(f, "ohidden\n");
+        if (!o.folder.empty()) fprintf(f, "ofolder %s\n", o.folder.c_str());
         if (o.shape == ShapeType::Gear) {
             // (ids are renumbered on load: the partner is saved as its position in the list, 1-based)
             unsigned partner = 0;
@@ -79,6 +81,10 @@ bool PhysicsWorld::load(const std::string& path) {
             std::getline(ls >> std::ws, robs.back().name);
         } else if (tag == "rhidden" && !robs.empty()) {
             robs.back().hidden = true;
+        } else if (tag == "rfolder" && !robs.empty()) {
+            std::getline(ls >> std::ws, robs.back().folder);
+        } else if (tag == "ofolder" && !objs.empty()) {
+            std::getline(ls >> std::ws, objs.back().folder);
         } else if (tag == "ohidden" && !objs.empty()) {
             objs.back().hidden = true;
         } else if (tag == "rpolicy" && !robs.empty()) {
@@ -144,6 +150,7 @@ bool PhysicsWorld::load(const std::string& path) {
             d->gains = r.gains;
             d->policy = r.policy;
             d->hidden = r.hidden;
+            d->folder = r.folder;
             if (!r.name.empty()) d->name = r.name;
         }
     }

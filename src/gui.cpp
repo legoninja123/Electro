@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 
 #ifndef BRT_PROJECT_ROOT
 #define BRT_PROJECT_ROOT "."
@@ -2083,16 +2084,32 @@ void trainingPage(App& app) {
 }
 
 // ------------------------------------------------------------------ outliner
-// Every object and robot in one tree (robots open to their joints): click selects, Ctrl+click adds / removes,
-// Shift+click selects a range, double-click frames it, F2 or the context menu renames, the eye hides it.
+// Every object and robot, in groups (folders) or loose; robots open to their joints. Click selects (Ctrl+click
+// adds / removes, Shift+click a range), double-click or F2 renames, the eye hides, dragging rows onto a group
+// moves them into it (onto a loose row or the empty space below: out of it), right-click for the rest.
+std::unordered_map<uint64_t, ImVec2> g_spots;  // tests: where rows / buttons were drawn last frame
+// what: 0 object row, 1 robot row, 2 object eye, 3 robot eye, 4 group row (id = its index), 5 context menu
+// item (id 0 Rename, 1 Delete, 2 Group), 6 the empty space below the rows
+void spot(int what, uint32_t id) {
+    ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    float x = what == 0 ? a.x + 40 : what == 1 || what == 4 ? a.x + 100 : (a.x + b.x) * 0.5f;  // (names: past the arrow)
+    g_spots[((uint64_t)what << 32) | id] = ImVec2(x, (a.y + b.y) * 0.5f);
+}
+
 struct OutlinerState {
     char filter[64] = "";
     uint32_t renameBody = 0, renameRobot = 0;
+    bool renamingFolder = false;
+    std::string renameFolderName;
     char renameBuf[128] = "";
     bool renameFocus = false;
     uint32_t anchorBody = 0, anchorRobot = 0;  // Shift+click ranges start here
 };
 OutlinerState g_out;
+struct OutItem {
+    uint32_t body = 0, robot = 0;
+};
+constexpr const char* kOutDrag = "ELECTRO_OUTLINER_ITEM";
 
 size_t nRobotsShown(const App& app) {
     size_t n = 0;
@@ -2108,42 +2125,90 @@ bool filterMatch(const std::string& name) {
     return a.find(b) != std::string::npos;
 }
 
+bool itemSelected(const App& app, uint32_t body, uint32_t robot) {
+    return body ? editor::isSelectedBody(app, body) : editor::isSelectedRobot(app, robot);
+}
+
 void beginRename(App& app, uint32_t body, uint32_t robot) {
     PhysicsWorld& w = app.physics;
     const std::string* name = nullptr;
     if (const PhysicsObject* o = body ? w.find(body) : nullptr) name = &o->name;
     else if (const RobotDesc* r = robot ? w.findRobot(robot) : nullptr) name = &r->name;
     if (!name) return;
+    g_out.renamingFolder = false;
     g_out.renameBody = body;
     g_out.renameRobot = body ? 0 : robot;
     snprintf(g_out.renameBuf, sizeof(g_out.renameBuf), "%s", name->c_str());
     g_out.renameFocus = true;
 }
 
-// The inline name field of the row being renamed; true while it is shown.
-bool renameField(App& app, uint32_t body, uint32_t robot) {
-    if (!(body ? g_out.renameBody == body : robot && g_out.renameRobot == robot && !g_out.renameBody)) return false;
+void beginRenameFolder(const std::string& folder) {
+    g_out.renamingFolder = true;
+    g_out.renameFolderName = folder;
+    g_out.renameBody = g_out.renameRobot = 0;
+    snprintf(g_out.renameBuf, sizeof(g_out.renameBuf), "%s", folder.c_str());
+    g_out.renameFocus = true;
+}
+
+// The inline name field of the row being renamed (an item, or a group when `folder` is given); true while shown.
+bool renameField(App& app, uint32_t body, uint32_t robot, const std::string* folder = nullptr) {
+    bool mine = folder ? g_out.renamingFolder && g_out.renameFolderName == *folder
+                       : !g_out.renamingFolder && (body ? g_out.renameBody == body : robot && g_out.renameRobot == robot && !g_out.renameBody);
+    if (!mine) return false;
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (g_out.renameFocus) ImGui::SetKeyboardFocusHere();
     g_out.renameFocus = false;
     ImGui::InputText("##rename", g_out.renameBuf, sizeof(g_out.renameBuf), ImGuiInputTextFlags_AutoSelectAll);
     if (ImGui::IsItemDeactivated()) {
         if (!ImGui::IsKeyPressed(ImGuiKey_Escape) && g_out.renameBuf[0]) {
-            if (PhysicsObject* o = body ? app.physics.find(body) : nullptr) o->name = g_out.renameBuf;
+            if (folder) editor::renameFolder(app, *folder, g_out.renameBuf);
+            else if (PhysicsObject* o = body ? app.physics.find(body) : nullptr) o->name = g_out.renameBuf;
             else if (RobotDesc* r = robot ? app.physics.findRobot(robot) : nullptr) r->name = g_out.renameBuf;
         }
         g_out.renameBody = g_out.renameRobot = 0;
+        g_out.renamingFolder = false;
     }
     return true;
 }
 
-// Right-click menu of a row (the item joins the selection first).
-void outlinerContext(App& app, uint32_t body, uint32_t robot, bool hidden) {
+// Dragging rows: the dragged row (and, if it is selected, the rest of the selection) goes into `folder`.
+void dragSource(const App& app, uint32_t body, uint32_t robot, const std::string& name) {
+    if (!ImGui::BeginDragDropSource()) return;
+    OutItem it{body, robot};
+    ImGui::SetDragDropPayload(kOutDrag, &it, sizeof(it));
+    int n = itemSelected(app, body, robot) ? editor::selectionCount(app) : 1;
+    if (n > 1) ImGui::Text("%d items", n);
+    else ImGui::TextUnformatted(name.c_str());
+    ImGui::EndDragDropSource();
+}
+void dropInto(App& app, const std::string& folder) {
+    if (!ImGui::BeginDragDropTarget()) return;
+    if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload(kOutDrag)) {
+        OutItem it = *(const OutItem*)p->Data;
+        if (!itemSelected(app, it.body, it.robot)) editor::select(app, it.body, it.robot);
+        editor::moveToFolder(app, folder);
+    }
+    ImGui::EndDragDropTarget();
+}
+
+// Right-click menu of an item row (the item joins the selection first).
+void outlinerContext(App& app, uint32_t body, uint32_t robot, bool hidden, const std::string& folder) {
     if (!ImGui::BeginPopupContextItem("##ctx")) return;
-    if (!(body ? editor::isSelectedBody(app, body) : editor::isSelectedRobot(app, robot))) editor::select(app, body, robot);
+    if (!itemSelected(app, body, robot)) editor::select(app, body, robot);
     bool sim = app.physics.simulating();
     if (ImGui::MenuItem("Rename", "F2")) beginRename(app, body, robot);
+    spot(5, 0);
     if (ImGui::MenuItem("Focus", "F")) editor::focusSelection(app);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Group", "Ctrl+G")) editor::groupSelection(app);
+    spot(5, 2);
+    if (!folder.empty() && ImGui::MenuItem("Remove from group", "Ctrl+Shift+G")) editor::moveToFolder(app, "");
+    std::vector<std::string> fs = editor::folders(app);
+    if (!fs.empty() && ImGui::BeginMenu("Move to group")) {
+        for (const std::string& f : fs)
+            if (ImGui::MenuItem(f.c_str(), nullptr, f == folder)) editor::moveToFolder(app, f);
+        ImGui::EndMenu();
+    }
     ImGui::Separator();
     if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, !sim)) editor::duplicateSelection(app);
     if (ImGui::MenuItem("Copy", "Ctrl+C")) editor::copySelection(app);
@@ -2151,20 +2216,204 @@ void outlinerContext(App& app, uint32_t body, uint32_t robot, bool hidden) {
     if (ImGui::MenuItem(hidden ? "Show" : "Hide", "H")) editor::setHidden(app, !hidden);
     ImGui::Separator();
     if (ImGui::MenuItem("Delete", "Del")) editor::deleteSelection(app);
+    spot(5, 1);
     ImGui::EndPopup();
 }
 
-// The eye toggle in the last column (on a selected row: the whole selection).
-void eyeButton(App& app, uint32_t body, uint32_t robot, bool hidden) {
+// The eye toggle in the last column (on a selected row: the whole selection). The rows under it ignore clicks
+// while the mouse is on an eye (their row spans the eye's column).
+bool g_eyeHoverPrev = false, g_eyeHoverNow = false;
+bool rowClickable() { return !g_eyeHoverPrev && !g_eyeHoverNow; }
+bool eyeButton(const char* id, bool hidden) {
     float h = ImGui::GetTextLineHeight();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-    if (iconButton("##eye", hidden ? ic::EyeSlash : ic::Eye, ImVec2(h * 1.3f, h), hidden ? "Show (Alt+H shows all)" : "Hide (H)", true)) {
-        bool sel = body ? editor::isSelectedBody(app, body) : editor::isSelectedRobot(app, robot);
-        if (sel) editor::setHidden(app, !hidden);
-        else if (PhysicsObject* o = body ? app.physics.find(body) : nullptr) o->hidden = !hidden;
-        else if (RobotDesc* r = robot ? app.physics.findRobot(robot) : nullptr) r->hidden = !hidden;
-    }
+    bool pressed = iconButton(id, hidden ? ic::EyeSlash : ic::Eye, ImVec2(h * 1.3f, h), hidden ? "Show (Alt+H shows all)" : "Hide (H)", true);
     ImGui::PopStyleVar();
+    g_eyeHoverNow |= ImGui::IsItemHovered();
+    return pressed;
+}
+void itemEye(App& app, uint32_t body, uint32_t robot, bool hidden) {
+    bool pressed = eyeButton("##eye", hidden);
+    spot(body ? 2 : 3, body ? body : robot);
+    if (!pressed) return;
+    if (itemSelected(app, body, robot)) editor::setHidden(app, !hidden);
+    else if (PhysicsObject* o = body ? app.physics.find(body) : nullptr) o->hidden = !hidden;
+    else if (RobotDesc* r = robot ? app.physics.findRobot(robot) : nullptr) r->hidden = !hidden;
+}
+
+struct OutFrame {  // what one Outliner frame collects
+    std::vector<OutItem> rows;  // in display order (Shift+click ranges)
+    bool clicked = false;
+    OutItem hit;
+};
+
+const ImGuiSelectableFlags kRowSel = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap | ImGuiSelectableFlags_AllowDoubleClick;
+
+void objectRow(App& app, const PhysicsObject& o, OutFrame& fr, float indent) {
+    fr.rows.push_back({o.id, 0});
+    ImGui::PushID((int)o.id);
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::Indent(indent);
+    if (!renameField(app, o.id, 0)) {
+        ImVec2 cp = ImGui::GetCursorScreenPos();
+        float r = ImGui::GetFontSize() * 0.28f;
+        ImGui::Indent(r * 2 + 8);
+        if (o.hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1));
+        if (ImGui::Selectable(o.name.c_str(), editor::isSelectedBody(app, o.id), kRowSel)) {
+            fr.clicked = true;
+            fr.hit = {o.id, 0};
+        }
+        if (o.hidden) ImGui::PopStyleColor();
+        spot(0, o.id);
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0) && rowClickable()) beginRename(app, o.id, 0);
+        dragSource(app, o.id, 0, o.name);
+        dropInto(app, o.folder);
+        outlinerContext(app, o.id, 0, o.hidden, o.folder);
+        ImGui::Unindent(r * 2 + 8);
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(cp.x + r + 2, cp.y + ImGui::GetTextLineHeight() * 0.5f), r,
+                                                    ImGui::ColorConvertFloat4ToU32(ImVec4(o.color.r, o.color.g, o.color.b, o.hidden ? 0.4f : 1.0f)));
+    }
+    ImGui::Unindent(indent);
+    ImGui::TableNextColumn();
+    ImGui::TextDisabled("%s%s", shapeName(o.shape), o.type == BodyType::Static ? ", static" : o.type == BodyType::Kinematic ? ", kinematic" : "");
+    ImGui::TableNextColumn();
+    itemEye(app, o.id, 0, o.hidden);
+    ImGui::PopID();
+}
+
+void robotRow(App& app, const RobotDesc& r, OutFrame& fr, float indent) {
+    PhysicsWorld& w = app.physics;
+    fr.rows.push_back({0, r.id});
+    ImGui::PushID((int)(0x40000000u + r.id));
+    const RobotInfo* info = w.robotInfo(r.id);
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::Indent(indent);
+    bool open = false;
+    if (!renameField(app, 0, r.id)) {
+        ImGuiTreeNodeFlags nf = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_AllowOverlap |
+                                (editor::isSelectedRobot(app, r.id) ? ImGuiTreeNodeFlags_Selected : 0) |
+                                (info && !info->joints.empty() ? 0 : ImGuiTreeNodeFlags_Leaf);
+        if (r.hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1));
+        open = ImGui::TreeNodeEx("##robot", nf, "%s %s", icon(ic::Robots).c_str(), r.name.c_str());
+        if (r.hidden) ImGui::PopStyleColor();
+        spot(1, r.id);
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen() && rowClickable()) {
+            fr.clicked = true;
+            fr.hit = {0, r.id};
+            if (ImGui::IsMouseDoubleClicked(0)) beginRename(app, 0, r.id);
+        }
+        dragSource(app, 0, r.id, r.name);
+        dropInto(app, r.folder);
+        outlinerContext(app, 0, r.id, r.hidden, r.folder);
+    }
+    ImGui::Unindent(indent);
+    ImGui::TableNextColumn();
+    if (info) ImGui::TextDisabled("Robot, %zu joints", info->joints.size());
+    else ImGui::TextDisabled("%s", w.compiling() || w.error().empty() ? "loading" : "failed");
+    ImGui::TableNextColumn();
+    itemEye(app, 0, r.id, r.hidden);
+    if (open) {
+        if (info)
+            for (size_t k = 0; k < info->joints.size(); k++) {
+                const RobotJoint& j = info->joints[k];
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::Indent(indent);
+                ImGui::PushID((int)k);
+                bool plotted = g_plot.robot == r.id && g_plot.joint == (int)k;
+                ImGui::TreeNodeEx("##joint", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAllColumns |
+                                                 (plotted ? ImGuiTreeNodeFlags_Selected : 0), "%s", j.name.c_str());
+                if (ImGui::IsItemClicked()) {  // selects the robot and plots this joint on the Robots page
+                    editor::select(app, 0, r.id);
+                    if (j.type >= 2) {
+                        g_plot = {};
+                        g_plot.robot = r.id;
+                        g_plot.joint = (int)k;
+                    }
+                }
+                if (ImGui::IsItemHovered() && j.type >= 2) ImGui::SetTooltip("Click: plot it on the Robots page");
+                ImGui::PopID();
+                ImGui::Unindent(indent);
+                ImGui::TableNextColumn();
+                const char* jt[] = {"free joint", "ball joint", "slide joint", "hinge joint"};
+                ImGui::TextDisabled("%s", jt[std::clamp(j.type, 0, 3)]);
+                ImGui::TableNextColumn();
+            }
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
+}
+
+// A group: its row (click selects everything in it, double-click renames, drop rows onto it) and its items.
+void folderRows(App& app, const std::string& folder, int index, OutFrame& fr) {
+    PhysicsWorld& w = app.physics;
+    bool folderMatch = filterMatch(folder);
+    int count = 0, selected = 0, hidden = 0;
+    bool anyMatch = folderMatch;
+    for (const PhysicsObject& o : w.objects())
+        if (o.folder == folder) {
+            count++, selected += editor::isSelectedBody(app, o.id), hidden += o.hidden;
+            anyMatch |= filterMatch(o.name);
+        }
+    for (const RobotDesc& r : w.robots())
+        if (!r.transient && r.folder == folder) {
+            count++, selected += editor::isSelectedRobot(app, r.id), hidden += r.hidden;
+            anyMatch |= filterMatch(r.name);
+        }
+    if (!anyMatch) return;
+    ImGui::PushID(("folder/" + folder).c_str());
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    bool open = true;
+    bool allHidden = count > 0 && hidden == count;
+    if (!renameField(app, 0, 0, &folder)) {
+        ImGuiTreeNodeFlags nf = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAllColumns |
+                                ImGuiTreeNodeFlags_AllowOverlap | (count && selected == count ? ImGuiTreeNodeFlags_Selected : 0);
+        bool isOpen = ImGui::TreeNodeGetOpen(ImGui::GetID("##folder"));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.93f, 0.80f, 0.45f, allHidden ? 0.5f : 1.0f));
+        open = ImGui::TreeNodeEx("##folder", nf, "%s", icon(isOpen ? 0xe256 : 0xe24a).c_str());
+        ImGui::PopStyleColor();
+        spot(4, (uint32_t)index);
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen() && rowClickable()) {
+            editor::selectFolder(app, folder, ImGui::GetIO().KeyCtrl);
+            if (ImGui::IsMouseDoubleClicked(0)) beginRenameFolder(folder);
+        }
+        dropInto(app, folder);
+        if (ImGui::BeginPopupContextItem("##fctx")) {
+            if (ImGui::MenuItem("Rename", "F2")) beginRenameFolder(folder);
+            if (ImGui::MenuItem("Select contents")) editor::selectFolder(app, folder, false);
+            if (ImGui::MenuItem(allHidden ? "Show contents" : "Hide contents")) {
+                editor::selectFolder(app, folder, false);
+                editor::setHidden(app, !allHidden);
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Ungroup")) editor::ungroup(app, folder);
+            if (ImGui::MenuItem("Delete group and contents")) editor::deleteFolder(app, folder);
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0, 2);  // (the name after the folder icon)
+        ImGui::TextUnformatted(folder.c_str());
+    }
+    ImGui::TableNextColumn();
+    ImGui::TextDisabled("Group, %d", count);
+    ImGui::TableNextColumn();
+    if (eyeButton("##feye", allHidden)) {
+        for (const PhysicsObject& o : w.objects())
+            if (o.folder == folder) w.find(o.id)->hidden = !allHidden;
+        for (const RobotDesc& r : w.robots())
+            if (r.folder == folder) w.findRobot(r.id)->hidden = !allHidden;
+    }
+    if (open) {
+        float ind = ImGui::GetStyle().IndentSpacing * 0.0f;  // (the tree node already indents its children)
+        for (const PhysicsObject& o : w.objects())
+            if (o.folder == folder && (folderMatch || filterMatch(o.name))) objectRow(app, o, fr, ind);
+        for (const RobotDesc& r : w.robots())
+            if (!r.transient && r.folder == folder && (folderMatch || filterMatch(r.name))) robotRow(app, r, fr, ind);
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
 }
 
 void outlinerWindow(App& app) {
@@ -2176,8 +2425,13 @@ void outlinerWindow(App& app) {
     }
     PhysicsWorld& w = app.physics;
     float fh = ImGui::GetFrameHeight();
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fh - ImGui::GetStyle().ItemSpacing.x);
+    float sp = ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fh * 2 - sp * 2);
     ImGui::InputTextWithHint("##filter", "Search", g_out.filter, sizeof(g_out.filter));
+    ImGui::SameLine();
+    ImGui::BeginDisabled(editor::selectionCount(app) == 0);
+    if (iconButton("##group", 0xe24a, ImVec2(fh, fh), "Group the selection (Ctrl+G)")) editor::groupSelection(app);
+    ImGui::EndDisabled();
     ImGui::SameLine();
     if (iconButton("##add", ic::Add, ImVec2(fh, fh), "Add an object or a robot")) ImGui::OpenPopup("##addmenu");
     if (ImGui::BeginPopup("##addmenu")) {
@@ -2192,134 +2446,24 @@ void outlinerWindow(App& app) {
         ImGui::EndPopup();
     }
 
-    struct Row { uint32_t body, robot; };
-    std::vector<Row> rows;  // in display order (Shift+click ranges)
-    bool clicked = false;
-    Row hit{0, 0};
+    OutFrame fr;
+    g_eyeHoverPrev = g_eyeHoverNow;
+    g_eyeHoverNow = false;
     const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable;
     ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ImVec4(1, 1, 1, 0.018f));
     if (ImGui::BeginTable("##outliner", 3, tf, ImVec2(0, -ImGui::GetTextLineHeightWithSpacing() - 4))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 5.5f);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 6.5f);
         ImGui::TableSetupColumn("##vis", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize, ImGui::GetFontSize() * 1.4f);
         ImGui::TableHeadersRow();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImGuiSelectableFlags sf = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap | ImGuiSelectableFlags_AllowDoubleClick;
-        auto dim = [](bool hidden) { if (hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1)); };
-        auto undim = [](bool hidden) { if (hidden) ImGui::PopStyleColor(); };
 
-        // ---- objects
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        char head[64];
-        snprintf(head, sizeof(head), "Objects  (%zu)", w.objects().size());
-        bool objOpen = ImGui::TreeNodeEx("##objs", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAllColumns, "%s", head);
-        if (objOpen) {
-            for (const PhysicsObject& o : w.objects()) {
-                if (!filterMatch(o.name)) continue;
-                rows.push_back({o.id, 0});
-                ImGui::PushID((int)o.id);
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                if (!renameField(app, o.id, 0)) {
-                    ImVec2 cp = ImGui::GetCursorScreenPos();
-                    float r = ImGui::GetFontSize() * 0.28f;
-                    ImGui::Indent(r * 2 + 8);
-                    dim(o.hidden);
-                    bool sel = editor::isSelectedBody(app, o.id);
-                    if (ImGui::Selectable(o.name.c_str(), sel, sf)) {
-                        clicked = true;
-                        hit = {o.id, 0};
-                    }
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                        editor::select(app, o.id, 0);
-                        editor::focusSelection(app);
-                    }
-                    undim(o.hidden);
-                    ImGui::Unindent(r * 2 + 8);
-                    dl->AddCircleFilled(ImVec2(cp.x + r + 2, cp.y + ImGui::GetTextLineHeight() * 0.5f), r,
-                                        ImGui::ColorConvertFloat4ToU32(ImVec4(o.color.r, o.color.g, o.color.b, o.hidden ? 0.4f : 1.0f)));
-                    outlinerContext(app, o.id, 0, o.hidden);
-                }
-                ImGui::TableNextColumn();
-                ImGui::TextDisabled("%s%s", shapeName(o.shape), o.type == BodyType::Static ? ", static" : o.type == BodyType::Kinematic ? ", kinematic" : "");
-                ImGui::TableNextColumn();
-                eyeButton(app, o.id, 0, o.hidden);
-                ImGui::PopID();
-            }
-            ImGui::TreePop();
-        }
-
-        // ---- robots (open: their joints)
-        size_t nRobots = 0;
-        for (const RobotDesc& r : w.robots()) nRobots += !r.transient;
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        snprintf(head, sizeof(head), "Robots  (%zu)", nRobots);
-        bool robOpen = ImGui::TreeNodeEx("##robs", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAllColumns, "%s", head);
-        if (robOpen) {
-            for (const RobotDesc& r : w.robots()) {
-                if (r.transient || !filterMatch(r.name)) continue;
-                rows.push_back({0, r.id});
-                ImGui::PushID((int)(0x40000000u + r.id));
-                const RobotInfo* info = w.robotInfo(r.id);
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                bool open = false;
-                if (!renameField(app, 0, r.id)) {
-                    bool sel = editor::isSelectedRobot(app, r.id);
-                    ImGuiTreeNodeFlags nf = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAllColumns |
-                                            (sel ? ImGuiTreeNodeFlags_Selected : 0) | (info && !info->joints.empty() ? 0 : ImGuiTreeNodeFlags_Leaf);
-                    dim(r.hidden);
-                    open = ImGui::TreeNodeEx("##robot", nf, "%s %s", icon(ic::Robots).c_str(), r.name.c_str());
-                    undim(r.hidden);
-                    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen()) {
-                        clicked = true;
-                        hit = {0, r.id};
-                    }
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                        editor::select(app, 0, r.id);
-                        editor::focusSelection(app);
-                    }
-                    outlinerContext(app, 0, r.id, r.hidden);
-                }
-                ImGui::TableNextColumn();
-                if (info) ImGui::TextDisabled("%zu joints", info->joints.size());
-                else ImGui::TextDisabled("%s", w.compiling() || w.error().empty() ? "loading" : "failed");
-                ImGui::TableNextColumn();
-                eyeButton(app, 0, r.id, r.hidden);
-                if (open) {
-                    if (info)
-                        for (size_t k = 0; k < info->joints.size(); k++) {
-                            const RobotJoint& j = info->joints[k];
-                            ImGui::TableNextRow();
-                            ImGui::TableNextColumn();
-                            ImGui::PushID((int)k);
-                            bool plotted = g_plot.robot == r.id && g_plot.joint == (int)k;
-                            ImGui::TreeNodeEx("##joint", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAllColumns |
-                                                             (plotted ? ImGuiTreeNodeFlags_Selected : 0), "%s", j.name.c_str());
-                            if (ImGui::IsItemClicked()) {  // selects the robot and plots this joint on the Robots page
-                                editor::select(app, 0, r.id);
-                                if (j.type >= 2) {
-                                    g_plot = {};
-                                    g_plot.robot = r.id;
-                                    g_plot.joint = (int)k;
-                                }
-                            }
-                            if (ImGui::IsItemHovered() && j.type >= 2) ImGui::SetTooltip("Click: plot it on the Robots page");
-                            ImGui::PopID();
-                            ImGui::TableNextColumn();
-                            const char* jt[] = {"free", "ball", "slide", "hinge"};
-                            ImGui::TextDisabled("%s", jt[std::clamp(j.type, 0, 3)]);
-                            ImGui::TableNextColumn();
-                        }
-                    ImGui::TreePop();
-                }
-                ImGui::PopID();
-            }
-            ImGui::TreePop();
-        }
+        std::vector<std::string> fs = editor::folders(app);
+        for (int i = 0; i < (int)fs.size(); i++) folderRows(app, fs[i], i, fr);
+        for (const PhysicsObject& o : w.objects())
+            if (o.folder.empty() && filterMatch(o.name)) objectRow(app, o, fr, 0.0f);
+        for (const RobotDesc& r : w.robots())
+            if (!r.transient && r.folder.empty() && filterMatch(r.name)) robotRow(app, r, fr, 0.0f);
 
         // ---- the Blender / test scene (read-only here)
         size_t sceneN = app.scene.staticInstances().size();
@@ -2331,38 +2475,49 @@ void outlinerWindow(App& app) {
             ImGui::TextDisabled("%s", app.bridge.connected() ? "Blender" : "static");
             ImGui::TableNextColumn();
         }
+        if (w.objects().empty() && nRobotsShown(app) == 0) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("Empty: add objects with + or import a robot.");
+        }
+        // ---- the space below the rows: dropping there takes items out of their group
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::Dummy(ImVec2(ImGui::GetContentRegionAvail().x, std::max(ImGui::GetContentRegionAvail().y, ImGui::GetFrameHeight() * 2)));
+        spot(6, 0);
+        dropInto(app, "");
         ImGui::EndTable();
     }
     ImGui::PopStyleColor();
 
-    if (clicked) {
+    if (fr.clicked) {
         ImGuiIO& io = ImGui::GetIO();
         bool inRange = false;
         if (io.KeyShift && (g_out.anchorBody || g_out.anchorRobot)) {
             int ia = -1, ib = -1;
-            for (int i = 0; i < (int)rows.size(); i++) {
-                if (rows[i].body == g_out.anchorBody && rows[i].robot == g_out.anchorRobot) ia = i;
-                if (rows[i].body == hit.body && rows[i].robot == hit.robot) ib = i;
+            for (int i = 0; i < (int)fr.rows.size(); i++) {
+                if (fr.rows[i].body == g_out.anchorBody && fr.rows[i].robot == g_out.anchorRobot) ia = i;
+                if (fr.rows[i].body == fr.hit.body && fr.rows[i].robot == fr.hit.robot) ib = i;
             }
             if (ia >= 0 && ib >= 0) {
                 inRange = true;
                 if (!io.KeyCtrl) editor::clearSelection(app);
                 for (int i = std::min(ia, ib); i <= std::max(ia, ib); i++)
-                    if (i != ib) editor::select(app, rows[i].body, rows[i].robot, editor::Pick::Add);
-                editor::select(app, hit.body, hit.robot, editor::Pick::Add);
+                    if (i != ib) editor::select(app, fr.rows[i].body, fr.rows[i].robot, editor::Pick::Add);
+                editor::select(app, fr.hit.body, fr.hit.robot, editor::Pick::Add);
             }
         }
         if (!inRange) {
-            editor::select(app, hit.body, hit.robot, io.KeyCtrl ? editor::Pick::Toggle : editor::Pick::Replace);
-            g_out.anchorBody = hit.body;
-            g_out.anchorRobot = hit.robot;
+            editor::select(app, fr.hit.body, fr.hit.robot, io.KeyCtrl ? editor::Pick::Toggle : editor::Pick::Replace);
+            g_out.anchorBody = fr.hit.body;
+            g_out.anchorRobot = fr.hit.robot;
         }
     }
     // F2 renames the active item; a click on the empty space below the rows clears the selection.
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_F2))
         beginRename(app, app.selectedBody, app.selectedRobot);
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseClicked(0) && !ImGui::IsAnyItemHovered() &&
-        !ImGui::IsAnyItemActive())
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseClicked(0) && !ImGui::IsAnyItemActive() &&
+        !ImGui::IsAnyItemHovered())
         editor::clearSelection(app);
     ImGui::TextDisabled("%zu objects · %zu robots · %d selected", w.objects().size(), nRobotsShown(app), editor::selectionCount(app));
     ImGui::End();
@@ -2710,7 +2865,8 @@ void helpWindow(App& app) {
         row("Del", "Delete the selection");
         row("H / Alt+H", "Hide the selection / show everything");
         row("F", "Frame the selection");
-        row("F2", "Rename (in the Outliner)");
+        row("F2 / double-click", "Rename (in the Outliner)");
+        row("Ctrl+G / Ctrl+Shift+G", "Group the selection / take it out of its group");
         row("During Play", "Arrows/WASD walk, Space jump, RMB look, LMB grab, wheel push/pull");
         row("N", "Toggle properties");
         row("Ctrl + Space", "Hide / show the whole UI");
@@ -2797,9 +2953,19 @@ void shutdown() {
     ImGui::DestroyContext();
 }
 
+std::function<void()> g_testInput;
+void setTestInput(std::function<void()> fn) { g_testInput = std::move(fn); }
+bool outlinerSpot(int what, uint32_t id, float& x, float& y) {
+    auto it = g_spots.find(((uint64_t)what << 32) | id);
+    if (it == g_spots.end()) return false;
+    x = it->second.x, y = it->second.y;
+    return true;
+}
+
 void newFrame() {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplGlfw_NewFrame();
+    if (g_testInput) g_testInput();
     ImGui::NewFrame();
 }
 
@@ -2830,8 +2996,8 @@ void build(App& app) {
             if (ImGui::BeginMenu("Edit")) {
                 bool sim = app.physics.simulating();
                 std::string u = editor::undoLabel(app), r = editor::redoLabel(app);
-                if (ImGui::MenuItem(u.empty() ? "Undo" : ("Undo  " + u).c_str(), "Ctrl+Z", false, !u.empty() && !sim)) editor::undo(app);
-                if (ImGui::MenuItem(r.empty() ? "Redo" : ("Redo  " + r).c_str(), "Ctrl+Y", false, !r.empty() && !sim)) editor::redo(app);
+                if (ImGui::MenuItem(u.empty() ? "Undo" : ("Undo  " + u).c_str(), "Ctrl+Z", false, !u.empty())) editor::undo(app);
+                if (ImGui::MenuItem(r.empty() ? "Redo" : ("Redo  " + r).c_str(), "Ctrl+Y", false, !r.empty())) editor::redo(app);
                 ImGui::Separator();
                 bool any = editor::selectionCount(app) > 0;
                 bool clip = !app.editor.clipObjects.empty() || !app.editor.clipRobots.empty();
@@ -2846,6 +3012,8 @@ void build(App& app) {
                 ImGui::Separator();
                 if (ImGui::MenuItem("Select all", "Ctrl+A", false, !sim)) editor::selectAll(app);
                 if (ImGui::MenuItem("Select none", "Esc", false, any)) editor::clearSelection(app);
+                if (ImGui::MenuItem("Group selection", "Ctrl+G", false, any)) editor::groupSelection(app);
+                if (ImGui::MenuItem("Remove from group", "Ctrl+Shift+G", false, any)) editor::moveToFolder(app, "");
                 if (ImGui::MenuItem("Frame selection", "F", false, any)) editor::focusSelection(app);
                 if (ImGui::MenuItem("Hide selection", "H", false, any)) {
                     editor::setHidden(app, true);

@@ -222,7 +222,7 @@ made from electro.png). Desktop shortcut: `Desktop\Electro.lnk` -> build\Electro
   Home frames everything, Shift+\` enters walk mode, N toggles properties, Ctrl+Space hides the UI, F12 takes a screenshot.
 - **Editor:** arrow keys / Page Up-Down fly the camera. Left mouse selects and drags physics objects and robots
   (Ctrl = up/down, Shift+click adds to / removes from the selection; dragging a selected item moves the whole
-  selection). Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) undo / redo, Ctrl+C / X / V copy / cut / paste, Ctrl+D or Shift+D
+  selection). Ctrl+G groups the selection (Outliner), Ctrl+Shift+G takes it out of its group. Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) undo / redo, Ctrl+C / X / V copy / cut / paste, Ctrl+D or Shift+D
   duplicates, Del deletes, Ctrl+A selects all, Esc selects nothing, H hides, Alt+H shows all, F frames the
   selection, F2 renames (Outliner). Everything is also in the Edit menu.
   Q / W / E pick the Select / Move / Rotate gizmo (also in the toolbar, with a World / Local axes toggle and the
@@ -478,10 +478,14 @@ Caches that depend on scene changes:
     `kCategories[]`, each tab is a `xxxPage(App&)` function, drawn by `drawPage()`. The pop-out button (or
     View > Pages as panels) opens a page in its own dockable window (`g_popped[]`, title `Name###pageN`);
     the rail then focuses that window. **Training Curves** shows the live training plots on its own.
-  - **Outliner** (`outlinerWindow`): objects and robots (robots open to their joints; clicking a joint plots
-    it on the Robots page), search, add menu, eye (hide), inline rename (F2 / context menu), click / Ctrl+click /
-    Shift+click range selection, double-click frames, context menu (rename, focus, duplicate, copy, paste,
-    hide, delete). Which panels are open is saved in ui.ini (`[Electro][Panels]`, a settings handler).
+  - **Outliner** (`outlinerWindow`): groups (folders) first, then loose objects and robots (robots open to
+    their joints; clicking a joint plots it on the Robots page). Search, group button (Ctrl+G), add menu, eye
+    (hide), inline rename (double-click or F2), click / Ctrl+click / Shift+click range selection, drag rows onto
+    a group (or onto loose rows / the empty space: out of it), context menus (items: rename, focus, group,
+    move to group, duplicate, copy, paste, hide, delete; groups: rename, select, hide, ungroup, delete with
+    contents). Clicking a group selects its items (move them together). The eye column is drawn over the
+    rows' span: rows ignore clicks while an eye is hovered (`rowClickable`). Which panels are open is saved in
+    ui.ini (`[Electro][Panels]`, a settings handler).
 - **Overlays:** physics selection box, grab line and walker crosshair (`physicsOverlay`), the navigation gizmo,
   the stats card and toasts.
 
@@ -632,6 +636,13 @@ Caches that depend on scene changes:
 - **Clipboard:** copies of the objects / robot descriptions; each paste lands 0.5 m further along X and Y.
   Pasted / duplicated names are made unique (`Box.007`, `go2 (2)`); `addObject` / `addRobotCopy`.
 - **Hidden** (`PhysicsObject::hidden`, `RobotDesc::hidden`, saved): not drawn, not pickable, still simulated.
+- **Groups:** `folder` on objects and robots (saved, undoable); a group exists while it has items.
+  `groupSelection`, `moveToFolder`, `selectFolder`, `renameFolder`, `ungroup`, `deleteFolder`.
+- Undo / redo also work while simulating (deleting, adding, renaming during Play); a restored object comes back
+  at its editor pose.
+- Test of the Outliner through real input: `--robot <go2 scene.xml> --phys-script outliner --capture-frames 360`
+  injects ImGui mouse / key events (`gui::setTestInput`, positions from `gui::outlinerSpot`) and calls the GLFW
+  key callback; prints `OUTLINER PASSED`.
 - Test: `--grid 1 --phys-script editor --capture x.bmp --capture-frames 90` prints `EDITOR ... ok` lines and
   `EDITOR PASSED`.
 - `importRobot()` places a robot where the view centre hits the floor.

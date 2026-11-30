@@ -4,6 +4,10 @@
 #endif
 #include "policy.h"
 #include "gui.h"
+#include <imgui.h>
+#include <imgui_internal.h>
+#include <deque>
+#include <functional>
 #include "physics_app.h"
 #include "settings.h"
 
@@ -899,6 +903,188 @@ int main(int argc, char** argv) {
                     app.selectedRobot = 0;
                     app.selectedBody = gizmoBox;
                     app.xgizmo.mode = std::getenv("BRT_GIZMO_ROTATE") ? tgizmo::Mode::Rotate : tgizmo::Mode::Move;
+                }
+            }
+            // "outliner": the Outliner driven by injected mouse / keyboard input (ImGui events + the GLFW key
+            // callback, like a user): eye buttons, row selection, Delete + Ctrl+Z, F2 rename.
+            if (app.opt.physScript == "outliner") {
+                static bool started = false;
+                static uint64_t f0 = 0;
+                static uint32_t A = 0, B = 0, R = 0;
+                static int fails = 0;
+                static std::deque<std::function<void()>> frames;  // one entry per frame of input
+                PhysicsWorld& w = app.physics;
+                auto check = [&](const char* what, bool ok) {
+                    printf("OUTLINER %-30s %s%c", what, ok ? "ok" : "FAIL", 10);
+                    fails += !ok;
+                };
+                auto click = [&](int what, uint32_t id, int button) {
+                    float x = 0, y = 0;
+                    if (!gui::outlinerSpot(what, id, x, y)) {
+                        printf("OUTLINER no spot %d %u%c", what, id, 10);
+                        return;
+                    }
+                    frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); });
+                    frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(button, true); });
+                    frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(button, false); });
+                    frames.push_back([] {});
+                };
+                auto key = [&](int glfwKey, ImGuiKey ik, bool ctrl) {  // press + release: GLFW callback first, then ImGui
+                    GLFWwindow* win = app.window;
+                    frames.push_back([=] {
+                        if (ctrl) ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+                        keyCallback(win, glfwKey, 0, GLFW_PRESS, ctrl ? GLFW_MOD_CONTROL : 0);
+                        ImGui::GetIO().AddKeyEvent(ik, true);
+                    });
+                    frames.push_back([=] {
+                        ImGui::GetIO().AddKeyEvent(ik, false);
+                        if (ctrl) ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+                    });
+                    frames.push_back([] {});
+                };
+                if (!started) {
+                    started = true;
+                    f0 = frameIndex;
+                    w.settings.walker = false;
+                    A = w.add(ShapeType::Box, glm::vec3(0.0f, 0.0f, 0.5f));
+                    B = w.add(ShapeType::Box, glm::vec3(2.0f, 0.0f, 0.5f));
+                    w.changed();
+                    editor::clearSelection(app);
+                    gui::setTestInput([] {
+                        if (frames.empty()) return;
+                        auto f = std::move(frames.front());
+                        frames.pop_front();
+                        f();
+                    });
+                }
+                uint64_t f = frameIndex - f0;
+                if (f == 10) click(2, A, 0);
+                else if (f == 20) {
+                    check("eye hides", w.find(A)->hidden);
+                    click(2, A, 0);
+                } else if (f == 30) {
+                    check("eye shows again", !w.find(A)->hidden);
+                    click(0, B, 0);
+                } else if (f == 40) {
+                    check("row click selects", app.selectedBody == B && editor::selectionCount(app) == 1);
+                    key(GLFW_KEY_DELETE, ImGuiKey_Delete, false);
+                } else if (f == 50) {
+                    check("Del deletes", w.find(B) == nullptr);
+                    key(GLFW_KEY_Z, ImGuiKey_Z, true);
+                } else if (f == 60) {
+                    check("Ctrl+Z brings it back", w.find(B) != nullptr);
+                    click(0, A, 0);
+                } else if (f == 70) {
+                    key(GLFW_KEY_F2, ImGuiKey_F2, false);
+                } else if (f == 80) {
+                    frames.push_back([] { for (char c : std::string("Zed")) ImGui::GetIO().AddInputCharacter(c); });
+                    frames.push_back([] {});
+                    frames.push_back([] { ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true); });
+                    frames.push_back([] { ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false); });
+                    frames.push_back([] {});
+                } else if (f == 95) {
+                    check("F2 rename", w.find(A)->name == "Zed");
+                    click(0, A, 1);  // right-click: context menu
+                } else if (f == 105) {
+                    check("context menu opens", ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId));
+                    ImGui::GetCurrentContext()->OpenPopupStack.resize(0);  // (closed, as a click elsewhere would)
+                } else if (f == 115) {
+                    // ---- the same on the first robot (--robot), if any
+                    R = w.robots().empty() ? 0 : w.robots().front().id;
+                    if (R) click(3, R, 0);
+                    else f0 -= 85;  // (no robot: skip to the next part)
+                } else if (f == 125 && R) {
+                    check("robot eye hides", w.findRobot(R) && w.findRobot(R)->hidden);
+                    click(3, R, 0);
+                } else if (f == 135 && R) {
+                    check("robot eye shows again", w.findRobot(R) && !w.findRobot(R)->hidden);
+                    click(1, R, 0);
+                } else if (f == 145 && R) {
+                    check("robot row selects", app.selectedRobot == R && editor::selectionCount(app) == 1);
+                    key(GLFW_KEY_DELETE, ImGuiKey_Delete, false);
+                } else if (f == 155 && R) {
+                    check("robot Del deletes", w.findRobot(R) == nullptr);
+                    key(GLFW_KEY_Z, ImGuiKey_Z, true);
+                } else if (f == 165 && R) {
+                    check("robot Ctrl+Z brings it back", w.findRobot(R) != nullptr);
+                    click(1, R, 0);
+                } else if (f == 175 && R) {
+                    key(GLFW_KEY_F2, ImGuiKey_F2, false);
+                } else if (f == 185 && R) {
+                    frames.push_back([] { for (char c : std::string("Arm")) ImGui::GetIO().AddInputCharacter(c); });
+                    frames.push_back([] {});
+                    frames.push_back([] { ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true); });
+                    frames.push_back([] { ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false); });
+                    frames.push_back([] {});
+                } else if (f == 200) {
+                    if (R) check("robot F2 rename", w.findRobot(R) && w.findRobot(R)->name == "Arm");
+                    click(0, B, 1);  // right-click B, then its menu's Delete
+                } else if (f == 210) {
+                    float x, y;
+                    if (gui::outlinerSpot(5, 1, x, y)) {
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([] {});
+                    } else check("context menu Delete found", false);
+                } else if (f == 220) {
+                    check("context menu Delete", w.find(B) == nullptr);
+                    key(GLFW_KEY_Z, ImGuiKey_Z, true);
+                } else if (f == 230) {
+                    check("Ctrl+Z after menu Delete", w.find(B) != nullptr);
+                    float x, y;  // double-click A's name: rename
+                    if (gui::outlinerSpot(0, A, x, y)) {
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([] {});
+                        frames.push_back([] { for (char c : std::string("Dbl")) ImGui::GetIO().AddInputCharacter(c); });
+                        frames.push_back([] { ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true); });
+                        frames.push_back([] { ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false); });
+                        frames.push_back([] {});
+                    }
+                } else if (f == 245) {
+                    check("double-click rename", w.find(A)->name == "Dbl");
+                    editor::select(app, A, 0);
+                    editor::select(app, B, 0, editor::Pick::Add);
+                    key(GLFW_KEY_G, ImGuiKey_G, true);  // Ctrl+G
+                } else if (f == 255) {
+                    check("Ctrl+G groups", w.find(A)->folder == "Group 1" && w.find(B)->folder == "Group 1");
+                    editor::clearSelection(app);
+                    click(4, 0, 0);  // the group's row
+                } else if (f == 265) {
+                    check("group row selects its items", editor::isSelectedBody(app, A) && editor::isSelectedBody(app, B));
+                    editor::clearSelection(app);
+                    float x0, y0, x1, y1;  // drag A's row onto the empty space: out of the group
+                    if (gui::outlinerSpot(0, A, x0, y0) && gui::outlinerSpot(6, 0, x1, y1)) {
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x0, y0); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        for (int k = 1; k <= 8; k++)
+                            frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x0 + (x1 - x0) * k / 8, y0 + (y1 - y0) * k / 8); });
+                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([] {});
+                    } else check("drag spots found", false);
+                } else if (f == 285) {
+                    check("drag out of the group", w.find(A)->folder.empty() && w.find(B)->folder == "Group 1");
+                    key(GLFW_KEY_Z, ImGuiKey_Z, true);
+                } else if (f == 295) {
+                    check("undo the drag", w.find(A)->folder == "Group 1");
+                    physapp::play(app);
+                } else if (f == 305) {
+                    editor::select(app, B, 0);
+                    key(GLFW_KEY_DELETE, ImGuiKey_Delete, false);
+                } else if (f == 315) {
+                    check("Del while playing", w.find(B) == nullptr);
+                    key(GLFW_KEY_Z, ImGuiKey_Z, true);
+                } else if (f == 325) {
+                    check("Ctrl+Z while playing", w.find(B) != nullptr && w.simulating());
+                    physapp::stop(app);
+                } else if (f == 335) {
+                    printf("OUTLINER %s (%d failed)%c", fails ? "FAILED" : "PASSED", fails, 10);
+                    fflush(stdout);
+                    gui::setTestInput(nullptr);
                 }
             }
             // "editor": undo / redo, multi-selection group moves, snapping, copy / paste, hide (stages a few frames

@@ -13,8 +13,8 @@ namespace {
 
 bool sameRobot(const RobotDesc& a, const RobotDesc& b, bool ignorePose) {
     return a.id == b.id && a.name == b.name && a.path == b.path && a.position == b.position && a.yaw == b.yaw &&
-           (ignorePose || a.initPose == b.initPose) && a.ctrl == b.ctrl && a.gains == b.gains && a.policy == b.policy &&
-           a.hidden == b.hidden;
+           (ignorePose || (a.initPose == b.initPose && a.ctrl == b.ctrl)) && a.gains == b.gains && a.policy == b.policy &&
+           a.hidden == b.hidden && a.folder == b.folder;
 }
 
 // 0: same scene, 1: only differences that are not edits (joint poses streamed from the hardware), 2: an edit.
@@ -126,10 +126,6 @@ void tick(App& a) {
     syncSelection(a);
     State& e = a.editor;
     PhysicsWorld& w = a.physics;
-    if (w.simulating()) {  // (edits made while simulating are adopted on Stop, not recorded)
-        e.settle = 2;
-        return;
-    }
     if (!e.haveLast || e.settle > 0) {
         capture(a, e.last);
         e.haveLast = true;
@@ -160,7 +156,6 @@ void tick(App& a) {
 
 bool undo(App& a) {
     State& e = a.editor;
-    if (!editing(a, "undo")) return false;
     if (e.undo.empty()) {
         a.toast("Nothing to undo");
         return false;
@@ -179,7 +174,6 @@ bool undo(App& a) {
 
 bool redo(App& a) {
     State& e = a.editor;
-    if (!editing(a, "redo")) return false;
     if (e.redo.empty()) {
         a.toast("Nothing to redo");
         return false;
@@ -406,6 +400,77 @@ void focusSelection(App& a) {
     a.followBlender = false;
     a.camera.pivot = (lo + hi) * 0.5f;
     a.camera.distance = std::clamp(glm::length(hi - lo) * 1.6f, 1.0f, 200.0f);
+}
+
+// ------------------------------------------------------------------ outliner groups
+std::vector<std::string> folders(const App& a) {
+    std::vector<std::string> out;
+    auto add = [&](const std::string& f) {
+        if (!f.empty() && std::find(out.begin(), out.end(), f) == out.end()) out.push_back(f);
+    };
+    for (const PhysicsObject& o : a.physics.objects()) add(o.folder);
+    for (const RobotDesc& r : a.physics.robots())
+        if (!r.transient) add(r.folder);
+    return out;
+}
+
+std::string groupSelection(App& a) {
+    syncSelection(a);
+    if (!selectionCount(a)) return "";
+    std::vector<std::string> have = folders(a);
+    std::string name;
+    for (int n = 1;; n++) {
+        name = "Group " + std::to_string(n);
+        if (std::find(have.begin(), have.end(), name) == have.end()) break;
+    }
+    moveToFolder(a, name);
+    return name;
+}
+
+void moveToFolder(App& a, const std::string& folder) {
+    syncSelection(a);
+    PhysicsWorld& w = a.physics;
+    for (uint32_t id : a.editor.bodies)
+        if (PhysicsObject* o = w.find(id)) o->folder = folder;
+    for (uint32_t id : a.editor.robots)
+        if (RobotDesc* r = w.findRobot(id)) r->folder = folder;
+}
+
+void selectFolder(App& a, const std::string& folder, bool add) {
+    if (!add) clearSelection(a);
+    uint32_t firstBody = 0, firstRobot = 0;
+    for (const PhysicsObject& o : a.physics.objects())
+        if (o.folder == folder) {
+            a.editor.bodies.insert(o.id);
+            if (!firstBody) firstBody = o.id;
+        }
+    for (const RobotDesc& r : a.physics.robots())
+        if (!r.transient && r.folder == folder) {
+            a.editor.robots.insert(r.id);
+            if (!firstRobot) firstRobot = r.id;
+        }
+    if (!a.selectedBody && !a.selectedRobot) {  // (the active item: the group's first)
+        a.selectedBody = firstBody;
+        a.selectedRobot = firstBody ? 0 : firstRobot;
+    }
+    a.editor.prevBody = a.selectedBody;
+    a.editor.prevRobot = a.selectedRobot;
+}
+
+void renameFolder(App& a, const std::string& from, const std::string& to) {
+    if (from.empty() || from == to) return;
+    PhysicsWorld& w = a.physics;
+    for (const PhysicsObject& o : w.objects())
+        if (o.folder == from) w.find(o.id)->folder = to;
+    for (const RobotDesc& r : w.robots())
+        if (r.folder == from) w.findRobot(r.id)->folder = to;
+}
+
+void ungroup(App& a, const std::string& folder) { renameFolder(a, folder, std::string()); }
+
+void deleteFolder(App& a, const std::string& folder) {
+    selectFolder(a, folder, false);
+    deleteSelection(a);
 }
 
 // ------------------------------------------------------------------ snapping, group moves
