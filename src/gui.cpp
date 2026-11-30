@@ -4,6 +4,7 @@
 #include "physics_app.h"
 #include "policy.h"
 #include "settings.h"
+#include "servo_library.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -1265,6 +1266,16 @@ void physicsPage(App& app) {
 
     graspSettings(app);
 
+    sectionLabel("Sim-to-real");
+    changed |= ui::Checkbox("Honour URDF limits", &ps.urdfLimits);
+    helpMarker("A URDF's <limit effort velocity>: the servos Electro adds give at most that torque / force and move at most "
+               "that speed. Servo presets (Robots page) override them per motor.");
+    ui::SliderFloat("Sensor noise", &ps.sensorNoise, 0.0f, 3.0f, ps.sensorNoise > 0.0f ? "%.2fx training" : "off (exact)");
+    helpMarker("Trained policies see their sensors (joint angles, speeds, IMU) with this much random noise: 1x = the noise "
+               "they were trained with. Use it to check a policy copes with real, imperfect sensors.");
+    ui::SliderFloat("Sensor delay", &ps.sensorDelayMs, 0.0f, 100.0f, ps.sensorDelayMs > 0.0f ? "%.0f ms" : "none");
+    helpMarker("Trained policies see their sensors this late (a real robot's readings arrive a few ms old).");
+
     sectionLabel("World");
     changed |= ui::DragFloat3("Gravity", &ps.gravity.x, 0.05f, -100.0f, 100.0f, "%.2f");
     ui::SliderFloat("Time scale", &ps.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
@@ -1338,6 +1349,164 @@ struct RobotPlot {
 };
 RobotPlot g_plot;
 bool g_showGains = false;
+
+// ------------------------------------------------------------------ servos (sim-to-real)
+bool g_showServoLib = false;
+int g_servoSel = 0;
+
+std::string servoSummary(const ServoPreset& p) {
+    char b[160];
+    snprintf(b, sizeof(b), "%.1f kg*cm (%.2f N*m), %.2f s/60 deg, deadband %.1f deg, backlash %.1f deg, delay %.0f ms",
+             servolib::nmToKgcm(p.torque), p.torque, servolib::radSToSecPer60(p.speed), p.deadband * 57.2958f,
+             p.backlash * 57.2958f, p.delay * 1000.0f);
+    return b;
+}
+
+// A combo of the presets; "" = the first entry (`none`). Returns true when changed.
+bool presetCombo(const char* id, std::string& value, const char* none) {
+    std::string shown = value.empty() ? none : value;
+    bool changed = false;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::BeginCombo(id, shown.c_str())) {
+        if (ImGui::Selectable(none, value.empty())) value.clear(), changed = true;
+        for (const ServoPreset& p : servolib::all()) {
+            if (ImGui::Selectable(p.name.c_str(), value == p.name)) value = p.name, changed = true;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s%s%s", servoSummary(p).c_str(), p.note.empty() ? "" : "\n", p.note.c_str());
+        }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
+void servoSection(App& app, RobotDesc& rd, const RobotInfo* info) {
+    sectionLabel("Servos (real-world behaviour)");
+    bool changed = ui::row("Whole robot", [&](const char*) { return presetCombo("##robotservo", rd.servoPreset, "Ideal (no limits)"); });
+    helpMarker("Make the simulated servos behave like the real ones: their stall torque (falling with speed), speed, "
+               "deadband, gear backlash and command delay. Pick one for the whole robot, then change single motors "
+               "below. Ideal: Electro's own strong servos. Applies to position servos on rotating joints.");
+    if (info && ImGui::TreeNodeEx("Per motor", ImGuiTreeNodeFlags_SpanAvailWidth)) {
+        for (const RobotActuator& a : info->actuators) {
+            if (a.kind != ActuatorKind::Position || a.joint < 0 || info->joints[a.joint].type != 3) continue;
+            ImGui::PushID(a.index);
+            std::string v;
+            if (auto it = rd.jointServo.find(a.name); it != rd.jointServo.end()) v = it->second;
+            if (ui::row(a.name.c_str(), [&](const char*) { return presetCombo("##j", v, "(as the whole robot)"); })) {
+                if (v.empty()) rd.jointServo.erase(a.name);
+                else rd.jointServo[a.name] = v;
+                changed = true;
+            }
+            const ServoPreset* sp = app.physics.servoPresetFor(rd, a);
+            if (!sp && (a.urdfEffort > 0.0f || a.urdfVelocity > 0.0f) && app.physics.settings.urdfLimits)
+                ImGui::TextDisabled("    URDF limits: %.2f N*m, %.2f rad/s", a.urdfEffort, a.urdfVelocity);
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
+    if (ImGui::Button((icon(ic::Add) + "  Servo library...").c_str())) g_showServoLib = true;
+    ImGui::SameLine();
+    ImGui::TextDisabled("built-in presets and your own");
+    if (changed) app.physics.changed();
+}
+
+// The library: built-in presets (read only: duplicate to change one) and the user's own, saved in their profile.
+void servoLibraryWindow(App& app) {
+    if (!g_showServoLib) return;
+    float scale = ImGui::GetStyle().FontScaleDpi;
+    ImGui::SetNextWindowSize(ImVec2(640 * scale, 430 * scale), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    if (!ImGui::Begin("Servo Library", &g_showServoLib, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+    const auto& all = servolib::all();
+    auto& user = servolib::user();
+    int nb = (int)all.size() - (int)user.size();
+    g_servoSel = std::clamp(g_servoSel, 0, std::max(0, (int)all.size() - 1));
+    ImGui::BeginChild("##list", ImVec2(ImGui::GetFontSize() * 15, 0), ImGuiChildFlags_Borders);
+    ImGui::TextDisabled("Built-in");
+    for (int i = 0; i < (int)all.size(); i++) {
+        if (i == nb) {
+            ImGui::Separator();
+            ImGui::TextDisabled("Yours");
+        }
+        if (ImGui::Selectable((all[i].name + "##s" + std::to_string(i)).c_str(), g_servoSel == i)) g_servoSel = i;
+    }
+    if (user.empty()) ImGui::TextDisabled("  (none yet: New or Duplicate)");
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("##edit", ImVec2(0, 0));
+    auto rename = [&](const std::string& from, const std::string& to) {  // (robots keep using a renamed preset)
+        for (const RobotDesc& r : app.physics.robots())
+            if (RobotDesc* d = app.physics.findRobot(r.id)) {
+                if (d->servoPreset == from) d->servoPreset = to;
+                for (auto& [k, v] : d->jointServo)
+                    if (v == from) v = to;
+            }
+    };
+    if (ImGui::Button((icon(ic::Add) + "  New").c_str())) {
+        ServoPreset p;
+        p.name = servolib::uniqueName("My servo");
+        p.torque = servolib::kgcmToNm(10.0f), p.speed = servolib::secPer60ToRadS(0.15f);
+        p.deadband = 0.5f * 0.0174533f, p.backlash = 1.0f * 0.0174533f, p.delay = 0.02f;
+        user.push_back(p);
+        servolib::save();
+        g_servoSel = (int)servolib::all().size() - 1;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Duplicate") && g_servoSel < (int)all.size()) {
+        ServoPreset p = all[g_servoSel];
+        p.builtin = false;
+        p.name = servolib::uniqueName(p.name + " (copy)");
+        user.push_back(p);
+        servolib::save();
+        g_servoSel = (int)servolib::all().size() - 1;
+    }
+    bool mine = g_servoSel >= nb && g_servoSel < (int)all.size();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!mine);
+    if (ImGui::Button("Delete") && mine) {
+        rename(user[g_servoSel - nb].name, "");
+        user.erase(user.begin() + (g_servoSel - nb));
+        servolib::save();
+        g_servoSel = std::max(0, g_servoSel - 1);
+        app.physics.changed();
+    }
+    ImGui::EndDisabled();
+    ImGui::Separator();
+    if (g_servoSel < (int)servolib::all().size()) {
+        bool edit = g_servoSel >= nb;
+        ServoPreset p = servolib::all()[g_servoSel];
+        ImGui::BeginDisabled(!edit);
+        char name[96];
+        snprintf(name, sizeof(name), "%s", p.name.c_str());
+        bool ch = false;
+        if (ui::InputText("Name", name, sizeof(name)) && name[0] && !servolib::find(name)) {
+            rename(p.name, name);
+            p.name = name, ch = true;
+        }
+        float kgcm = servolib::nmToKgcm(p.torque), s60 = servolib::radSToSecPer60(p.speed);
+        float db = p.deadband * 57.2958f, bl = p.backlash * 57.2958f, dl = p.delay * 1000.0f;
+        if (ui::DragFloat("Stall torque", &kgcm, 0.1f, 0.0f, 500.0f, "%.1f kg*cm")) p.torque = servolib::kgcmToNm(kgcm), ch = true;
+        if (ui::DragFloat("Speed", &s60, 0.005f, 0.01f, 3.0f, "%.3f s / 60 deg")) p.speed = servolib::secPer60ToRadS(s60), ch = true;
+        if (ui::DragFloat("Deadband", &db, 0.05f, 0.0f, 10.0f, "%.2f deg")) p.deadband = db * 0.0174533f, ch = true;
+        if (ui::DragFloat("Backlash", &bl, 0.05f, 0.0f, 15.0f, "%.2f deg")) p.backlash = bl * 0.0174533f, ch = true;
+        if (ui::DragFloat("Delay", &dl, 0.5f, 0.0f, 500.0f, "%.0f ms")) p.delay = dl * 0.001f, ch = true;
+        char note[160];
+        snprintf(note, sizeof(note), "%s", p.note.c_str());
+        if (ui::InputText("Note", note, sizeof(note))) p.note = note, ch = true;
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("= %.3f N*m, %.2f rad/s (%.0f deg/s)", p.torque, p.speed, p.speed * 57.2958f);
+        if (!edit) ImGui::TextDisabled("Built-in (typical datasheet values): Duplicate it to make your own version.");
+        else ImGui::TextDisabled("Saved automatically to %s", servolib::libraryPath().c_str());
+        if (ch && edit) {
+            user[g_servoSel - nb] = p;
+            servolib::save();
+            app.physics.changed();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
 
 // A trained policy driving the robot: pick a training run, drive it with the keyboard or the command sliders.
 void policySection(App& app, RobotDesc& rd) {
@@ -1469,12 +1638,21 @@ void robotPage(App& app) {
         app.selectedRobot = 0;
         return;
     }
+    if (ImGui::Button("Export as Electro simulates it...", ImVec2(-FLT_MIN, 0))) {
+        std::string out = fileDialog(app.window, true, L"MuJoCo model (*.xml)\0*.xml\0", L"Export robot model", L"xml", rd->name + "_electro.xml");
+        std::string e;
+        if (!out.empty()) app.toast(app.physics.exportRobotModel(rd->path, out, e) ? "Exported " + out : "Export failed: " + e);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("A MuJoCo file of this robot with everything Electro adds (URDF fixes, servos, collision pieces) and "
+                          "Electro's floor, time step and solver: open it in MuJoCo or train with it for the same physics.");
     if (!info) {
         ImGui::TextColored(kAccent, "Loading the robot...");
         return;
     }
 
     graspSettings(app);
+    servoSection(app, *rd, info);
     policySection(app, *rd);
 
     // ---- motors
@@ -1965,6 +2143,10 @@ void trainingPage(App& app) {
     ui::Checkbox("Keep them in place", &tr.viewInPlace);
     helpMarker("On: the shown robots stay on their spot like on a treadmill, so you can watch their gait. Off: they walk "
                "around as they do in training. (Training runs every robot at once, so they move in slow motion.)");
+    ui::Checkbox("Train with Electro's physics", &tr.engineModel);
+    helpMarker("The trainer uses the robot exactly as Electro simulates it (Electro's floor, time step, solver and "
+               "contact settings, URDF fixes, servos and collision shapes), so a policy behaves the same when you play it "
+               "here. Off: the robot file with the task's own physics settings (older runs).");
     ui::Checkbox("Lower viewport rate", &tr.lowViewportRate);
     helpMarker("While training, redraw the viewport at 30 fps so the CPU cores go to the training robots.");
     float bw = ImGui::GetContentRegionAvail().x;
@@ -2658,39 +2840,54 @@ void collisionOverlay(App& app) {
 }
 
 // Contacts while simulating: a dot at each contact and an arrow along the push (on the thing a robot presses, or on
-// the second body), its length growing with the force; robot contacts orange with their force in newtons, others blue,
-// overlaps deeper than 6 mm red.
+// the second body), its length growing with the force; robot contacts orange with their force in newtons on a dark tag,
+// others blue, overlaps deeper than 6 mm red. Everything has a dark outline so it reads on any background.
 void contactOverlay(App& app) {
     if (!app.showContacts || !app.physics.simulating()) return;
     static std::vector<ContactInfo> cs;
     app.physics.contacts(cs);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     dl->PushClipRect(g_viewMin, g_viewMax, true);
+    const ImU32 dark = IM_COL32(10, 10, 10, 220);
     for (const ContactInfo& c : cs) {
         bool robot = c.robotA || c.robotB;
-        ImU32 col = c.depth > 0.006f ? IM_COL32(255, 70, 60, 255) : robot ? IM_COL32(255, 170, 40, 255) : IM_COL32(90, 180, 255, 230);
+        ImU32 col = c.depth > 0.006f ? IM_COL32(255, 60, 50, 255) : robot ? IM_COL32(255, 175, 30, 255) : IM_COL32(80, 190, 255, 255);
         glm::vec3 dir = (c.robotB && !c.robotA) ? -c.normal : c.normal;  // (the push on what the robot touches)
-        float len = std::min(0.011f * std::cbrt(std::max(c.force, 0.0f)), 0.25f);  // (6 N: ~2 cm)
+        float len = std::min(0.011f * std::cbrt(std::max(c.force, 0.0f)), 0.25f);
         glm::vec2 a, b;
         if (!physapp::project(app, c.pos, a)) continue;
-        dl->AddCircleFilled(ImVec2(a.x, a.y), 3.0f, col);
+        ImVec2 pa(a.x, a.y);
         if (len > 0.003f && physapp::project(app, c.pos + dir * len, b)) {
-            ImVec2 pa(a.x, a.y), pb(b.x, b.y);
-            dl->AddLine(pa, pb, col, 2.0f);
+            ImVec2 pb(b.x, b.y);
             glm::vec2 d = b - a;
             float l = glm::length(d);
-            if (l > 6.0f) {
+            ImVec2 h1 = pb, h2 = pb, tip = pb;
+            bool head = l > 8.0f;
+            if (head) {  // arrow head: a filled triangle, the shaft stops at its base
                 d /= l;
-                glm::vec2 side(-d.y, d.x);
-                glm::vec2 h1 = b - d * 7.0f + side * 4.0f, h2 = b - d * 7.0f - side * 4.0f;
-                dl->AddTriangleFilled(pb, ImVec2(h1.x, h1.y), ImVec2(h2.x, h2.y), col);
+                glm::vec2 side(-d.y, d.x), base = b - d * 11.0f;
+                h1 = ImVec2(base.x + side.x * 6.0f, base.y + side.y * 6.0f);
+                h2 = ImVec2(base.x - side.x * 6.0f, base.y - side.y * 6.0f);
+                pb = ImVec2(base.x, base.y);
             }
-            if (robot && c.force > 0.3f) {
+            dl->AddLine(pa, pb, dark, 6.0f);
+            if (head) dl->AddTriangleFilled(ImVec2(tip.x + d.x * 2, tip.y + d.y * 2), ImVec2(h1.x - d.x * 2, h1.y - d.y * 2),
+                                            ImVec2(h2.x - d.x * 2, h2.y - d.y * 2), dark);
+            dl->AddLine(pa, pb, col, 3.0f);
+            if (head) dl->AddTriangleFilled(tip, h1, h2, col);
+            if (robot && c.force > 0.3f) {  // newtons on a dark tag behind the dot (never over the shaft or the head)
                 char t[32];
                 snprintf(t, sizeof(t), "%.1f N", c.force);
-                dl->AddText(ImVec2(pb.x + 4, pb.y - 8), col, t);
+                ImVec2 ts = ImGui::CalcTextSize(t);
+                glm::vec2 back = head ? -d : glm::vec2(-1.0f, 0.0f);
+                glm::vec2 anchor = a + back * 12.0f;  // just behind the dot, then the tag extends further away
+                ImVec2 tp(back.x >= 0.0f ? anchor.x : anchor.x - ts.x, anchor.y + back.y * (ts.y * 0.5f + 2.0f) - ts.y * 0.5f);
+                dl->AddRectFilled(ImVec2(tp.x - 4, tp.y - 2), ImVec2(tp.x + ts.x + 4, tp.y + ts.y + 2), IM_COL32(15, 15, 15, 215), 4.0f);
+                dl->AddText(tp, col, t);
             }
         }
+        dl->AddCircleFilled(pa, 6.0f, dark);
+        dl->AddCircleFilled(pa, 4.5f, col);
     }
     dl->PopClipRect();
 }
@@ -3713,81 +3910,104 @@ void viewportToolbar(App& app) {
     ImGui::PopStyleVar(3);
 }
 
-// Physics warnings in plain words (bottom left of the viewport while simulating); click one to select what it is about.
+// Physics warnings in plain words (bottom left of the viewport while simulating). Events (a slip, an overlap,
+// instability) go into a log that stays until Clear or Stop, with when they last happened and how often; states (a
+// joint on its limit, a blocked servo, a motor at full force) are listed while they last. Click one to select it.
 void healthPanel(App& app) {
-    struct Seen {
+    struct Entry {
         PhysicsIssue issue;
-        double first = 0.0, last = 0.0;
+        double firstReal = 0.0, lastReal = 0.0;  // ImGui time
+        double simTime = 0.0;                    // simulation time it last happened
+        int count = 0;
+        bool active = false;  // seen in the last check
     };
-    static std::map<std::string, Seen> seen;
+    static std::map<std::string, Entry> log;
+    static bool collapsed = false;
     PhysicsWorld& w = app.physics;
     double now = ImGui::GetTime();
     if (!w.simulating()) {
-        seen.clear();
+        log.clear();
         return;
     }
-    static std::vector<PhysicsIssue> issues;
-    w.health(issues);
-    for (const PhysicsIssue& is : issues) {
-        // (key without the numbers: a value that changes is the same warning)
-        std::string key;
-        for (char ch : is.text)
-            if (!(ch >= '0' && ch <= '9') && ch != '.') key += ch;
-        auto it = seen.find(key);
-        if (it == seen.end()) seen[key] = {is, now, now};
-        else it->second.issue = is, it->second.last = now;
-    }
-    // events (a slip, an overlap, instability) can be over in a tenth of a second: shown at once and kept 4 s; states
-    // (a joint on its limit, a blocked servo, a motor at full force) once they last 0.3 s, kept 1.5 s
     auto isEvent = [](const PhysicsIssue& i) {
         return i.kind == PhysicsIssue::Slipping || i.kind == PhysicsIssue::Overlap || i.kind == PhysicsIssue::Unstable;
     };
-    for (auto it = seen.begin(); it != seen.end();)
-        it = now - it->second.last > (isEvent(it->second.issue) ? 4.0 : 1.5) ? seen.erase(it) : std::next(it);
-    std::vector<const Seen*> show;
-    for (auto& [k, s] : seen)
-        if (isEvent(s.issue) || s.last - s.first >= 0.3) show.push_back(&s);
+    if (w.state() == SimState::Playing) {  // (paused: the list stays as it was)
+        static std::vector<PhysicsIssue> issues;
+        w.health(issues);
+        for (auto& [k, e] : log) e.active = false;
+        for (const PhysicsIssue& is : issues) {
+            std::string key;  // (without the numbers: a value that changes is the same warning)
+            for (char ch : is.text)
+                if (!(ch >= '0' && ch <= '9') && ch != '.' && ch != '-') key += ch;
+            Entry& e = log[key];
+            bool fresh = e.count == 0 || (now - e.lastReal) > 0.5;  // (a new occurrence, not the same one going on)
+            if (e.count == 0) e.firstReal = now;
+            if (fresh) e.count++;
+            e.issue = is, e.lastReal = now, e.simTime = w.simTime(), e.active = true;
+        }
+        for (auto it = log.begin(); it != log.end();) {  // states disappear 1.5 s after they end; events stay
+            bool drop = !isEvent(it->second.issue) && !it->second.active && now - it->second.lastReal > 1.5;
+            it = drop ? log.erase(it) : std::next(it);
+        }
+    }
+    std::vector<const Entry*> show;
+    for (auto& [k, e] : log)
+        if (isEvent(e.issue) || e.active ? (isEvent(e.issue) || e.lastReal - e.firstReal >= 0.3) : true) show.push_back(&e);
     if (!app.showHealth || show.empty()) return;
-    std::sort(show.begin(), show.end(), [](const Seen* a, const Seen* b) { return a->issue.kind > b->issue.kind; });
-    float wrap = ImGui::GetFontSize() * 26.0f;
+    std::sort(show.begin(), show.end(), [](const Entry* a, const Entry* b) {
+        if (a->active != b->active) return a->active;
+        return a->lastReal > b->lastReal;
+    });
+    float wrap = ImGui::GetFontSize() * 28.0f;
     ImGui::SetNextWindowPos(ImVec2(g_viewMin.x + g_toolbarW + 14, g_viewMax.y - 12), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
-    ImGui::SetNextWindowBgAlpha(0.9f);
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.65f, 0.2f, 0.7f));
+    ImGui::SetNextWindowBgAlpha(0.94f);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.65f, 0.2f, 0.8f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f);
     ImGui::Begin("##health", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking);
-    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1), "%s  Physics (%zu)", icon(0xe4e0).c_str(), show.size());
+    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1), "%s  Physics warnings (%zu)", icon(0xe4e0).c_str(), show.size());
+    ImGui::SameLine(0, 16);
+    if (ImGui::SmallButton(collapsed ? "Show" : "Hide")) collapsed = !collapsed;
     ImGui::SameLine();
-    ImGui::TextDisabled("  click to select");
-    int n = 0;
-    for (const Seen* s : show) {
-        if (n++ == 6) {
-            ImGui::TextDisabled("... and %zu more", show.size() - 6);
-            break;
-        }
-        const PhysicsIssue& is = s->issue;
-        ImVec4 col = is.kind == PhysicsIssue::Unstable || is.kind == PhysicsIssue::Overlap ? ImVec4(1.0f, 0.45f, 0.4f, 1)
-                     : is.kind == PhysicsIssue::Slipping || is.kind == PhysicsIssue::ForceLimit ? ImVec4(1.0f, 0.75f, 0.3f, 1)
-                                                                                                  : ImVec4(0.85f, 0.85f, 0.85f, 1);
-        ImGui::PushStyleColor(ImGuiCol_Text, col);
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
-        ImGui::Bullet();
-        ImGui::SameLine();
-        ImGui::TextWrapped("%s", is.text.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        if (ImGui::IsItemClicked()) {
-            if (is.object) editor::select(app, is.object, 0);
-            else if (is.robot) {
-                editor::select(app, 0, is.robot);
-                applyWorkspace(app, 2);
+    if (ImGui::SmallButton("Clear")) log.clear();
+    if (!collapsed) {
+        int n = 0;
+        for (const Entry* e : show) {
+            if (n++ == 8) {
+                ImGui::TextDisabled("... and %zu more", show.size() - 8);
+                break;
+            }
+            const PhysicsIssue& is = e->issue;
+            ImVec4 col = is.kind == PhysicsIssue::Unstable || is.kind == PhysicsIssue::Overlap ? ImVec4(1.0f, 0.45f, 0.4f, 1)
+                         : is.kind == PhysicsIssue::Slipping || is.kind == PhysicsIssue::ForceLimit ? ImVec4(1.0f, 0.75f, 0.3f, 1)
+                                                                                                      : ImVec4(0.9f, 0.9f, 0.9f, 1);
+            if (!e->active) col.w = 0.6f;  // (over: kept in the log)
+            ImGui::PushStyleColor(ImGuiCol_Text, col);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+            char when[64];
+            if (e->active) snprintf(when, sizeof(when), "now%s", e->count > 1 ? "" : "");
+            else snprintf(when, sizeof(when), "t = %.1f s", e->simTime);
+            if (e->count > 1) snprintf(when + strlen(when), sizeof(when) - strlen(when), "  x%d", e->count);
+            ImGui::Bullet();
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s   (%s)", is.text.c_str(), when);
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsItemClicked()) {
+                if (is.object) editor::select(app, is.object, 0);
+                else if (is.robot) {
+                    editor::select(app, 0, is.robot);
+                    applyWorkspace(app, 2);
+                }
             }
         }
     }
     ImGui::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
 }
 
@@ -3886,6 +4106,8 @@ void init(App& app) {
     style.FontScaleDpi = scale;
     applyTheme(scale);
     if (const char* pg = getenv("BLENDER_RT_PAGE")) g_category = std::clamp(atoi(pg), 0, (int)CAT_COUNT - 1);  // for UI captures
+    if (getenv("BRT_SERVOLIB")) g_showServoLib = true;  // (UI captures)
+    servolib::setReadOnly(!app.opt.capture.empty());  // (tests never write the user's library)
 
     ImGui_ImplGlfw_InitForVulkan(app.window, true);
     g_swapFormat = app.ctx.swapFormat;
@@ -3931,6 +4153,17 @@ void newFrame() {
 
 void build(App& app) {
     if (!g_recentLoaded) loadRecent(app);
+    {  // (the physics world resolves preset names: give it the library whenever it changes)
+        static size_t sig = 0;
+        size_t h = servolib::all().size();
+        for (const ServoPreset& p : servolib::all())
+            h = h * 31 + std::hash<std::string>()(p.name) + (size_t)(p.torque * 1000) + (size_t)(p.speed * 1000) +
+                (size_t)(p.deadband * 1e5) + (size_t)(p.backlash * 1e5) + (size_t)(p.delay * 1e5);
+        if (h != sig) {
+            sig = h;
+            app.physics.setServoPresets(servolib::all());
+        }
+    }
     fileRequests(app);
     updateTitle(app);
     if (app.showUi) {
@@ -3945,6 +4178,7 @@ void build(App& app) {
         viewportHeader(app);
         viewportToolbar(app);
         healthPanel(app);
+        servoLibraryWindow(app);
         if (app.showHelp) helpWindow(app);
         aboutWindow();
         toasts(app);

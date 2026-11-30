@@ -1107,6 +1107,8 @@ int main(int argc, char** argv) {
                     r->name = "Dog";
                     r->folder = "Props";
                     r->initPose["FL_thigh_joint"] = 1.1f;
+                    r->servoPreset = "MG996R (standard)";
+                    r->jointServo["FL_hip"] = "Braccio SR311 (wrist, gripper)";
                     std::string path = (std::filesystem::temp_directory_path() / "electro_test.electro").string();
                     std::vector<PhysicsObject> o0;
                     std::vector<RobotDesc> r0;
@@ -1122,6 +1124,7 @@ int main(int argc, char** argv) {
                         ok &= o1[0].name == "Ball" && o1[0].folder == "Props" && !o1[0].hidden && o1[1].hidden;
                         ok &= r1[0].name == "Dog" && r1[0].folder == "Props" && std::fabs(r1[0].initPose["FL_thigh_joint"] - 1.1f) < 1e-5f;
                         ok &= glm::length(o1[0].position - o0[0].position) < 1e-5f;
+                        ok &= r1[0].servoPreset == "MG996R (standard)" && r1[0].jointServo["FL_hip"] == "Braccio SR311 (wrist, gripper)";
                     }
                     printf("SCENEFILE %s (%zu objects, %zu robots)%c", ok ? "PASSED" : "FAILED", o1.size(), r1.size(), 10);
                     fflush(stdout);
@@ -1131,6 +1134,8 @@ int main(int argc, char** argv) {
             // "simjoint": joints held from the Robots page while simulating reach their targets (Go2: torque motors).
             // "collision": collision shapes shown (UI capture).
             if (app.opt.physScript == "collision") app.showCollision = true;
+            if (std::getenv("BRT_SENSOR_NOISE")) app.physics.settings.sensorNoise = (float)atof(std::getenv("BRT_SENSOR_NOISE"));
+            if (std::getenv("BRT_SENSOR_DELAY")) app.physics.settings.sensorDelayMs = (float)atof(std::getenv("BRT_SENSOR_DELAY"));
             // "grip": the first robot (tools/tests/grip_test.urdf) closes its fingers on a 5 cm, 0.2 kg cube and lifts it
             // 15 cm; prints where the cube ends up. BRT_GRIP_OFF=1: without grip assist (comparison).
             if (app.opt.physScript == "grip" && !app.physics.robots().empty()) {
@@ -1290,6 +1295,63 @@ int main(int argc, char** argv) {
                             printf("SIMJOINT %s target=%.3f now=%.3f %s%c", j.name.c_str(), r->jointTarget[j.name], w.jointPosition(j),
                                    std::fabs(w.jointPosition(j) - r->jointTarget[j.name]) < 0.08f ? "ok" : "FAIL", 10);
                     fflush(stdout);
+                }
+            }
+            // "export": the first robot written as Electro simulates it (BRT_EXPORT_OUT, default runs/_electro_models/test.xml).
+            if (app.opt.physScript == "export" && !app.physics.robots().empty()) {
+                static bool done = false;
+                if (!done && app.physics.robotInfo(app.physics.robots().front().id)) {
+                    done = true;
+                    std::string out = std::getenv("BRT_EXPORT_OUT") ? std::getenv("BRT_EXPORT_OUT") : "runs/_electro_models/test.xml", e;
+                    bool ok = app.physics.exportRobotModel(app.physics.robots().front().path, out, e);
+                    printf("EXPORT %s %s %s%c", ok ? "ok" : "FAILED", out.c_str(), e.c_str(), 10);
+                    fflush(stdout);
+                }
+            }
+            // "servo": BRT_SERVO_PRESET on every motor of the first robot; at 0.5 s its first motor is sent 1 rad further;
+            // prints the response (time to 50 % / 95 %, overshoot, final error) and the other joints' sag.
+            if (app.opt.physScript == "servo2" && !app.physics.robots().empty()) {
+                static int stage = 0;
+                static std::vector<float> start;
+                static double t50 = -1, t95 = -1, peak = 0;
+                PhysicsWorld& w = app.physics;
+                RobotDesc* r = w.findRobot(w.robots().front().id);
+                const RobotInfo* info = r ? w.robotInfo(r->id) : nullptr;
+                const RobotActuator* a0 = nullptr;
+                if (info)
+                    for (const RobotActuator& a : info->actuators)
+                        if (!a0 && a.kind == ActuatorKind::Position && a.joint >= 0 && info->joints[a.joint].type == 3) a0 = &a;
+                if (stage == 0 && info && a0 && !w.compiling()) {
+                    if (const char* sp = std::getenv("BRT_SERVO_PRESET")) r->servoPreset = sp;
+                    w.changed();
+                    physapp::play(app);
+                    stage = 1;
+                } else if (stage == 1 && w.simulating() && w.simTime() > 0.5) {
+                    start.clear();
+                    for (const RobotJoint& j : info->joints) start.push_back(w.jointPosition(j));
+                    r->ctrl[a0->name] = start[a0->joint] + 1.0f;
+                    stage = 2;
+                } else if (stage == 2) {
+                    float q = w.jointPosition(info->joints[a0->joint]) - start[a0->joint];
+                    double t = w.simTime() - 0.5;
+                    peak = std::max(peak, (double)q);
+                    if (t50 < 0 && q >= 0.5f) t50 = t;
+                    if (t95 < 0 && q >= 0.95f) t95 = t;
+                    if (t > 2.5) {
+                        float sag = 0.0f;
+                        std::string worst;
+                        for (size_t k = 0; k < info->joints.size(); k++)
+                            if ((int)k != a0->joint && info->joints[k].type == 3) {
+                                float dq = std::fabs(w.jointPosition(info->joints[k]) - start[k]);
+                                if (dq > sag) sag = dq, worst = info->joints[k].name;
+                            }
+                        printf("SERVO preset='%s' %s: 50%% at %.3f s, 95%% at %.3f s, overshoot %.1f deg, final error %.2f deg; "
+                               "largest sag of the other joints %.1f deg (%s)%c",
+                               r->servoPreset.c_str(), a0->name.c_str(), t50, t95, (peak - 1.0) * 57.2958, (q - 1.0f) * 57.2958f,
+                               sag * 57.2958f, worst.c_str(), 10);
+                        fflush(stdout);
+                        stage = 3;
+                    }
                 }
             }
             static bool menuArmed = false;

@@ -317,9 +317,20 @@ bool Training::start(App& app, std::string& err) {
     char extra[160];
     if (minutes > 0.0f) snprintf(extra, sizeof(extra), "--minutes %.2f", minutes);
     else snprintf(extra, sizeof(extra), "--iterations 100000000");
+    std::string model;  // the robot as Electro simulates it: the trainer uses this exact model (same physics)
+    if (engineModel && impl_->doc.contains("robot")) {
+        std::string robot = impl_->doc["robot"].get<std::string>(), merr;
+        fs::path out = fs::path(root) / "runs" / "_electro_models" / (task.name + ".xml");
+        if (app.physics.exportRobotModel((fs::path(root) / robot).string(), out.string(), merr))
+            model = " --model " + quote(fs::relative(out, root).string());
+        else {
+            err = "could not write the robot as Electro simulates it: " + merr;
+            return false;
+        }
+    }
     std::string cmd = quote(py.string()) + " -u -I tools\\train\\train.py --task " + quote("tasks\\" + taskFiles[taskIndex]) +
                       " --envs " + std::to_string(envs) + " " + extra + " --stream 127.0.0.1:" + std::to_string(port) +
-                      " --view " + std::to_string(std::clamp(viewRobots, 0, 16));
+                      " --view " + std::to_string(std::clamp(viewRobots, 0, 16)) + model;
     I.proc = launch(cmd, root, I.logPath, err);
     if (!I.proc) {
         I.closeSockets();

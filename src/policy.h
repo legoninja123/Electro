@@ -20,6 +20,7 @@ struct Policy {
     struct Term {
         Obs kind;
         int size;
+        float noise = -1.0f;  // the uniform noise it was trained with (physical units; -1: not in the file)
     };
     std::vector<Term> obs;
     std::vector<float> obsScale, obsMean, obsDen;  // network input = (value * scale - mean) / den

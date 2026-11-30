@@ -73,6 +73,7 @@ public:
     int viewRobots = 6;
     bool viewInPlace = true;  // keep viewed robots on their spot (treadmill) instead of walking off
     bool lowViewportRate = true;  // redraw at 30 fps while training (CPU cores go to the trainer)
+    bool engineModel = true;      // train on the model exactly as Electro simulates it (PhysicsWorld::exportRobotModel)
 
     // ---- training run
     bool start(App& app, std::string& err);

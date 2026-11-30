@@ -705,6 +705,35 @@ Caches that depend on scene changes:
     maximum, orange when its joint is on a limit (`jointLimitActive`).
   - Test: `--phys-script grip` prints `HEALTH` lines during the lift (`BRT_GRIP_MASS=5`: slipping;
     `BRT_GRIP_VIEW=1`: contacts on; `BRT_GRIP_STOP_AT=<s>`: pause there for a capture).
+- **Sim-to-real (2026-11-29):**
+  - *URDF limits* (`PhysicsSettings::urdfLimits`, Physics page "Sim-to-real"): `<limit effort velocity>` is read while
+    loading (`g_urdfLimits`, next to the mimic parse); effort becomes the added servo's forcerange, velocity its
+    speed limit (`RobotActuator::urdfEffort / urdfVelocity`).
+  - *Servo model* (`applyControls`, position servos on hinge joints, not for policy robots): command delay (queue) ->
+    deadband (small command changes ignored) -> speed limit (ramp) -> gear backlash (no push inside the free play:
+    ctrl = q + error shrunk by half the backlash) -> torque limit falling linearly with speed to 15 % (forcerange
+    written into the model each step; the model's own range restored without a preset).
+  - *Presets* (`ServoPreset`, `servo_library.*`): built-ins (SG90, MG90S, MG996R, DS3218, Braccio SR431 / SR311,
+    Dynamixel XL430) from typical datasheets; the user's own in `%APPDATA%\Electro\servo_presets.txt` (Servo Library
+    window: New, Duplicate, Delete, edit in hobby units kg*cm, s/60 deg, deg, ms; renames follow into robots; tests
+    never write it). `RobotDesc::servoPreset` (whole robot) and `jointServo` (per motor) are saved (`rservo`,
+    `rjservo`) and undoable; Robots page "Servos (real-world behaviour)" card. Braccio base step (1 rad): SR431 95 %
+    in 0.25 s within its 0.5 deg deadband; SG90 / SR311 (too weak for the base) overshoot ~33 deg.
+  - *Sensor noise / delay* for trained policies (`sensorNoise` x the training noise per observation term, now in
+    the .policy header as `noise`; `sensorDelayMs`): the Go2 still walks, turns and strafes at 1x noise + 20 ms.
+  - *One model for Electro and the trainer:* `PhysicsWorld::exportRobotModel` writes the robot file as Electro
+    simulates it (URDF fixes, servos, collision pieces, gripContacts; the file's world geoms replaced by Electro's
+    ground named "floor"; options reset to MuJoCo's defaults then Electro's timestep / gravity / iterations /
+    implicitfast / elliptic, grip options for fixed-base robots - Electro never used a robot file's own <option>,
+    e.g. the Go2's impratio=100; asset folders absolute). Training tab "Train with Electro's physics" (default on)
+    exports to `runs/_electro_models/<task>.xml` and passes `train.py --model`, which stores `model` in the run's
+    task.json; `brt_env.build_model` then loads it and skips the task's physics overrides. Robots page: "Export as
+    Electro simulates it...". Check: `tools/train/compare_physics.py <ckpt> <model.xml>`: the Go2 run 20261129_133455
+    walks 0.45 m/s / turns 1.00 rad/s as trained, 0.50 / 1.10 with Electro's model, and 0.51 / 1.12 in the engine:
+    the export reproduces the engine within 2 %; training with it removes the difference. (The old 0.85 rad/s
+    turning gap no longer shows: the engine turns 1.12 rad/s.)
+  - Tests: `--phys-script export` (BRT_EXPORT_OUT), `--phys-script servo2` (BRT_SERVO_PRESET), `BRT_SENSOR_NOISE` /
+    `BRT_SENSOR_DELAY` with the drive test; scenefile covers the servo fields.
 - **Frame rate while simulating:** measured with the user's Blender scene (8078 static colliders) + the Braccio:
   44 fps editing, 47 fps simulating; physics ~0.7 ms a frame on its worker; the lighting pass of that scene
   (14-17 ms) sets the frame rate. Ultra performance / Physics as fast as possible redraws at `renderHz` (30) on

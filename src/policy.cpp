@@ -67,7 +67,7 @@ std::shared_ptr<const Policy> load(const std::string& path, std::string& err) {
         P->numActions = (int)P->joints.size();
         for (const json& t : h.at("observations")) {
             std::string n = t.at("term");
-            Policy::Term term{Obs::BaseAngVel, t.at("size")};
+            Policy::Term term{Obs::BaseAngVel, t.at("size"), t.value("noise", -1.0f)};
             if (n == "base_ang_vel") term.kind = Obs::BaseAngVel;
             else if (n == "base_lin_vel") term.kind = Obs::BaseLinVel;
             else if (n == "projected_gravity") term.kind = Obs::ProjectedGravity;

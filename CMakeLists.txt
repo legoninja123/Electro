@@ -148,6 +148,7 @@ add_executable(blender_rt WIN32 ${ELECTRO_RC}
   src/hardware.cpp
   src/editor.cpp
   src/convex_decomp.cpp
+  src/servo_library.cpp
   src/vma_impl.cpp)
 target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo
   ${nlohmann_json_SOURCE_DIR}/single_include)

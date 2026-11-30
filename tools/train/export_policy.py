@@ -76,7 +76,7 @@ def export(ckpt: str, out: str | None = None) -> str:
     for t in obs_terms:
         n = OBS_SIZES.get(t, env.num_actions)
         s = np.broadcast_to(np.asarray(scales.get(t, 1.0), dtype=np.float64), (n,))
-        layout.append({"term": t, "size": n})
+        layout.append({"term": t, "size": n, "noise": float(task["observations"].get("noise", {}).get(t, 0.0))})
         obs_scale += [float(v) for v in s]
     assert len(obs_scale) == env.num_obs == layers[0][0].shape[1], "observation size mismatch"
 

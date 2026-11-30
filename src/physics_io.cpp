@@ -18,6 +18,7 @@ bool PhysicsWorld::save(const std::string& path) const {
     fprintf(f, "perf %d %.9g\n", (int)s.maxSpeed, s.renderHz);
     fprintf(f, "grip %d %d %.9g\n", (int)s.gripAssist, s.noslipIterations, s.servoSpeed);
     fprintf(f, "coll %d\n", s.collisionDetail);
+    fprintf(f, "s2r %d %.9g %.9g\n", (int)s.urdfLimits, s.sensorNoise, s.sensorDelayMs);
     for (const RobotDesc& r : robots_) {
         if (r.transient) continue;
         fprintf(f, "robot %.9g %.9g %.9g %.9g %s\n", r.position.x, r.position.y, r.position.z, r.yaw, r.path.c_str());
@@ -26,6 +27,8 @@ bool PhysicsWorld::save(const std::string& path) const {
         for (auto& [k, v] : r.gains) fprintf(f, "rgain %.9g %.9g %s\n", v.x, v.y, k.c_str());
         if (!r.policy.empty()) fprintf(f, "rpolicy %s\n", r.policy.c_str());
         fprintf(f, "rname %s\n", r.name.c_str());
+        if (!r.servoPreset.empty()) fprintf(f, "rservo %s\n", r.servoPreset.c_str());
+        for (auto& [k, v] : r.jointServo) fprintf(f, "rjservo %s\t%s\n", k.c_str(), v.c_str());
         if (r.hidden) fprintf(f, "rhidden\n");
         if (!r.folder.empty()) fprintf(f, "rfolder %s\n", r.folder.c_str());
     }
@@ -79,6 +82,13 @@ bool PhysicsWorld::load(const std::string& path) {
             ls >> r.position.x >> r.position.y >> r.position.z >> r.yaw;
             std::getline(ls >> std::ws, r.path);
             if (!r.path.empty()) robs.push_back(r);
+        } else if (tag == "rservo" && !robs.empty()) {
+            std::getline(ls >> std::ws, robs.back().servoPreset);
+        } else if (tag == "rjservo" && !robs.empty()) {
+            std::string rest;
+            std::getline(ls >> std::ws, rest);
+            size_t tab = rest.find('\t');
+            if (tab != std::string::npos) robs.back().jointServo[rest.substr(0, tab)] = rest.substr(tab + 1);
         } else if (tag == "rname" && !robs.empty()) {
             std::getline(ls >> std::ws, robs.back().name);
         } else if (tag == "rhidden" && !robs.empty()) {
@@ -100,6 +110,10 @@ bool PhysicsWorld::load(const std::string& path) {
             if (tag == "rpose") robs.back().initPose[name] = a;
             else if (tag == "rctrl") robs.back().ctrl[name] = a;
             else robs.back().gains[name] = glm::vec2(a, b);
+        } else if (tag == "s2r") {
+            int lim = 1;
+            ls >> lim >> s.sensorNoise >> s.sensorDelayMs;
+            s.urdfLimits = lim != 0;
         } else if (tag == "coll") {
             ls >> s.collisionDetail;
         } else if (tag == "grip") {
@@ -160,6 +174,8 @@ bool PhysicsWorld::load(const std::string& path) {
             d->policy = r.policy;
             d->hidden = r.hidden;
             d->folder = r.folder;
+            d->servoPreset = r.servoPreset;
+            d->jointServo = r.jointServo;
             if (!r.name.empty()) d->name = r.name;
         }
     }

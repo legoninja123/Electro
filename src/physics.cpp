@@ -10,6 +10,12 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <filesystem>
+#include <random>
+#include <array>
+#include <deque>
+#include <atomic>
+#include <mutex>
 #include <sstream>
 #include <fstream>
 #include <chrono>
@@ -88,6 +94,14 @@ struct RobotJob {  // what a background compile needs to know about each robot
     bool grip = false;   // PhysicsSettings::gripAssist
     int noslip = 0;
 };
+
+// URDF <limit effort velocity> per joint, read while loading (robot file -> joint -> limits).
+struct JointLimitUrdf {
+    float effort = 0.0f, velocity = 0.0f;
+};
+static std::mutex g_limitsLock;
+static std::unordered_map<std::string, std::unordered_map<std::string, JointLimitUrdf>> g_urdfLimits;
+static std::atomic<bool> g_useUrdfLimits{true};
 
 // Grip assist on a fixed-base robot's colliding parts: torsional friction (condim 4), at least friction 1, stiffer
 // and harder contacts. Only ever raises what the file has. Returns false for a floating-base robot (left as is).
@@ -197,6 +211,7 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
     // URDF <mimic>: the joint follows another (q = offset + multiplier * q_other), as a joint equality; it gets no
     // motor of its own (two-finger grippers close together from one command)
     std::unordered_map<std::string, bool> mimicking;
+    std::unordered_map<std::string, JointLimitUrdf> limits;
     {
         std::ifstream in(file);
         std::stringstream ss;
@@ -217,6 +232,11 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
             size_t end = txt.find("</joint>", headEnd);
             if (end == std::string::npos) break;
             std::string head = txt.substr(p, headEnd - p), body = txt.substr(headEnd, end - headEnd);
+            if (size_t lp = body.find("<limit"); lp != std::string::npos) {
+                std::string lim = body.substr(lp, body.find('>', lp) - lp), jn = attr(head, "name");
+                std::string ef = attr(lim, "effort"), ve = attr(lim, "velocity");
+                if (!jn.empty()) limits[jn] = {ef.empty() ? 0.0f : (float)atof(ef.c_str()), ve.empty() ? 0.0f : (float)atof(ve.c_str())};
+            }
             size_t mp = body.find("<mimic");
             if (mp == std::string::npos) continue;
             std::string mimic = body.substr(mp, body.find('>', mp) - mp);
@@ -239,6 +259,8 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
             mimicking[name] = true;
         }
         if (!mimicking.empty()) warn += std::to_string(mimicking.size()) + " mimic joint(s) coupled. ";
+        std::lock_guard<std::mutex> lk(g_limitsLock);
+        g_urdfLimits[path] = limits;
     }
     // motors: position servos, as stiff as the load needs. Each one is the stiffest of: an 8 Hz response for its own
     // inertia; holding its part of the arm plus a 0.3 kg payload within ~1 degree (2 mm on a slide); and, on the last
@@ -299,6 +321,11 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
             double kv = 2.0 * std::sqrt(kp * (I + armature));
             mjsActuator* a = mjs_addActuator(s, nullptr);
             mjs_setName(a->element, jn);
+            if (auto lim = limits.find(jn); g_useUrdfLimits && lim != limits.end() && lim->second.effort > 0.0f) {
+                a->forcelimited = mjLIMITED_TRUE;  // (the URDF's effort: the most this joint's motor can give)
+                a->forcerange[0] = -lim->second.effort;
+                a->forcerange[1] = lim->second.effort;
+            }
             a->trntype = mjTRN_JOINT;
             mjs_setString(a->target, jn);
             a->gaintype = mjGAIN_FIXED;
@@ -371,6 +398,10 @@ struct PhysicsWorld::Impl {
         std::vector<float> defaultQ;       // file's starting value of info.joints[k] (first coordinate)
         std::vector<float> holdTarget;     // position servos without a command hold the starting pose
         std::vector<double> servoCmd;      // position servos: the command as it ramps toward the target (servoSpeed)
+        std::vector<double> servoGoal;     // the command after delay and deadband
+        std::vector<std::deque<std::pair<double, double>>> servoQueue;  // (time, command) waiting out the delay
+        std::vector<std::array<double, 3>> origForce;  // the model's own force limit (limited, lo, hi) per actuator
+        std::deque<std::pair<double, std::vector<float>>> polHist;     // policy observations waiting out the sensor delay
         double servoTime = -1.0;           // sim time of the last ramp step (a reset starts it over)
         // trained policy driving the robot (RobotDesc::policy)
         bool polBound = false;
@@ -857,6 +888,7 @@ void PhysicsWorld::requestCompile(bool fresh) {
     I.jobSpawn = walkerSpawn_;
     auto pieces = settings.sceneCollision ? scenePieces_ : nullptr;
     urdf::setCollisionDetail(settings.collisionDetail);
+    g_useUrdfLimits = settings.urdfLimits;
     I.jobRobots.clear();
     for (const RobotDesc& rd : robots_)
         I.jobRobots.push_back({rd.id, rd.path, rd.position, rd.yaw, settings.gripAssist, std::clamp(settings.noslipIterations, 0, 50)});
@@ -1111,6 +1143,7 @@ uint64_t PhysicsWorld::structureKey(bool withWalker) const {
     mix(&settings.gripAssist, sizeof(bool));
     mix(&settings.noslipIterations, sizeof(int));
     mix(&settings.collisionDetail, sizeof(int));
+    mix(&settings.urdfLimits, sizeof(bool));
     mix(&sceneVersion_, sizeof(sceneVersion_));
     if (withWalker) {
         mix(&walkerSpawn_, 12);
@@ -1419,26 +1452,82 @@ void PhysicsWorld::applyControls() {
         }
     }
 
-    // ---- position servos: the command ramps toward its target at a limited joint speed (PhysicsSettings::servoSpeed)
-    if (settings.servoSpeed > 0.0f)
-        for (auto& rt : I.robots) {
-            if (rt.pol) continue;  // (a trained policy commands its robot as it was trained)
-            size_t n = rt.info.actuators.size();
-            bool restart = rt.servoCmd.size() != n || d->time < rt.servoTime || rt.servoTime < 0.0;
-            if (restart) rt.servoCmd.assign(n, 0.0);
-            double dt = rt.servoTime >= 0.0 && !restart ? d->time - rt.servoTime : 0.0;
-            rt.servoTime = d->time;
+    // ---- position servos as real ones (sim-to-real): command delay -> deadband -> limited speed -> gear backlash ->
+    // torque that falls with speed. Without a preset: the URDF's velocity / effort limits, else servoSpeed.
+    for (auto& rt : I.robots) {
+        if (rt.pol) continue;  // (a trained policy commands its robot as it was trained)
+        const RobotDesc* rd = nullptr;
+        for (const RobotDesc& r : robots_)
+            if (r.id == rt.info.id) rd = &r;
+        size_t n = rt.info.actuators.size();
+        if (rt.origForce.size() != n) {
+            rt.origForce.resize(n);
             for (size_t k = 0; k < n; k++) {
-                const RobotActuator& a = rt.info.actuators[k];
-                if (a.kind != ActuatorKind::Position || a.joint < 0) continue;
-                const RobotJoint& j = rt.info.joints[a.joint];
-                if (restart) rt.servoCmd[k] = j.qpos >= 0 ? d->qpos[j.qpos] : d->ctrl[a.index];  // (from where it is)
-                double vmax = (j.type == 2 ? 0.3 : 2.0) * settings.servoSpeed;
-                double step = vmax * std::max(dt, m->opt.timestep);
-                rt.servoCmd[k] += std::clamp((double)d->ctrl[a.index] - rt.servoCmd[k], -step, step);
-                d->ctrl[a.index] = rt.servoCmd[k];
+                int ai = rt.info.actuators[k].index;
+                rt.origForce[k] = {(double)m->actuator_forcelimited[ai], m->actuator_forcerange[2 * ai], m->actuator_forcerange[2 * ai + 1]};
             }
         }
+        bool restart = rt.servoCmd.size() != n || d->time < rt.servoTime || rt.servoTime < 0.0;
+        if (restart) {
+            rt.servoCmd.assign(n, 0.0);
+            rt.servoGoal.assign(n, 0.0);
+            rt.servoQueue.assign(n, {});
+        }
+        double dt = rt.servoTime >= 0.0 && !restart ? d->time - rt.servoTime : 0.0;
+        rt.servoTime = d->time;
+        for (size_t k = 0; k < n; k++) {
+            const RobotActuator& a = rt.info.actuators[k];
+            if (a.kind != ActuatorKind::Position || a.joint < 0) continue;
+            const RobotJoint& j = rt.info.joints[a.joint];
+            const ServoPreset* sp = rd && j.type == 3 ? servoPresetFor(*rd, a) : nullptr;
+            double q = j.qpos >= 0 ? d->qpos[j.qpos] : 0.0, qd = j.dof >= 0 ? d->qvel[j.dof] : 0.0;
+            double target = d->ctrl[a.index];
+            if (restart) rt.servoCmd[k] = rt.servoGoal[k] = j.qpos >= 0 ? q : target;  // (from where it is)
+            // delay: the newest command at least `delay` old
+            double delayed = target;
+            if (sp && sp->delay > 0.0f) {
+                auto& qu = rt.servoQueue[k];
+                qu.emplace_back(d->time, target);
+                delayed = rt.servoGoal[k];
+                while (!qu.empty() && qu.front().first <= d->time - sp->delay) {
+                    delayed = qu.front().second;
+                    qu.pop_front();
+                }
+                if (qu.size() > 4000) qu.pop_front();
+            }
+            // deadband: small changes of the command are ignored
+            if (!sp || std::fabs(delayed - rt.servoGoal[k]) > sp->deadband) rt.servoGoal[k] = delayed;
+            // speed
+            double vmax = sp && sp->speed > 0.0f ? sp->speed
+                          : settings.urdfLimits && a.urdfVelocity > 0.0f ? a.urdfVelocity * std::max(settings.servoSpeed, 0.0f)
+                                                                           : (j.type == 2 ? 0.3 : 2.0) * settings.servoSpeed;
+            if (vmax <= 0.0 && !sp) rt.servoCmd[k] = rt.servoGoal[k];  // (servoSpeed 0: instant)
+            else {
+                double step = std::max(vmax, 1e-6) * std::max(dt, m->opt.timestep);
+                rt.servoCmd[k] += std::clamp(rt.servoGoal[k] - rt.servoCmd[k], -step, step);
+            }
+            double out = rt.servoCmd[k];
+            // backlash: no push while the error is inside the gears' free play
+            if (sp && sp->backlash > 0.0f && j.qpos >= 0) {
+                double e = out - q, half = 0.5 * sp->backlash;
+                out = q + (e > 0.0 ? std::max(0.0, e - half) : std::min(0.0, e + half));
+            }
+            d->ctrl[a.index] = out;
+            // torque: stall torque, falling linearly with speed (never under 15 %); else the model's own limit
+            int ai = a.index;
+            if (sp && sp->torque > 0.0f) {
+                double frac = sp->speed > 0.0f ? std::max(0.15, 1.0 - std::fabs(qd) / sp->speed) : 1.0;
+                double fm = sp->torque * frac;
+                m->actuator_forcelimited[ai] = 1;
+                m->actuator_forcerange[2 * ai] = -fm;
+                m->actuator_forcerange[2 * ai + 1] = fm;
+            } else {
+                m->actuator_forcelimited[ai] = (mjtByte)rt.origForce[k][0];
+                m->actuator_forcerange[2 * ai] = rt.origForce[k][1];
+                m->actuator_forcerange[2 * ai + 1] = rt.origForce[k][2];
+            }
+        }
+    }
 
     // ---- trained policies: observations -> network -> joint targets at the control rate, PD torques every step
     for (auto& rt : I.robots) {
@@ -1705,6 +1794,7 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
     std::string err;
     std::unordered_map<std::string, float> startPose;
     urdf::setCollisionDetail(settings.collisionDetail);
+    g_useUrdfLimits = settings.urdfLimits;
     mjSpec* s = loadRobotSpec(path, err, warnings, &startPose);
     float lift = 0.0f;  // raise so nothing starts below the floor (e.g. a URDF base plate under the file's origin)
     if (s) {
@@ -1891,6 +1981,40 @@ void PhysicsWorld::runPolicy(void* rtp, const RobotDesc& rd) {
             }
             o += t.size;
         }
+        // sensors as a real robot has them: noise (the training noise x sensorNoise) and delay
+        if (settings.sensorNoise > 0.0f) {
+            static thread_local std::mt19937 rng(12345);
+            std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+            float* x = rt.polObs.data();
+            for (const policy::Policy::Term& t : P.obs) {
+                float nz = t.noise >= 0.0f ? t.noise
+                           : t.kind == policy::Obs::BaseAngVel       ? 0.2f
+                           : t.kind == policy::Obs::BaseLinVel       ? 0.1f
+                           : t.kind == policy::Obs::ProjectedGravity ? 0.05f
+                           : t.kind == policy::Obs::JointPos         ? 0.01f
+                           : t.kind == policy::Obs::JointVel         ? 1.5f
+                                                                     : 0.0f;
+                if (t.kind != policy::Obs::Command && t.kind != policy::Obs::LastAction)
+                    for (int i = 0; i < t.size; i++) x[i] += uni(rng) * nz * settings.sensorNoise;
+                x += t.size;
+            }
+        }
+        if (settings.sensorDelayMs > 0.0f) {
+            rt.polHist.emplace_back(d->time, rt.polObs);
+            double cut = d->time - settings.sensorDelayMs * 0.001;
+            while (rt.polHist.size() > 1 && rt.polHist[1].first <= cut) rt.polHist.pop_front();
+            if (rt.polHist.front().first <= cut) {  // (the reading from `delay` ago; actions stay this step's)
+                std::vector<float> old = rt.polHist.front().second;
+                float* x = old.data();
+                const float* now = rt.polObs.data();
+                for (const policy::Policy::Term& t : P.obs) {
+                    if (t.kind == policy::Obs::Command || t.kind == policy::Obs::LastAction)
+                        for (int i = 0; i < t.size; i++) x[i] = now[i];
+                    x += t.size, now += t.size;
+                }
+                rt.polObs = old;
+            }
+        } else rt.polHist.clear();
         for (int i = 0; i < P.numObs; i++) rt.polObs[i] *= P.obsScale[i];
         rt.polOut.resize(n);
         P.run(rt.polObs.data(), rt.polOut.data());
@@ -2214,6 +2338,74 @@ bool PhysicsWorld::geomWire(int geom, std::vector<glm::vec3>& S) const {
         }
         default: return false;
     }
+}
+
+const ServoPreset* PhysicsWorld::servoPresetFor(const RobotDesc& rd, const RobotActuator& a) const {
+    std::string name = rd.servoPreset;
+    if (auto it = rd.jointServo.find(a.name); it != rd.jointServo.end()) name = it->second;
+    if (name.empty()) return nullptr;
+    for (const ServoPreset& p : servoPresets_)
+        if (p.name == name) return &p;
+    return nullptr;
+}
+
+bool PhysicsWorld::exportRobotModel(const std::string& robotPath, const std::string& outPath, std::string& err) const {
+    urdf::setCollisionDetail(settings.collisionDetail);
+    g_useUrdfLimits = settings.urdfLimits;
+    mjSpec* c = loadRobotSpec(robotPath, err);
+    if (!c) return false;
+    // the file's own floor and other world geoms go: Electro's ground instead (same friction, softness, height)
+    mjsBody* world = mjs_findBody(c, "world");
+    std::vector<mjsElement*> drop;
+    for (mjsElement* e = mjs_firstChild(world, mjOBJ_GEOM, 0); e; e = mjs_nextChild(world, e, 0)) drop.push_back(e);
+    for (mjsElement* e : drop) mjs_delete(c, e);
+    if (settings.ground) {
+        mjsGeom* g = mjs_addGeom(world, nullptr);
+        mjs_setName(g->element, "floor");  // (the trainer looks for its floor by this name)
+        g->type = mjGEOM_PLANE;
+        g->size[0] = g->size[1] = 0.0, g->size[2] = 1.0;
+        g->pos[2] = settings.groundHeight;
+        g->friction[0] = std::max(settings.groundFriction, 0.0f), g->friction[1] = 0.005, g->friction[2] = 0.0001;
+        g->solref[0] = 0.01, g->solref[1] = 1.0;
+        g->solmix = 0.001;
+        g->condim = 3;
+        const double si[5] = {0.95, 0.99, 0.001, 0.5, 2.0};  // (Electro's default for its own geoms)
+        for (int k = 0; k < 5; k++) g->solimp[k] = si[k];
+    }
+    // Electro's solver. The robot file's own <option> is not used when Electro adds the robot to its scene (only the
+    // scene's options count), so the export starts from MuJoCo's defaults too (e.g. the Go2 file's impratio=100 is
+    // not what Electro simulates).
+    mj_defaultOption(&c->option);
+    c->option.timestep = std::clamp(settings.timestep, 0.0005f, 0.02f);
+    c->option.gravity[0] = settings.gravity.x, c->option.gravity[1] = settings.gravity.y, c->option.gravity[2] = settings.gravity.z;
+    c->option.iterations = std::clamp(settings.iterations, 1, 1000);
+    c->option.integrator = mjINT_IMPLICITFAST;
+    c->option.cone = mjCONE_ELLIPTIC;
+    if (settings.gripAssist && gripContacts(c)) {
+        c->option.impratio = std::max(c->option.impratio, 10.0);
+        c->option.noslip_iterations = std::max(c->option.noslip_iterations, std::clamp(settings.noslipIterations, 0, 50));
+    }
+    // asset folders absolute: the file is read from somewhere else
+    std::filesystem::path base = std::filesystem::absolute(robotPath).parent_path();
+    for (mjString* dir : {c->compiler.meshdir, c->compiler.texturedir}) {
+        std::string d = dir ? mjs_getString(dir) : "";
+        std::filesystem::path p = d.empty() ? base : std::filesystem::path(d);
+        if (p.is_relative()) p = base / p;
+        if (dir) mjs_setString(dir, p.lexically_normal().generic_string().c_str());
+    }
+    mjModel* m = mj_compile(c, nullptr);
+    if (!m) {
+        err = mjs_getError(c);
+        mj_deleteSpec(c);
+        return false;
+    }
+    std::filesystem::create_directories(std::filesystem::path(outPath).parent_path());
+    char e[1024] = "";
+    bool ok = mj_saveXML(c, outPath.c_str(), e, sizeof(e)) == 0 || e[0] == 0;
+    if (!ok) err = e;
+    mj_deleteModel(m);
+    mj_deleteSpec(c);
+    return ok;
 }
 
 float RobotActuator::maxForce() const {
@@ -2600,6 +2792,16 @@ void PhysicsWorld::mapRobots() {
             ra.forceHi = (float)m->actuator_forcerange[2 * a + 1];
         }
         ra.gear = (float)m->actuator_gear[6 * a];
+        if (ra.joint >= 0) {
+            std::lock_guard<std::mutex> lk(g_limitsLock);
+            const RobotDesc* rdp = nullptr;
+            for (const RobotDesc& r : robots_)
+                if (r.id == rid) rdp = &r;
+            if (rdp)
+                if (auto f = g_urdfLimits.find(rdp->path); f != g_urdfLimits.end())
+                    if (auto l = f->second.find(rt.info.joints[ra.joint].name); l != f->second.end())
+                        ra.urdfEffort = l->second.effort, ra.urdfVelocity = l->second.velocity;
+        }
         rt.info.actuators.push_back(ra);
     }
     // sensors (named ones)

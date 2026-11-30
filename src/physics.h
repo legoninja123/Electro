@@ -108,6 +108,11 @@ struct PhysicsSettings {
     // slides) instead of jumping: a step command no longer throws the arm (and tears a held object out of the
     // grip). 0 = instant.
     float servoSpeed = 1.0f;
+    // URDF <limit effort velocity>: the servos Electro adds give at most `effort` and move at most `velocity`.
+    bool urdfLimits = true;
+    // Sensors as a trained policy sees them: noise (x the noise it was trained with; 0 = exact) and delay (ms).
+    float sensorNoise = 0.0f;
+    float sensorDelayMs = 0.0f;
     // Collision shapes of imported URDF robots: 0 one convex hull per mesh, 1 fast, 2 balanced, 3 detailed
     // (optimized convex pieces that follow each part's shape, see convex_decomp.h).
     int collisionDetail = 2;
@@ -117,6 +122,18 @@ struct PhysicsSettings {
 };
 
 enum class SimState { Edit, Playing, Paused };
+
+// A real servo's behaviour (sim-to-real; library in servo_library.h). Applied to position servos on hinge joints.
+struct ServoPreset {
+    std::string name;
+    float torque = 0.0f;    // stall torque, N*m (0: no limit). The torque falls linearly to 0 at full speed.
+    float speed = 0.0f;     // no-load speed, rad/s (0: the default servo speed)
+    float deadband = 0.0f;  // rad: a new command closer than this to the last one is ignored
+    float backlash = 0.0f;  // rad: free play in the gears (the joint moves this much with no resistance)
+    float delay = 0.0f;     // s: from command to the servo reacting
+    bool builtin = false;
+    std::string note;
+};
 
 // ---- robots: MJCF / URDF files attached into the world (MuJoCo Menagerie, ROS URDFs...)
 struct RobotDesc {
@@ -134,6 +151,9 @@ struct RobotDesc {
     glm::vec3 command{0.0f};
     bool hidden = false;  // editor: not drawn and not pickable (still simulated)
     std::string folder;   // editor: Outliner group ("" = none)
+    // Servo presets (ServoPreset names, "" = ideal): one for the whole robot, and per motor overrides.
+    std::string servoPreset;
+    std::unordered_map<std::string, std::string> jointServo;
     // While simulating: joints the Robots page holds at a value (rad / m). Joints with a position servo use its
     // command instead (ctrl); torque motors get a PD torque; joints without a motor are set directly. Not saved.
     std::unordered_map<std::string, float> jointTarget;
@@ -158,6 +178,7 @@ struct RobotActuator {
     bool forceLimited = false;    // the model caps its force (forcerange)
     float forceLo = 0.0f, forceHi = 0.0f;
     float gear = 1.0f;
+    float urdfEffort = 0.0f, urdfVelocity = 0.0f;  // the URDF's <limit> for its joint (0: none)
     // The most force / torque it can give (0: no limit known): forcerange, else a torque motor's control range x gear.
     float maxForce() const;
 };
@@ -337,6 +358,12 @@ public:
     void health(std::vector<PhysicsIssue>& out) const;
     std::string geomLabel(int geom) const;               // "Box.003", "Braccio: gripper_movable", "the floor", "the scene"
     bool jointLimitActive(const RobotJoint& j) const;    // the joint is pressed against its limit right now
+    // ---- sim-to-real
+    void setServoPresets(std::vector<ServoPreset> presets) { servoPresets_ = std::move(presets); }
+    const ServoPreset* servoPresetFor(const RobotDesc& rd, const RobotActuator& a) const;  // null: ideal
+    // The robot file as Electro simulates it (its fixes, servos and collision pieces; Electro's floor, time step,
+    // solver and contact settings) written as MJCF for the trainer: the same physics in both.
+    bool exportRobotModel(const std::string& robotPath, const std::string& outPath, std::string& err) const;
     // Collision shapes (debug view): the geoms that collide (not the ground plane or the walker), and one geom's
     // outline as line segments (pairs of points) in its own frame (place it with geomPose). Meshes: the convex hull
     // MuJoCo collides with, only its sharp edges.
@@ -415,6 +442,7 @@ private:
     void stepPhysics();
     std::string buildXml(bool withWalker) const;
     std::vector<RobotDesc> robots_;
+    std::vector<ServoPreset> servoPresets_;
     uint32_t nextRobotId_ = 1;
     uint64_t generation_ = 0;
     std::vector<RobotVisual> robotVisuals_;

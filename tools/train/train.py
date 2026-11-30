@@ -70,10 +70,13 @@ def main():
     ap.add_argument("--stream", default="", help="host:port of Blender RT's training link (live stats, poses, Stop)")
     ap.add_argument("--view", type=int, default=6, help="environments streamed to the engine for the live view")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--model", default="", help="MJCF written by Electro (the robot exactly as the engine simulates it)")
     args = ap.parse_args()
 
     task_path = args.task if os.path.isabs(args.task) else os.path.join(ROOT, args.task)
     task = load_task(task_path)
+    if args.model:  # (kept in the run's task.json: playback, export and parity checks use the same model)
+        task["model"] = args.model.replace("\\", "/")
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     log_dir = os.path.join(ROOT, "runs", task["name"], stamp)
     os.makedirs(log_dir, exist_ok=True)

@@ -41,7 +41,9 @@ def load_task(path: str) -> dict:
 
 def build_model(task: dict) -> tuple[mujoco.MjModel, dict]:
     """The training model: visual-only geoms removed, motors turned into torque-limited PD servos."""
-    robot = os.path.join(ROOT, task["robot"])
+    # "model": the robot as Electro simulates it (its floor, time step and solver; written by the engine). Else the
+    # robot file with the task's own physics settings.
+    robot = os.path.join(ROOT, task.get("model") or task["robot"])
     src = mujoco.MjModel.from_xml_path(robot)  # (compiled once to read limits with all defaults applied)
     spec = mujoco.MjSpec.from_file(robot)
     for g in list(spec.geoms):
@@ -59,7 +61,7 @@ def build_model(task: dict) -> tuple[mujoco.MjModel, dict]:
         a.forcelimited = mujoco.mjtLimited.mjLIMITED_TRUE
         a.forcerange = [-torque, torque]
     m = spec.compile()
-    ph = task.get("physics", {})
+    ph = {} if task.get("model") else task.get("physics", {})  # (Electro's model carries its own physics)
     if "timestep" in ph:
         m.opt.timestep = float(ph["timestep"])
     if "iterations" in ph:
