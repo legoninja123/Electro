@@ -496,6 +496,26 @@ Caches that depend on scene changes:
     `kCategories[]`, each tab is a `xxxPage(App&)` function, drawn by `drawPage()`. The pop-out button (or
     View > Pages as panels) opens a page in its own dockable window (`g_popped[]`, title `Name###pageN`);
     the rail then focuses that window. **Training Curves** shows the live training plots on its own.
+  - **Tabs** (2026-11-30, laid out like Blender's Properties editor; Unreal's Details panel and Isaac Sim's
+    Property panel group the same way: transform, then rendering, then physics), in groups split by a line:
+    - Scene look: **Render** (quality preset + cheap rendering, anti-aliasing, geometry LOD / culling, display:
+      present mode and view mode, Statistics collapsed), **View** (lens, depth of field, motion blur, navigation
+      preferences collapsed), **World** (sun, sky, fog), **Lighting** (GI, reflections, AO, shadows; shadow bias
+      collapsed), **Color** (exposure, color management + white balance, grading collapsed, bloom, lens effects).
+    - Scene: **Scene** (contents, Blender link), **Simulation** (world: status, gravity, rate, iterations;
+      ground; speed (fast-forward); robots (grip assist, servo speed); robot import (collision shapes, URDF
+      limits, ROS package folders); sim-to-real; first person collapsed).
+    - Selection, shown only while something is selected (`tabShown`; Robot only for a robot): **Object**
+      (object: name, shape, transform with Blender-style dimensions, gear, material, visibility; robot: name,
+      file, transform, missing parts, visibility, export), **Physics** (rigid body type / mass / damping, the
+      Collisions card; robot: its Collisions), **Robot** (servos, policy, motors, joints, loads, plot, sensors).
+      A breadcrumb line under the title names the edited item (`selectionContext`). Picking a selection tab with
+      nothing selected falls back to Simulation and returns once something is selected.
+    - Tools: **Training**, **Hardware**.
+  - Removed as duplicates: play buttons (viewport header, timeline), the Add card (Add menu), object / robot lists
+    (Outliner), robot import buttons and examples (File > Import, Add > Robot from file / Robot examples), the
+    settings save / reset card (Edit > Preferences), camera view buttons (View menu), the test-scene card, and the
+    top bar's Blender status while Blender is not connected.
   - **Outliner** (`outlinerWindow`): groups (folders) first, then loose objects and robots (robots open to
     their joints; clicking a joint plots it on the Robots page). Search, group button (Ctrl+G), add menu, eye
     (hide), inline rename (double-click or F2), click / Ctrl+click / Shift+click range selection, drag rows onto
@@ -513,7 +533,7 @@ Caches that depend on scene changes:
 
 - **Objects:** box, sphere, capsule and cylinder; dynamic, static or kinematic (a mocap body); with mass,
   damping, start velocity, collisions and a look (colour, roughness, metallic).
-- **Collisions** (Physics page, an object's "Collisions" sub-panel, like Blender's rigid body Collisions panel; all
+- **Collisions** (Physics tab of a selected object, "Collisions" card, like Blender's rigid body Collisions panel; all
   applied live in `patchModel`, no recompile):
   - On / off; **collections**: 20 toggles (click: only this one, Shift+click: add / remove). `collisionGroups` bits
     become MuJoCo `contype = conaffinity`, so two geoms collide exactly when they share a bit (MuJoCo's rule is
@@ -522,7 +542,7 @@ Caches that depend on scene changes:
   - Friction; bounciness (contact damping ratio `1 - 0.96 b`, time constant `0.02 - 0.012 b`); **stiffness** (x the
     default: the time constant / sqrt(s), stiffness being 1/tc^2); **spin friction** and **rolling resistance**
     (MuJoCo's torsional and rolling friction: condim 4 / 6 only when set, so defaults cost nothing).
-  - Robots (Robots page, "Collisions"): collections (anything but "1 only" replaces the bits of every colliding
+  - Robots (Physics tab of a selected robot): collections (anything but "1 only" replaces the bits of every colliding
     part), stiffness and friction, both x the file's values (`Impl::geomFric0 / geomTc0 / geomWidth0 / geomType0 /
     geomAff0`, captured in `mapRobots`, applied in `applyRobotParams`). Stiffness also divides the solimp width:
     files with soft feet (Menagerie's Go2: `solimp="0.015 1 0.022"`, impedance reaching 1 only 22 mm deep) sink
@@ -591,12 +611,12 @@ Caches that depend on scene changes:
   - `addRobot` lifts the placement so no colliding geom of the starting pose is below the robot's origin
     (`geom_aabb` at the start pose); saved scenes keep their saved positions.
   - Robots tab: while editing, a position servo's slider also sets that joint's starting pose (visible at once).
-  - Robot mesh normals (`geomMesh`): files without normals (STL, OBJ without `vn`) get Electro's own, like
-    Blender's "Smooth by Angle": every triangle corner averages the triangles around that point (welded by position)
-    within 30 degrees of its own triangle, weighted by their corner angles (`smoothMeshNormals`). MuJoCo's own
-    averages every face (area-weighted) and bent flat CAD faces toward the faces across hard edges: dark smears on
-    long thin triangles. OBJ files with `vn` keep theirs (`meshFileHasNormals`, cached per file; flipped ones flat).
-    `BRT_SMOOTH_ANGLE=<deg>` changes the angle (negative: MuJoCo's normals, for A/B captures).
+  - Robot mesh normals (`geomMesh`): always Electro's own, like Blender's "Smooth by Angle": every triangle corner
+    averages the triangles around that point (welded by position) within 30 degrees of its own triangle, weighted
+    by their corner angles (`smoothMeshNormals`). MuJoCo's own (files without normals) average every face and bend
+    flat CAD faces toward the faces across hard edges: dark smears on long thin triangles. Files' own normals are
+    not better: Menagerie's Go2 OBJs are smoothed across hard edges too (smears around its lettering and dents).
+    A/B captures: `BRT_FILE_NORMALS=1` (the file's / MuJoCo's), `BRT_SMOOTH_ANGLE=<deg>` (negative: MuJoCo's).
   - Robot textures: a material's 2D `mjTEXROLE_RGB` (or RGBA) texture on a mesh with texcoords is uploaded once per
     (file, texture name) as TextureManager id `kRobotTextureBase + n` (`App::physTextures`); the mesh gets UVs
     (`geomMesh(..., &uv)`, MuJoCo texcoords already address rows top-down: no flip) and its own mesh key per texture.
@@ -737,7 +757,8 @@ Caches that depend on scene changes:
   `PhysicsWorld::reloadRobotFiles`). Import > ROS package folders lists / adds / removes robot folders. Xacro:
   `tools/xacro_expand.py` takes `--pkg=<name>=<folder>`; when it reports "ROS package 'x' not found", prepare finds
   x with the full search and runs it again. Test: `--no-test-scene --phys-script rospkg` (`ROSPKG PASSED`; builds
-  its folders in `%TEMP%\electro_rospkg_test`). `BRT_PAGE=<n>` opens a Properties page for UI captures (11 = Physics, 12 = Robots), `BRT_SCROLL=<px>` scrolls it,
+  its folders in `%TEMP%\electro_rospkg_test`). `BRT_PAGE=<n>` opens a Properties page for UI captures (`Category`: 6 = Simulation, 7 = Object, 8 = Physics,
+  9 = Robot), `BRT_SCROLL=<px>` scrolls it,
   `--phys-script select` selects the first object (or robot).
 - **Robot test set (2026-11-30):** `--robot <file> --phys-script robotcheck` loads one robot and prints ROBOTCHECK
   lines: load (parts, joints, motors, sensors, mass), missing parts (`urdf::report`), and after 10 s of simulation:
@@ -910,7 +931,10 @@ scene bounds.
   panel, header strip with chevron, title and a count badge from the "(n)" suffix, collapsed state in the page's
   ImGui storage); the page frame calls `endCard()` after the page. A collapsed card's widgets still run, clipped
   (zero clip rect, `DC.CursorMaxPos` restored), so page code never needs to know. Collapsible parts inside a card:
-  `subHeader()` (quiet tint, not the accent). Rows: `ui::row` label column (40%) + control.
+  `subHeader()` (quiet tint, not the accent). Rows: `ui::row` label column (40%) + control. `sectionLabel(t, false)`
+  starts a card collapsed (advanced settings). `infoRow(label, fmt, ...)`: a read-only value in the field column;
+  `note()`: a wrapped muted line. Check boxes sit in the field column; a label too long for it starts the row at
+  the left instead of being cut.
 - Theme (Blender's default dark theme, 2026-11-29): editors #303030 with panels #3D3D3D (header the same grey),
   widgets / buttons #545454 (hover #656565), top bar and menus #181818, Outliner #282828 with selected rows
   #334D80, text #E6E6E6, one accent #4772B3 (slider fills, check boxes, menu highlight, the active tool), dark

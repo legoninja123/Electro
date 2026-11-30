@@ -2929,25 +2929,6 @@ bool PhysicsWorld::textureRGBA(int tex, int& w, int& h, std::vector<uint8_t>& rg
     return true;
 }
 
-// Whether a mesh file carries its own normals (an OBJ with "vn" lines): those were authored (or exported from CAD)
-// and are kept. STL and normal-less OBJ files get Electro's own (smoothMeshNormals). Cached per file.
-static bool meshFileHasNormals(const std::string& path) {
-    static std::mutex mu;
-    static std::unordered_map<std::string, bool> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    if (auto it = cache.find(path); it != cache.end()) return it->second;
-    bool has = false;
-    std::string ext = std::filesystem::path(path).extension().string();
-    for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
-    if (ext == ".obj") {
-        std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
-        std::string line;
-        while (!has && std::getline(f, line)) has = line.size() > 3 && line[0] == 'v' && line[1] == 'n' && (line[2] == ' ' || line[2] == '\t');
-    }
-    cache[path] = has;
-    return has;
-}
-
 // Smooth normals with hard edges kept, like Blender's "Smooth by Angle": each triangle corner averages the normals
 // of the triangles around that point (corners welded by position) that are within `crease` of its own triangle, each
 // weighted by its angle at that corner. Averaging every triangle (what MuJoCo does for files without normals) bends
@@ -3021,14 +3002,16 @@ bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>&
             corners[3 * f + k] = glm::vec3(v[0], v[1], v[2]);
         }
     }
-    // the file's own normals when it has them, else smooth-by-angle ones (30 degrees, Blender's default)
-    std::string file = m->mesh_pathadr && m->mesh_pathadr[mesh] >= 0 ? std::string(m->paths + m->mesh_pathadr[mesh]) : "";
-    bool fileNormals = nn > 0 && m->mesh_facenormal && !file.empty() && meshFileHasNormals(file);
+    // Electro's own smooth-by-angle normals (30 degrees, Blender's default), even when the file has normals: robot
+    // files' normals are usually smoothed across hard edges too (Menagerie's Go2: dark smears around its lettering
+    // and dents). BRT_FILE_NORMALS=1 keeps the file's (A/B captures).
+    static const bool keepFile = std::getenv("BRT_FILE_NORMALS") != nullptr;
+    bool fileNormals = keepFile && nn > 0 && m->mesh_facenormal;
     static const float crease = [] {
         const char* e = std::getenv("BRT_SMOOTH_ANGLE");  // (A/B tests; negative: MuJoCo's normals as they are)
         return e ? (float)std::atof(e) : 30.0f;
     }();
-    if (crease < 0.0f) fileNormals = nn > 0 && m->mesh_facenormal;
+    if (crease < 0.0f) fileNormals = nn > 0 && m->mesh_facenormal;  // (MuJoCo's own, for files without normals)
     std::vector<glm::vec3> smooth;
     if (!fileNormals) smooth = smoothMeshNormals(corners, crease);
     for (int f = 0; f < fn; f++) {

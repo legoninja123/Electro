@@ -188,7 +188,7 @@ void endCard() {
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.25f));
 }
 
-void sectionLabel(const char* text) {
+void sectionLabel(const char* text, bool defaultOpen = true) {
     endCard();
     std::string full(text), title = full, count;
     size_t paren = full.rfind(" (");
@@ -198,7 +198,7 @@ void sectionLabel(const char* text) {
     }
     ImGuiStorage* storage = ImGui::GetStateStorage();  // the page's: survives the card child
     ImGuiID id = ImGui::GetID(("card/" + title).c_str());
-    bool collapsed = storage->GetBool(id, false);
+    bool collapsed = storage->GetBool(id, !defaultOpen);
     float pad = ImGui::GetFontSize() * 0.8f;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kCardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.25f));
@@ -408,6 +408,8 @@ bool Checkbox(const char* label, bool* v) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float bs = std::floor(ImGui::GetFontSize() * 0.95f);
     float lw = ui::labelWidth();
+    // (in the field column, like Blender; a label too long for it starts the row at the left instead of being cut)
+    if (lw + bs + 7 + ImGui::CalcTextSize(label, end).x > w) lw = 0.0f;
     ImVec2 a(p.x + lw, p.y + std::floor((h - bs) * 0.5f)), b(a.x + bs, a.y + bs);
     ImVec4 fill = *v ? (hov ? ImVec4(0.34f, 0.51f, 0.76f, 1.0f) : kAccent) : ImGui::GetStyleColorVec4(hov ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
     dl->AddRectFilled(a, b, col32(fill), 3.0f);
@@ -525,7 +527,8 @@ constexpr uint32_t Play = 0xe3d0, Pause = 0xe39e, Step = 0xe5a6 /*skip-forward*/
                    Rotate = 0xe036 /*arrow-clockwise*/, World = 0xe288 /*globe*/, Local = 0xe1da /*cube*/;
 constexpr uint32_t Magnet = 0xe680, Eye = 0xe220, EyeSlash = 0xe224, PopOut = 0xe5de /*arrow-square-out*/,
                    Outliner = 0xe67c /*tree-structure*/, Undo = 0xe038 /*arrow-counter-clockwise*/,
-                   Search = 0xe30c /*magnifying-glass*/;
+                   Search = 0xe30c /*magnifying-glass*/, WorldTab = 0xe28c /*globe-hemisphere-west*/,
+                   RigidBody = 0xe724 /*basketball*/;
 }  // namespace ic
 
 // Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
@@ -575,23 +578,52 @@ bool iconButton(const char* id, uint32_t cp, ImVec2 size = ImVec2(0, 0), const c
     return pressed;
 }
 
-enum Category { CAT_RENDER, CAT_CAMERA, CAT_LIGHT, CAT_GI, CAT_SHADOWS, CAT_FOG, CAT_EFFECTS, CAT_COLOR, CAT_GEOMETRY,
-                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_ROBOT, CAT_TRAIN, CAT_HW, CAT_COUNT };
+// Properties tabs, grouped like Blender's Properties editor: the scene (how it looks, then what it is), the
+// selection (only while something is selected: its object, physics and robot settings), then the tools.
+enum Category { CAT_RENDER, CAT_VIEW, CAT_WORLD, CAT_LIGHTING, CAT_COLOR, CAT_SCENE, CAT_SIM,
+                CAT_OBJECT, CAT_PHYSICS, CAT_ROBOT, CAT_TRAIN, CAT_HW, CAT_COUNT };
 struct CategoryInfo {
     uint32_t icon;
     const char* name;
 };
 const CategoryInfo kCategories[CAT_COUNT] = {
-    {ic::Render, "Render"},   {ic::Camera, "Camera"},   {ic::Light, "Light"},     {ic::GI, "Global Illumination"},
-    {ic::Shadows, "Shadows"}, {ic::Fog, "Fog"},         {ic::Effects, "Effects"}, {ic::Color, "Color"},
-    {ic::Geometry, "Geometry"}, {ic::Scene, "Scene"},   {ic::Performance, "Performance"},
-    {ic::Physics, "Physics"}, {ic::Robots, "Robots"},   {ic::Training, "Training"}, {ic::Hardware, "Hardware"}};
+    {ic::Render, "Render"},     {ic::Camera, "View"},          {ic::WorldTab, "World"},   {ic::GI, "Lighting"},
+    {ic::Color, "Color"},       {ic::Scene, "Scene"},          {ic::Physics, "Simulation"},
+    {ic::Local, "Object"},      {ic::RigidBody, "Physics"},    {ic::Robots, "Robot"},
+    {ic::Training, "Training"}, {ic::Hardware, "Hardware"}};
 int g_category = CAT_RENDER;
+bool isSelectionTab(int cat) { return cat == CAT_OBJECT || cat == CAT_PHYSICS || cat == CAT_ROBOT; }
+bool startsGroup(int cat) { return cat == CAT_SCENE || cat == CAT_OBJECT || cat == CAT_TRAIN; }
 
+// A read-only property row: muted label on the left, the value text in the field column.
+void infoRow(const char* label, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    float lw = ui::labelWidth();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float y = p.y + (ImGui::GetFrameHeight() - ts.y) * 0.5f;
+    dl->AddText(ImVec2(std::max(p.x, p.x + lw - 10 - ts.x), y), ImGui::GetColorU32(ImGuiCol_TextDisabled), label);
+    dl->AddText(ImVec2(p.x + lw, y), ImGui::GetColorU32(ImGuiCol_Text), buf);
+    ImGui::Dummy(ImVec2(ImGui::GetContentRegionAvail().x, ImGui::GetFrameHeight()));
+}
+
+// A short note under the controls of a card (wrapped, muted).
+void note(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+
+// ---- scene tabs
 
 void renderPage(App& app) {
     RenderSettings& rs = app.settings;
-    sectionLabel("Quality preset");
+    sectionLabel("Quality");
     const char* presets[] = {"Low", "Medium", "High", "Epic"};
     static int preset = PRESET_HIGH;
     int before = preset;
@@ -600,79 +632,109 @@ void renderPage(App& app) {
         applyQualityPreset(app, preset);
         app.toast(std::string("Quality: ") + presets[preset]);
     }
-    sectionLabel("View");
+    helpMarker("Sets every render setting at once (lighting, shadows, effects); change single settings afterwards.");
+    if (ui::Checkbox("Cheap rendering", &app.perfMode)) app.renderer.resetHistory();
+    helpMarker("Drops every expensive effect (GI, reflections, soft and local shadows, AO, fog, bloom; half resolution) "
+               "while simulating heavy scenes. Physics is not affected. Your settings come back when it is off.");
+
+    sectionLabel("Anti-aliasing");
+    ui::Checkbox("Temporal anti-aliasing", &rs.taa);
+    ImGui::BeginDisabled(!rs.taa);
+    const char* ups[] = {"Native", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2x)", "Ultra Performance (3x)"};
+    int um = (int)rs.upscaleMode;
+    if (ui::Combo("Upscaling", &um, ups, IM_ARRAYSIZE(ups))) rs.upscaleMode = (uint32_t)um;
+    helpMarker("Temporal upscaling (FSR 2-style): the scene is rendered at a lower resolution and rebuilt at full "
+               "resolution from the jittered samples of several frames. Big speed-up; Quality is close to native.");
+    ImGui::EndDisabled();
+    if (rs.taa && rs.upscaleMode > 0) infoRow("Internal", "%u x %u", app.renderer.renderExtent.width, app.renderer.renderExtent.height);
+    ui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f", 0);
+
+    sectionLabel("Geometry");
+    ui::Checkbox("Cluster LOD", &rs.lod);
+    helpMarker("Nanite-style: far geometry automatically uses coarser clusters, the error kept under the pixel threshold.");
+    ImGui::BeginDisabled(!rs.lod);
+    ui::SliderFloat("Max error", &rs.lodPixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    ui::Checkbox("Occlusion culling", &rs.occlusionCulling);
+    helpMarker("Hi-Z: clusters hidden behind others are not drawn.");
+    infoRow("Scene", "%.2f M triangles, %.2f M clusters", app.scene.totalTriangles() / 1e6, app.scene.totalClusters() / 1e6);
+
+    sectionLabel("Display");
+    const char* pm[] = {"Mailbox", "V-Sync", "Uncapped"};
+    int cur = app.opt.present == VK_PRESENT_MODE_FIFO_KHR ? 1 : app.opt.present == VK_PRESENT_MODE_IMMEDIATE_KHR ? 2 : 0;
+    int was = cur;
+    ui::row("Present", [&](const char*) {
+        segmented(pm, 3, &cur);
+        return false;
+    });
+    helpMarker("Mailbox: smooth and low latency. V-Sync: capped at the monitor's refresh rate (less power). Uncapped: as "
+               "fast as possible (may tear).");
+    if (cur != was) {
+        const VkPresentModeKHR modes[] = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+        app.opt.present = modes[cur];
+        app.swapchainDirty = true;
+    }
     const char* modes[] = {"Lit", "Meshlets", "Normals", "Base Color", "Ambient Occlusion", "Shadows", "Lighting Only",
                            "Shadow Cascades", "LOD Levels", "Indirect Light (GI)", "GI Voxels"};
     int mode = (int)rs.debugMode;
-    if (ui::Combo("Debug view", &mode, modes, IM_ARRAYSIZE(modes))) {
+    if (ui::Combo("View mode", &mode, modes, IM_ARRAYSIZE(modes))) {
         rs.debugMode = (uint32_t)mode;
         app.renderer.resetHistory();
     }
-    sectionLabel("Anti-aliasing & upscaling");
-    ui::Checkbox("Temporal anti-aliasing", &rs.taa);
-    ImGui::BeginDisabled(!rs.taa);
-    const char* ups[] = {"Native (TAA)", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2x)", "Ultra Performance (3x)"};
-    int um = (int)rs.upscaleMode;
-    if (ui::Combo("Upscaling", &um, ups, IM_ARRAYSIZE(ups))) rs.upscaleMode = (uint32_t)um;
-    ImGui::EndDisabled();
-    helpMarker("Temporal upscaling (FSR 2-style): the scene is rendered at a lower resolution and rebuilt at full "
-               "resolution from the jittered samples of several frames. Big speed-up; Quality is close to native.");
-    if (rs.taa && rs.upscaleMode > 0)
-        ImGui::TextDisabled("Rendering at %u x %u", app.renderer.renderExtent.width, app.renderer.renderExtent.height);
-    ui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f", 0);
-    sectionLabel("Settings");
-    if (ImGui::Button("Save settings")) {
-        saveSettings(app, userFile("settings.ini"));
-        app.toast("Settings saved");
+    helpMarker("What the viewport shows: the final image (Lit) or one ingredient of it, to check normals, shadows, LODs...");
+
+    sectionLabel("Statistics", false);
+    infoRow("Frame", "%.2f ms GPU   %.0f fps", app.renderer.gpuMs, app.fps);
+    for (uint32_t i = 0; i < Renderer::kTimers - 1; i++) {
+        float ms = app.renderer.passMs[i];
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.2f ms", ms);
+        ui::row(Renderer::kTimerNames[i], [&](const char*) {
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kAccent);
+            ImGui::ProgressBar(std::min(ms / std::max(app.renderer.gpuMs, 0.01f), 1.0f), ImVec2(-FLT_MIN, 0), buf);
+            ImGui::PopStyleColor();
+            return false;
+        });
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Reset to defaults")) {
-        resetSettings(app);
-        preset = PRESET_HIGH;
-        app.toast("Settings reset");
-    }
-    ImGui::TextDisabled("Settings are also saved automatically on exit.");
+    ui::Checkbox("Freeze culling", &rs.freezeCulling);
+    helpMarker("Keeps the current culling result; fly around to see what is not drawn.");
 }
 
-void cameraPage(App& app) {
+void viewPage(App& app) {
     RenderSettings& rs = app.settings;
-    sectionLabel("Projection");
+    sectionLabel("Lens");
     const char* proj[] = {"Perspective", "Orthographic"};
     int pj = app.camera.ortho ? 1 : 0;
-    segmented(proj, 2, &pj);
+    ui::row("Projection", [&](const char*) {
+        segmented(proj, 2, &pj);
+        return false;
+    });
     app.camera.ortho = pj == 1;
-    sliderDeg("Field of View", &app.camera.fovY, 10.0f, 120.0f);
-    sectionLabel("Navigation");
-    if (ui::Checkbox("Follow Blender camera", &app.followBlender)) app.renderer.resetHistory();
-    helpMarker("Mirror Blender's 3D viewport (or scene camera). Navigating here turns it off; Numpad 0 turns it back on.");
-    ui::Checkbox("Auto perspective", &app.camera.autoPerspective);
-    helpMarker("Like Blender: axis views switch to orthographic, orbiting switches back.");
-    ui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
-    helpMarker("Alt + Left mouse = orbit (Shift = pan, Ctrl = zoom). For laptops/trackpads.");
-    ui::Checkbox("Emulate numpad", &app.emulateNumpad);
-    helpMarker("Top-row number keys act as the numpad (1/3/7 views, 5 ortho, 0 camera...).");
-    if (ImGui::Button("Frame All")) app.frameAll();
-    ImGui::SameLine();
-    if (ImGui::Button("Front")) app.camera.axisView(1, false);
-    ImGui::SameLine();
-    if (ImGui::Button("Right")) app.camera.axisView(3, false);
-    ImGui::SameLine();
-    if (ImGui::Button("Top")) app.camera.axisView(7, false);
+    sliderDeg("Field of view", &app.camera.fovY, 10.0f, 120.0f);
+    if (app.bridge.connected()) {
+        if (ui::Checkbox("Follow Blender camera", &app.followBlender)) app.renderer.resetHistory();
+        helpMarker("Mirror Blender's 3D viewport (or scene camera). Navigating here turns it off; Numpad 0 turns it back on.");
+    }
 
     sectionLabel("Depth of field");
     bool blenderDof = rs.dofFromBlender && app.followBlender && app.hasBlenderCamera && app.blenderHasDof;
     ui::Checkbox("Enabled##dof", &rs.dof);
-    ui::Checkbox("Use Blender camera DOF", &rs.dofFromBlender);
-    helpMarker("When you look through a Blender camera that has Depth of Field enabled, its focus distance, f-stop and lens are used.");
-    if (blenderDof) ImGui::TextColored(kAccent, "Blender camera: f/%.1f, focus %.2f m", app.blenderDof[1], app.blenderDof[0]);
+    ImGui::BeginDisabled(!rs.dof);
+    if (app.bridge.connected()) {
+        ui::Checkbox("Use Blender camera", &rs.dofFromBlender);
+        helpMarker("When you look through a Blender camera that has Depth of Field enabled, its focus distance, f-stop and lens are used.");
+        if (blenderDof) infoRow("Blender", "f/%.1f, focus %.2f m", app.blenderDof[1], app.blenderDof[0]);
+    }
     ImGui::BeginDisabled(blenderDof);
-    ui::Checkbox("Auto focus (screen centre)", &rs.dofAutoFocus);
+    ui::Checkbox("Auto focus", &rs.dofAutoFocus);
+    helpMarker("Focus on whatever is in the middle of the screen.");
     ImGui::BeginDisabled(rs.dofAutoFocus);
     ui::SliderFloat("Focus distance", &rs.dofFocusDistance, 0.1f, 500.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
     ImGui::EndDisabled();
     ui::SliderFloat("F-stop", &rs.dofFStop, 0.7f, 22.0f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
     ImGui::EndDisabled();
-    ui::SliderFloat("Max blur radius", &rs.dofMaxRadius, 4.0f, 48.0f, "%.0f px");
+    ui::SliderFloat("Max blur", &rs.dofMaxRadius, 4.0f, 48.0f, "%.0f px");
+    ImGui::EndDisabled();
 
     sectionLabel("Motion blur");
     ui::Checkbox("Enabled##mb", &rs.motionBlur);
@@ -680,52 +742,72 @@ void cameraPage(App& app) {
     ui::SliderFloat("Shutter", &rs.motionBlurShutter, 0.05f, 1.0f, "%.2f frames");
     helpMarker("0.5 = 180 degree shutter (film look).");
     ImGui::EndDisabled();
+
+    sectionLabel("Navigation", false);
+    ui::Checkbox("Auto perspective", &app.camera.autoPerspective);
+    helpMarker("Like Blender: axis views switch to orthographic, orbiting switches back.");
+    ui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
+    helpMarker("Alt + Left mouse = orbit (Shift = pan, Ctrl = zoom). For laptops / trackpads.");
+    ui::Checkbox("Emulate numpad", &app.emulateNumpad);
+    helpMarker("Top-row number keys act as the numpad (1/3/7 views, 5 ortho, 0 camera...).");
 }
 
-void lightPage(App& app) {
+void worldPage(App& app) {
     RenderSettings& rs = app.settings;
     bool blenderLit = app.bridge.connected() && app.blenderHasLighting;
     sectionLabel("Sun");
-    if (blenderLit) ui::Checkbox("Use Blender sun, lights & world", &app.useBlenderLighting);
+    if (blenderLit) ui::Checkbox("Use Blender lights & world", &app.useBlenderLighting);
     bool manual = !(blenderLit && app.useBlenderLighting);
     ImGui::BeginDisabled(!manual);
     ui::SliderFloat("Azimuth", &app.sunAzimuth, -180.0f, 180.0f, "%.0f°");
     ui::SliderFloat("Elevation", &app.sunElevation, -10.0f, 90.0f, "%.1f°");
-    ui::SliderFloat("Angle", &app.sunAngleDeg, 0.0f, 20.0f, "%.2f°");
-    helpMarker("Apparent size of the sun (Blender's Sun Angle): larger = softer shadows. The real sun is 0.53°.");
     ui::SliderFloat("Strength", &app.sunStrength, 0.0f, 20.0f, "%.2f");
     ui::ColorEdit3("Color", &app.sunColor.x, ImGuiColorEditFlags_Float);
+    ui::SliderFloat("Angle", &app.sunAngleDeg, 0.0f, 20.0f, "%.2f°");
+    helpMarker("Apparent size of the sun (Blender's Sun Angle): larger = softer shadows. The real sun is 0.53°.");
     ImGui::EndDisabled();
     if (blenderLit && app.useBlenderLighting) {
-        ImGui::TextDisabled("%zu lights, %zu fog volumes from Blender", app.blenderLighting.lights.size(),
-                            app.blenderLighting.fogs.size());
+        infoRow("From Blender", "%zu lights, %zu fog volumes", app.blenderLighting.lights.size(), app.blenderLighting.fogs.size());
         ui::Checkbox("Emissive surfaces as lights", &rs.emitterLights);
         helpMarker("Bright, flat emissive surfaces (light panels, strips) are shaded as exact rectangle lights (LTC) "
                    "with soft shadows instead of through the GI: no noise, no leaks. Costs more with many of them.");
-        if (!app.emitterLights.empty()) ImGui::TextDisabled("%zu emissive rectangles", app.emitterLights.size());
+        if (!app.emitterLights.empty()) infoRow("Emissive", "%zu rectangles", app.emitterLights.size());
     }
-    sectionLabel("Sky & world");
+
+    sectionLabel("Sky");
     if (blenderLit && app.useBlenderLighting) {
         ui::Checkbox("Override Blender world", &rs.overrideBlenderWorld);
         helpMarker("Use the procedural sky instead of Blender's world colour / HDRI.");
     }
     ui::Checkbox("Procedural sky", &rs.proceduralSky);
-    helpMarker("Physically based atmosphere (Rayleigh + Mie).");
+    helpMarker("Physically based atmosphere (Rayleigh + Mie scattering) that follows the sun.");
     if (rs.proceduralSky) ui::SliderFloat("Sky strength", &rs.skyIntensity, 0.0f, 4.0f, "%.2f");
     else if (manual) ui::ColorEdit3("World color", &app.worldColor.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
-    ui::SliderFloat("Environment light", &rs.iblIntensity, 0.0f, 4.0f, "%.2f");
-    if (app.currentLighting().hdriTexture >= 0) ImGui::TextColored(kAccent, "World: Blender HDRI");
+    ui::SliderFloat("Ambient light", &rs.iblIntensity, 0.0f, 4.0f, "%.2f");
+    helpMarker("How much the sky lights the scene (image-based lighting).");
+    if (app.currentLighting().hdriTexture >= 0) infoRow("World", "Blender HDRI");
+
+    sectionLabel("Fog");
+    ui::Checkbox("Volumetric fog", &rs.fog);
+    helpMarker("Froxel fog lit by the sun, all lights and GI, with shadows (light beams). Uses Blender Principled Volume "
+               "boxes or the fog below.");
+    ImGui::BeginDisabled(!rs.fog);
+    ui::SliderFloat("Density scale", &rs.fogDensityScale, 0.0f, 5.0f, "%.2f");
+    ui::SliderFloat("Distance", &rs.fogDistance, 20.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+    ui::Checkbox("Uniform fog", &rs.manualFog);
+    helpMarker("Fog everywhere (not only inside Blender's volume boxes), of this density and colour.");
+    ImGui::BeginDisabled(!rs.manualFog);
+    ui::SliderFloat("Density", &rs.manualFogDensity, 0.0001f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+    ui::ColorEdit3("Color##fog", &rs.manualFogColor.x, ImGuiColorEditFlags_Float);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
 }
 
-void giPage(App& app) {
+void lightingPage(App& app) {
     RenderSettings& rs = app.settings;
     sectionLabel("Global illumination");
-    ui::Checkbox("Bounce light (voxel GI)", &rs.gi);
-    helpMarker("Light bounces between surfaces (colour bleeding) and enclosed areas get darker. No noise, no flicker.");
-    ui::Checkbox("Scene reflections (glossy)", &rs.giSpecular);
-    ui::Checkbox("Traced reflections", &rs.ssr);
-    helpMarker("Lumen-style reflections: rays sampled from each surface's roughness (GGX), traced on screen, then in "
-               "the voxel scene, then the sky; shared between pixels and accumulated over frames. Needs TAA.");
+    ui::Checkbox("Bounce light", &rs.gi);
+    helpMarker("Voxel GI: light bounces between surfaces (colour bleeding) and enclosed areas get darker. No noise, no flicker.");
     ImGui::BeginDisabled(!rs.gi && !rs.giSpecular);
     ui::SliderFloat("Intensity", &rs.giIntensity, 0.0f, 4.0f, "%.2f");
     ui::Checkbox("Screen traces", &rs.screenGI);
@@ -734,101 +816,81 @@ void giPage(App& app) {
     ui::Checkbox("Multi-bounce", &rs.giMultiBounce);
     helpMarker("Bounced light lights the scene again (infinite bounces, built up over a few frames). Brighter, more natural interiors.");
     ui::SliderFloat("Coverage", &rs.giRange, 32.0f, 2048.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-    helpMarker("Size of the largest of the 4 nested GI volumes around the camera. The finest one is 1/8 of it "
-               "(voxel = coverage / 1024): smaller coverage = finer detail near you.");
-    ImGui::TextDisabled("Finest voxel: %.0f cm", rs.giRange / 8.0f / 128.0f * 100.0f);
+    helpMarker("Size of the largest of the 4 nested GI volumes around the camera. The finest one is 1/8 of it: smaller "
+               "coverage = finer detail near you.");
+    infoRow("Finest voxel", "%.0f cm", rs.giRange / 8.0f / 128.0f * 100.0f);
     ImGui::EndDisabled();
+
+    sectionLabel("Reflections");
+    ui::Checkbox("Glossy reflections", &rs.giSpecular);
+    helpMarker("Shiny surfaces reflect the scene (from the GI volume).");
+    ui::Checkbox("Traced reflections", &rs.ssr);
+    helpMarker("Lumen-style reflections: rays sampled from each surface's roughness (GGX), traced on screen, then in "
+               "the voxel scene, then the sky; shared between pixels and accumulated over frames. Needs TAA.");
     ImGui::BeginDisabled(!rs.ssr);
-    ui::SliderFloat("Max roughness to trace", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
+    ui::SliderFloat("Max roughness", &rs.ssrMaxRoughness, 0.05f, 1.0f, "%.2f");
     helpMarker("Surfaces rougher than this use a cheaper blurred voxel reflection (Unreal Lumen default: 0.4).");
     ImGui::EndDisabled();
+
     sectionLabel("Ambient occlusion");
     ui::Checkbox("Enabled##ao", &rs.ao);
     ImGui::BeginDisabled(!rs.ao);
     ui::SliderFloat("Radius", &rs.aoRadius, 0.05f, 5.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
     ui::SliderFloat("Strength", &rs.aoStrength, 0.0f, 3.0f, "%.2f");
     ImGui::EndDisabled();
-}
 
-void shadowsPage(App& app) {
-    RenderSettings& rs = app.settings;
-    sectionLabel("Lights");
-    ui::Checkbox("Point / spot / area shadows", &rs.localShadows);
-    ui::Checkbox("Soft shadows (light size)", &rs.softShadows);
-    helpMarker("Contact-hardening penumbrae sized by the light: Blender's Sun Angle and each light's Radius / Size. "
-               "Sharp where objects touch, softer further away (like Unreal's shadow-map ray tracing).");
-    ui::Checkbox("Contact shadows", &rs.contactShadows);
-    helpMarker("Short screen-space rays towards each light add the fine contact detail shadow maps cannot resolve.");
-    sectionLabel("Sun");
+    sectionLabel("Shadows");
     ui::Checkbox("Sun shadows", &rs.shadows);
     ImGui::BeginDisabled(!rs.shadows);
     const char* res[] = {"1024", "2048", "4096"};
     int ri = rs.shadowResolution >= 4096 ? 2 : rs.shadowResolution >= 2048 ? 1 : 0;
-    segmented(res, 3, &ri);
+    ui::row("Resolution", [&](const char*) {
+        segmented(res, 3, &ri);
+        return false;
+    });
     rs.shadowResolution = 1024u << ri;
     ui::SliderFloat("Distance", &rs.shadowDistance, 10.0f, 1000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
     ui::SliderFloat("Softness", &rs.shadowSoftness, 0.5f, 4.0f, "%.2f");
     helpMarker("Minimum blur of shadow edges (anti-aliasing). The real penumbra comes from the light size.");
-    ui::SliderFloat("Cascade split", &rs.cascadeLambda, 0.0f, 1.0f, "%.2f");
     ImGui::EndDisabled();
-    sectionLabel("Bias & optimisation");
+    ui::Checkbox("Light shadows", &rs.localShadows);
+    helpMarker("Point, spot and area lights cast shadows.");
+    ui::Checkbox("Soft shadows", &rs.softShadows);
+    helpMarker("Contact-hardening penumbrae sized by the light: Blender's Sun Angle and each light's Radius / Size. "
+               "Sharp where objects touch, softer further away (like Unreal's shadow-map ray tracing).");
+    ui::Checkbox("Contact shadows", &rs.contactShadows);
+    helpMarker("Short screen-space rays towards each light add the fine contact detail shadow maps cannot resolve.");
+
+    sectionLabel("Shadow bias", false);
     ui::SliderFloat("Normal bias", &rs.shadowBias, 0.0f, 4.0f, "%.2f");
     ui::SliderFloat("Slope bias", &rs.shadowSlopeBias, 0.0f, 6.0f, "%.2f");
-    ui::Checkbox("Cull caster backfaces", &rs.shadowSingleSided);
+    ui::SliderFloat("Cascade split", &rs.cascadeLambda, 0.0f, 1.0f, "%.2f");
+    helpMarker("How the sun's shadow cascades share the distance: 0 = even, 1 = more detail near the camera.");
+    ui::Checkbox("Cull back faces", &rs.shadowSingleSided);
     helpMarker("Faster. Correct for closed meshes; turn off if thin open surfaces let light through.");
     ui::Checkbox("Cache far cascades", &rs.shadowCache);
 }
 
-void fogPage(App& app) {
+void colorPage(App& app) {
     RenderSettings& rs = app.settings;
-    sectionLabel("Volumetric fog");
-    ui::Checkbox("Enabled##fog", &rs.fog);
-    helpMarker("Froxel fog lit by the sun, all lights and GI, with shadows (light beams). Uses Blender Principled Volume boxes or the manual fog.");
-    ImGui::BeginDisabled(!rs.fog);
-    ui::SliderFloat("Density scale", &rs.fogDensityScale, 0.0f, 5.0f, "%.2f");
-    ui::SliderFloat("Distance", &rs.fogDistance, 20.0f, 2000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-    ui::Checkbox("Manual fog", &rs.manualFog);
-    ImGui::BeginDisabled(!rs.manualFog);
-    ui::SliderFloat("Density", &rs.manualFogDensity, 0.0001f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
-    ui::ColorEdit3("Color##fog", &rs.manualFogColor.x, ImGuiColorEditFlags_Float);
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-}
-
-void effectsPage(App& app) {
-    RenderSettings& rs = app.settings;
+    bool blender = app.blenderHasView && app.bridge.connected();
     sectionLabel("Exposure");
-    ui::Checkbox("Auto exposure (eye adaptation)", &rs.autoExposure);
+    ui::Checkbox("Auto exposure", &rs.autoExposure);
+    helpMarker("Eye adaptation: the exposure follows the scene's brightness.");
     if (rs.autoExposure) {
         ui::SliderFloat("Compensation", &rs.exposureCompensation, -5.0f, 5.0f, "%+.2f EV");
         ui::SliderFloat("Min EV", &rs.aeMinEV, -12.0f, 0.0f, "%.1f");
         ui::SliderFloat("Max EV", &rs.aeMaxEV, 0.0f, 16.0f, "%.1f");
         ui::SliderFloat("Adapt to bright", &rs.aeSpeedUp, 0.2f, 10.0f, "%.1f");
         ui::SliderFloat("Adapt to dark", &rs.aeSpeedDown, 0.2f, 10.0f, "%.1f");
-        ImGui::TextDisabled("Current exposure: %+.2f EV", app.renderer.currentEV);
+        infoRow("Current", "%+.2f EV", app.renderer.currentEV);
     }
-    ImGui::BeginDisabled(rs.useBlenderColor && app.blenderHasView && app.bridge.connected());
+    ImGui::BeginDisabled(rs.useBlenderColor && blender);
     ui::SliderFloat("Exposure", &rs.exposure, -10.0f, 10.0f, "%+.2f EV");
     ImGui::EndDisabled();
-    sectionLabel("Bloom");
-    ui::Checkbox("Enabled##bloom", &rs.bloom);
-    ImGui::BeginDisabled(!rs.bloom);
-    ui::SliderFloat("Intensity", &rs.bloomIntensity, 0.0f, 0.4f, "%.3f");
-    ui::ColorEdit3("Tint", &rs.bloomTint.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
-    ui::SliderFloat("Lens dirt", &rs.lensDirt, 0.0f, 4.0f, "%.2f");
-    ImGui::EndDisabled();
-    sectionLabel("Lens");
-    ui::SliderFloat("Vignette", &rs.vignette, 0.0f, 1.0f, "%.2f");
-    ui::SliderFloat("Chromatic aberration", &rs.chromaticAberration, 0.0f, 2.0f, "%.2f");
-    ui::SliderFloat("Film grain", &rs.filmGrain, 0.0f, 1.0f, "%.2f");
-    helpMarker("Animated grain is intentional noise; leave at 0 for a perfectly stable image.");
-}
 
-void colorPage(App& app) {
-    RenderSettings& rs = app.settings;
-    bool blender = app.blenderHasView && app.bridge.connected();
     sectionLabel("Color management");
-    if (blender) ui::Checkbox("Use Blender color management", &rs.useBlenderColor);
+    if (blender) ui::Checkbox("Use Blender's", &rs.useBlenderColor);
     ImGui::BeginDisabled(blender && rs.useBlenderColor);
     const char* vts[] = {"AgX", "Filmic", "Standard", "Khronos PBR Neutral"};
     int vt = (int)rs.viewTransform;
@@ -840,10 +902,10 @@ void colorPage(App& app) {
     if (ui::Combo("Look", &lk, looks, IM_ARRAYSIZE(looks))) rs.look = (uint32_t)lk;
     ImGui::EndDisabled();
     ImGui::EndDisabled();
-    sectionLabel("White balance");
     ui::SliderFloat("Temperature", &rs.temperature, -100.0f, 100.0f, "%.0f");
     ui::SliderFloat("Tint", &rs.tint, -100.0f, 100.0f, "%.0f");
-    sectionLabel("Grading");
+
+    sectionLabel("Grading", false);
     ui::SliderFloat("Contrast", &rs.contrast, 0.5f, 2.0f, "%.2f");
     ui::SliderFloat("Saturation", &rs.saturation, 0.0f, 2.0f, "%.2f");
     ui::ColorEdit3("Lift", &rs.lift.x, ImGuiColorEditFlags_Float);
@@ -852,82 +914,65 @@ void colorPage(App& app) {
     ui::SliderFloat("Gamma amount", &rs.gammaGrade.w, 0.5f, 2.0f, "%.2f");
     ui::ColorEdit3("Gain", &rs.gain.x, ImGuiColorEditFlags_Float);
     ui::SliderFloat("Gain amount", &rs.gain.w, 0.5f, 2.0f, "%.2f");
-    if (ImGui::Button("Reset grading")) {
+    if (ImGui::Button("Reset grading", ImVec2(-FLT_MIN, 0))) {
         RenderSettings d;
-        rs.temperature = d.temperature; rs.tint = d.tint; rs.contrast = d.contrast; rs.saturation = d.saturation;
-        rs.lift = d.lift; rs.gammaGrade = d.gammaGrade; rs.gain = d.gain;
+        rs.temperature = d.temperature, rs.tint = d.tint, rs.contrast = d.contrast, rs.saturation = d.saturation;
+        rs.lift = d.lift, rs.gammaGrade = d.gammaGrade, rs.gain = d.gain;
     }
-}
 
-void geometryPage(App& app) {
-    RenderSettings& rs = app.settings;
-    sectionLabel("Nanite-style geometry");
-    ui::Checkbox("Cluster LOD", &rs.lod);
-    helpMarker("Far geometry automatically uses coarser clusters with the error kept under the pixel threshold.");
-    ImGui::BeginDisabled(!rs.lod);
-    ui::SliderFloat("Max error", &rs.lodPixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
+    sectionLabel("Bloom");
+    ui::Checkbox("Enabled##bloom", &rs.bloom);
+    ImGui::BeginDisabled(!rs.bloom);
+    ui::SliderFloat("Intensity", &rs.bloomIntensity, 0.0f, 0.4f, "%.3f");
+    ui::ColorEdit3("Tint", &rs.bloomTint.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+    ui::SliderFloat("Lens dirt", &rs.lensDirt, 0.0f, 4.0f, "%.2f");
     ImGui::EndDisabled();
-    ui::Checkbox("Occlusion culling (Hi-Z)", &rs.occlusionCulling);
-    ImGui::Text("%.2f M clusters, %.2f M triangles", app.scene.totalClusters() / 1e6, app.scene.totalTriangles() / 1e6);
+
+    sectionLabel("Lens effects", false);
+    ui::SliderFloat("Vignette", &rs.vignette, 0.0f, 1.0f, "%.2f");
+    ui::SliderFloat("Chromatic aberration", &rs.chromaticAberration, 0.0f, 2.0f, "%.2f");
+    ui::SliderFloat("Film grain", &rs.filmGrain, 0.0f, 1.0f, "%.2f");
+    helpMarker("Animated grain is intentional noise; leave at 0 for a perfectly stable image.");
 }
 
 void scenePage(App& app) {
     bool conn = app.bridge.connected();
-    sectionLabel("Blender");
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    float r = ImGui::GetFontSize() * 0.28f;
-    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r + 2, p.y + ImGui::GetFontSize() * 0.55f), r,
-                                                conn ? IM_COL32(80, 220, 120, 255) : IM_COL32(120, 125, 135, 255));
-    ImGui::Dummy(ImVec2(r * 2 + 6, 0));
-    ImGui::SameLine();
-    if (conn) ImGui::Text("Connected  (%.1f MB received)", app.bridge.bytesReceived() / 1e6);
-    else ImGui::Text("Waiting for Blender on port %u", app.opt.port);
+    sectionLabel("Contents");
+    PhysicsWorld& w = app.physics;
+    infoRow("Objects", "%zu", w.objects().size());
+    infoRow("Robots", "%zu", w.robots().size());
+    infoRow("Meshes", "%zu (%zu instances)", app.scene.meshCount(), app.scene.instanceCount());
+    infoRow("Triangles", "%.2f M", app.scene.totalTriangles() / 1e6);
+    infoRow("Textures", "%zu (%.0f MB)", app.textures.count(), app.textures.bytes() / 1048576.0);
+    if (app.scene.pendingBuilds() > 0) infoRow("Building", "%d meshes...", app.scene.pendingBuilds());
+
+    sectionLabel("Blender link");
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float h = ImGui::GetFrameHeight(), lw = ui::labelWidth(), r = ImGui::GetFontSize() * 0.26f;
+        ImVec2 ts = ImGui::CalcTextSize("Status");
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddText(ImVec2(p.x + lw - 10 - ts.x, p.y + (h - ts.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_TextDisabled), "Status");
+        dl->AddCircleFilled(ImVec2(p.x + lw + r, p.y + h * 0.5f), r, conn ? IM_COL32(80, 220, 120, 255) : IM_COL32(120, 125, 135, 255));
+        char s[96];
+        if (conn) snprintf(s, sizeof(s), "Connected (%.1f MB received)", app.bridge.bytesReceived() / 1e6);
+        else snprintf(s, sizeof(s), "Not connected (port %u)", app.opt.port);
+        dl->AddText(ImVec2(p.x + lw + r * 2 + 8, p.y + (h - ts.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), s);
+        ImGui::Dummy(ImVec2(ImGui::GetContentRegionAvail().x, h));
+    }
     if (conn && app.addonProtocol < kBridgeProtocol) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.3f, 1.0f));
         ImGui::TextWrapped("Blender is running an outdated Electro add-on (protocol %u, need %u). Install the latest "
-                           "add-on and RESTART Blender.", app.addonProtocol, kBridgeProtocol);
+                           "add-on and restart Blender.", app.addonProtocol, kBridgeProtocol);
         ImGui::PopStyleColor();
     }
-    sectionLabel("Content");
-    ImGui::Text("%zu meshes   %zu instances", app.scene.meshCount(), app.scene.instanceCount());
-    ImGui::Text("%.2f M triangles", app.scene.totalTriangles() / 1e6);
-    ImGui::Text("%zu textures   %.0f MB", app.textures.count(), app.textures.bytes() / 1048576.0);
-    if (app.scene.pendingBuilds() > 0) ImGui::TextColored(kAccent, "Building %d meshes...", app.scene.pendingBuilds());
-    sectionLabel("Test scene");
-    ui::SliderInt("Grid", &app.testGrid, 1, 64);
-    if (ImGui::Button("Load test scene")) app.requestTestScene = true;
-    ImGui::SameLine();
-    if (ImGui::Button("Clear")) app.requestClearScene = true;
-}
-
-void perfPage(App& app) {
-    RenderSettings& rs = app.settings;
-    sectionLabel("Presentation");
-    const char* pm[] = {"Mailbox", "V-Sync", "Uncapped"};
-    int cur = app.opt.present == VK_PRESENT_MODE_FIFO_KHR ? 1 : app.opt.present == VK_PRESENT_MODE_IMMEDIATE_KHR ? 2 : 0;
-    int before = cur;
-    segmented(pm, 3, &cur);
-    if (cur != before) {
-        const VkPresentModeKHR modes[] = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
-        app.opt.present = modes[cur];
-        app.swapchainDirty = true;
-    }
-    ui::Checkbox("Freeze culling", &rs.freezeCulling);
-    helpMarker("Keeps the current culling result; fly around to see what is not drawn.");
-    sectionLabel("GPU time per pass");
-    ImGui::Text("%.2f ms total   (%.0f fps)", app.renderer.gpuMs, app.fps);
-    if (ImGui::BeginTable("timings", 2, ImGuiTableFlags_SizingStretchProp)) {
-        for (uint32_t i = 0; i < Renderer::kTimers - 1; i++) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(Renderer::kTimerNames[i]);
-            ImGui::TableNextColumn();
-            float ms = app.renderer.passMs[i];
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%.2f ms", ms);
-            ImGui::ProgressBar(std::min(ms / std::max(app.renderer.gpuMs, 0.01f), 1.0f), ImVec2(-1, 0), buf);
-        }
-        ImGui::EndTable();
+    if (conn) {
+        if (ui::Checkbox("Follow Blender camera", &app.followBlender)) app.renderer.resetHistory();
+        if (app.blenderHasLighting) ui::Checkbox("Use Blender lights & world", &app.useBlenderLighting);
+        if (app.blenderHasView) ui::Checkbox("Use Blender color management", &app.settings.useBlenderColor);
+    } else {
+        note("Optional: install the Electro add-on in Blender (Help > Blender add-on folder) to render and simulate a "
+             "Blender scene here live.");
     }
 }
 
@@ -1162,7 +1207,7 @@ bool collectionsGrid(const char* label, uint32_t& bits) {
 
 // An object's Collisions sub-panel (Physics page): on/off, collections, surface response, contact stiffness.
 bool collisionSettings(PhysicsObject& o) {
-    bool changed = ui::Checkbox("Collisions", &o.collide);
+    bool changed = ui::Checkbox("Enabled##coll", &o.collide);
     if (!o.collide) {
         ImGui::TextDisabled("Passes through everything (the floor too).");
         return changed;
@@ -1204,10 +1249,10 @@ bool robotCollisionSection(RobotDesc& rd) {
     return changed;
 }
 
-// Robot grasping options (Physics and Robots pages).
+// Simulation tab: how robots grasp and move.
 void graspSettings(App& app) {
     PhysicsSettings& ps = app.physics.settings;
-    sectionLabel("Robot grasping");
+    sectionLabel("Robots");
     bool changed = ui::Checkbox("Grip assist", &ps.gripAssist);
     helpMarker("For robot arms picking things up: a no-slip solver pass and grasp-friendly friction (held objects "
                "do not creep out of the grip), torsional friction and stiffer contacts on the arm's parts. Applies to "
@@ -1219,14 +1264,8 @@ void graspSettings(App& app) {
     ui::SliderFloat("Servo speed", &ps.servoSpeed, 0.0f, 5.0f, ps.servoSpeed > 0.0f ? "%.2fx" : "instant");
     helpMarker("How fast position servos move to a new command: 1x = 2 rad/s (115 deg/s) on hinges, 0.3 m/s on slides. "
                "Real servos have a top speed; jumping instantly throws the arm and tears held objects out of the grip. "
-               "0 = instant (the old behaviour). Trained policies are not affected.");
-    const char* detail[] = {"Single hull", "Fast", "Balanced", "Detailed"};
-    changed |= ui::Combo("Collision shapes", &ps.collisionDetail, detail, 4);
-    helpMarker("How imported robots' (URDF) parts collide. Single hull: one convex shape per part, which fills every gap "
-               "(a gripper jaw, a hook). Fast / Balanced / Detailed: each part is split into a few convex pieces that "
-               "follow its shape, computed once per robot and cached (a part takes ~10-200 ms). Turn on the collision "
-               "view (left toolbar) to see them.");
-    ImGui::TextDisabled("Imported robots without motors get servos sized for their load;\nthe last joint of a chain (a finger) squeezes ~15 N.");
+               "0 = instant. Trained policies are not affected.");
+    note("Imported robots without motors get servos sized for their load; the last joint of a chain (a finger) squeezes ~15 N.");
     if (changed) app.physics.changed();
 }
 
@@ -1281,188 +1320,6 @@ bool propagateEdits(App& app, const PhysicsObject& was, const PhysicsObject& now
         any |= !(keep == *t);
     }
     return any;
-}
-
-void physicsPage(App& app) {
-    PhysicsWorld& w = app.physics;
-    PhysicsSettings& ps = w.settings;
-    bool changed = false;
-    sectionLabel("Simulation");
-    simButtons(app, false);
-    const char* stName = w.state() == SimState::Playing ? "Playing" : w.state() == SimState::Paused ? "Paused" : "Editing";
-    ImGui::TextDisabled("%s   t = %.2f s   %d contacts   %.2f ms / frame", stName, w.simTime(), w.contactCount(), w.stepMs());
-    if (w.compiling()) ImGui::TextColored(kAccent, "Updating physics model in the background...");
-    if (!w.error().empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "%s", w.error().c_str());
-
-    sectionLabel("Performance");
-    {
-        if (ui::Checkbox("Ultra performance (cheap rendering)", &app.perfMode)) app.renderer.resetHistory();
-        helpMarker("Rendering drops every expensive effect (GI, reflections, soft and local shadows, AO, fog, bloom; half "
-                   "resolution). Physics stays real time, so everything moves exactly as normal. Your render settings "
-                   "come back when it is off.");
-        ui::Checkbox("Fast-forward physics (training)", &ps.maxSpeed);
-        helpMarker("Not real time: the window is redrawn a few times a second and all the time in between steps physics, "
-                   "so the simulation runs several times faster than real time (things fall and move faster on screen). "
-                   "For long unattended runs. While you grab something with the mouse it runs in real time.");
-        ImGui::BeginDisabled(!ps.maxSpeed);
-        ui::SliderFloat("Redraw rate", &ps.renderHz, 5.0f, 120.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic);
-        ImGui::EndDisabled();
-        if (w.simulating())
-            ImGui::TextDisabled("%.0f steps/s   %.1fx real time   %.1f ms physics / frame", w.stepsPerSecond(),
-                                w.realtimeFactor(), w.stepMs());
-    }
-
-    sectionLabel("Add");
-    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 4) / 5;
-    const ShapeType shapes[5] = {ShapeType::Box, ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder, ShapeType::Gear};
-    for (int i = 0; i < 5; i++) {
-        if (i) ImGui::SameLine();
-        if (ImGui::Button(shapeName(shapes[i]), ImVec2(bw, 0))) physapp::addShape(app, shapes[i]);
-    }
-    static int stackRows = 5;
-    if (ImGui::Button("Box pyramid")) physapp::addStack(app, stackRows);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
-    ui::SliderInt("##rows", &stackRows, 2, 12, "%d rows");
-    ImGui::SameLine();
-    if (ImGui::Button("Clear all")) {
-        w.clear();
-        app.selectedBody = 0;
-    }
-
-    sectionLabel("Objects");
-    float rows = std::clamp((float)w.objects().size(), 2.0f, 7.0f);
-    if (ImGui::BeginListBox("##objects", ImVec2(-1, ImGui::GetTextLineHeightWithSpacing() * rows + 6))) {
-        for (const PhysicsObject& o : w.objects()) {
-            char label[96];
-            snprintf(label, sizeof(label), "%s   %s##%u", o.name.c_str(), o.type == BodyType::Dynamic ? "" : bodyTypeName(o.type), o.id);
-            ImVec2 p = ImGui::GetCursorScreenPos();
-            float r = ImGui::GetFontSize() * 0.3f;
-            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r + 2, p.y + ImGui::GetFontSize() * 0.55f), r,
-                                                        ImGui::ColorConvertFloat4ToU32(ImVec4(o.color.r, o.color.g, o.color.b, 1)));
-            ImGui::Dummy(ImVec2(r * 2 + 6, 0));
-            ImGui::SameLine();
-            if (ImGui::Selectable(label, editor::isSelectedBody(app, o.id)))
-                editor::select(app, o.id, 0, ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift ? editor::Pick::Toggle : editor::Pick::Replace);
-        }
-        ImGui::EndListBox();
-    }
-    if (w.objects().empty()) ImGui::TextDisabled("Add shapes above, then press Play (P).");
-
-    if (PhysicsObject* o = w.find(app.selectedBody)) {
-        sectionLabel("Selected");
-        const PhysicsObject objWas = *o;
-        if (editor::selectionCount(app) > 1) {
-            ImGui::TextDisabled("%d items selected (active: %s)", editor::selectionCount(app), o->name.c_str());
-            helpMarker("Changing a field changes it on every selected object: position and rotation move them all by the "
-                       "same amount, the other fields are set to the same value. The name stays per object.");
-        }
-        char name[64];
-        snprintf(name, sizeof(name), "%s", o->name.c_str());
-        if (ui::InputText("Name", name, sizeof(name))) o->name = name;
-        int shape = (int)o->shape;
-        const char* sn[] = {"Box", "Sphere", "Capsule", "Cylinder", "Gear"};
-        if (ui::Combo("Shape", &shape, sn, 5)) {
-            o->shape = (ShapeType)shape;
-            changed = true;
-        }
-        int type = (int)o->type;
-        const char* tn[] = {"Dynamic", "Static", "Kinematic"};
-        int before = type;
-        segmented(tn, 3, &type);
-        if (type != before) {
-            o->type = (BodyType)type;
-            changed = true;
-        }
-        helpMarker("Dynamic: moved by gravity, forces and collisions.  Static: never moves.  Kinematic: moved only by "
-                   "you (drag it during Play) and pushes everything with unlimited strength.");
-        switch (o->shape) {
-            case ShapeType::Gear: changed |= gearSection(app, *o); break;
-            case ShapeType::Box: changed |= ui::DragFloat3("Half size", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
-            case ShapeType::Sphere: changed |= ui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m"); break;
-            default:
-                changed |= ui::DragFloat("Radius", &o->size.x, 0.01f, 0.01f, 50.0f, "%.3f m");
-                changed |= ui::DragFloat("Half length", &o->size.z, 0.01f, 0.01f, 50.0f, "%.3f m");
-                break;
-        }
-        changed |= ui::DragFloat3("Position", &o->position.x, 0.01f, -1e4f, 1e4f, "%.2f");
-        glm::vec3 e = glm::degrees(glm::eulerAngles(o->rotation));
-        if (ui::DragFloat3("Rotation", &e.x, 0.5f, -360.0f, 360.0f, "%.1f°")) {
-            o->rotation = glm::quat(glm::radians(e));
-            changed = true;
-        }
-        if (w.simulating()) ImGui::TextDisabled("Position / rotation edits apply on Stop.");
-        if (o->type == BodyType::Dynamic) {
-            changed |= ui::DragFloat("Mass", &o->mass, 0.05f, 0.01f, 10000.0f, "%.2f kg", ImGuiSliderFlags_Logarithmic);
-            if (o->shape != ShapeType::Gear || o->gear.axle == GearAxle::Free)
-                changed |= ui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
-            changed |= ui::SliderFloat("Damping", &o->damping, 0.0f, 2.0f, "%.3f");
-        }
-        if (subHeader("Collisions", ImGuiTreeNodeFlags_DefaultOpen)) changed |= collisionSettings(*o);
-        if (subHeader("Look", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
-            ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
-            ui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
-        }
-        {
-            PhysicsObject now = *o;
-            now.name = objWas.name;  // (the name is never copied)
-            if (propagateEdits(app, objWas, now)) changed = true;
-        }
-        if (ImGui::Button("Duplicate  (Ctrl+D)")) physapp::duplicateSelected(app);
-        ImGui::SameLine();
-        if (ImGui::Button("Delete  (Del)")) physapp::deleteSelected(app);
-    }
-
-    graspSettings(app);
-
-    sectionLabel("Sim-to-real");
-    changed |= ui::Checkbox("Honour URDF limits", &ps.urdfLimits);
-    helpMarker("A URDF's <limit effort velocity>: the servos Electro adds give at most that torque / force and move at most "
-               "that speed. Servo presets (Robots page) override them per motor.");
-    ui::SliderFloat("Sensor noise", &ps.sensorNoise, 0.0f, 3.0f, ps.sensorNoise > 0.0f ? "%.2fx training" : "off (exact)");
-    helpMarker("Trained policies see their sensors (joint angles, speeds, IMU) with this much random noise: 1x = the noise "
-               "they were trained with. Use it to check a policy copes with real, imperfect sensors.");
-    ui::SliderFloat("Sensor delay", &ps.sensorDelayMs, 0.0f, 100.0f, ps.sensorDelayMs > 0.0f ? "%.0f ms" : "none");
-    helpMarker("Trained policies see their sensors this late (a real robot's readings arrive a few ms old).");
-
-    sectionLabel("World");
-    changed |= ui::DragFloat3("Gravity", &ps.gravity.x, 0.05f, -100.0f, 100.0f, "%.2f");
-    ui::SliderFloat("Time scale", &ps.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
-    float hz = 1.0f / ps.timestep;
-    if (ui::SliderFloat("Solver rate", &hz, 100.0f, 2000.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic)) {
-        ps.timestep = 1.0f / hz;
-        changed = true;
-    }
-    changed |= ui::SliderInt("Iterations", &ps.iterations, 4, 200);
-    changed |= ui::Checkbox("Ground plane", &ps.ground);
-    if (ps.ground) {
-        ImGui::SameLine();
-        ui::Checkbox("Visible", &ps.showGround);
-        changed |= ui::DragFloat("Ground height", &ps.groundHeight, 0.01f, -1000.0f, 1000.0f, "%.2f m");
-        changed |= ui::SliderFloat("Ground friction", &ps.groundFriction, 0.0f, 2.0f, "%.2f");
-    }
-
-    sectionLabel("First person");
-    ImGui::BeginDisabled(w.simulating());
-    if (ImGui::Button("Play in first person  (Shift+P)", ImVec2(-FLT_MIN, 0))) physapp::play(app, true);
-    ImGui::EndDisabled();
-    helpMarker("Play keeps your view. This plays with you in the scene as a capsule body instead: arrows / WASD walk, "
-               "Shift runs, Space jumps, right or middle mouse drag looks around, left mouse grabs objects, the wheel "
-               "pushes / pulls them. Esc stops and brings your view back.");
-    {
-        changed |= ui::SliderFloat("Height", &ps.walkerHeight, 0.5f, 3.0f, "%.2f m");
-        changed |= ui::SliderFloat("Radius", &ps.walkerRadius, 0.1f, 0.8f, "%.2f m");
-        changed |= ui::SliderFloat("Body mass", &ps.walkerMass, 10.0f, 300.0f, "%.0f kg");
-        ui::SliderFloat("Walk speed", &ps.walkSpeed, 0.5f, 12.0f, "%.1f m/s");
-        ui::SliderFloat("Jump speed", &ps.jumpSpeed, 0.0f, 12.0f, "%.1f m/s");
-        ui::SliderFloat("Push strength", &ps.pushStrength, 0.0f, 1.0f, "%.2f");
-    }
-    ui::SliderFloat("Grab stiffness", &ps.dragStiffness, 2.0f, 60.0f, "%.0f");
-    sectionLabel("Backend");
-    ImGui::TextDisabled("%s, %.0f Hz fixed step, %d steps last frame", w.backendName().c_str(), 1.0f / ps.timestep,
-                        w.stepsLastFrame());
-    if (changed) w.changed();
 }
 
 // ------------------------------------------------------------------ robots
@@ -1771,35 +1628,75 @@ void policySection(App& app, RobotDesc& rd) {
     if (!tr.policyStatus.empty()) ImGui::TextDisabled("%s", tr.policyStatus.c_str());
 }
 
-void robotPage(App& app) {
+// Scene > Simulation (Blender's Scene properties: Gravity, Rigid Body World): the physics world itself.
+void simulationPage(App& app) {
     PhysicsWorld& w = app.physics;
-    sectionLabel("Import");
-    if (ImGui::Button((icon(ic::Import) + "  Import robot file...").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
-        std::string path = openRobotFileDialog(app.window);
-        if (!path.empty()) physapp::importRobot(app, path);
+    PhysicsSettings& ps = w.settings;
+    bool changed = false;
+    sectionLabel("World");
+    const char* stName = w.state() == SimState::Playing ? "Playing" : w.state() == SimState::Paused ? "Paused" : "Editing";
+    infoRow("Status", "%s, t = %.2f s, %d contacts", stName, w.simTime(), w.contactCount());
+    if (w.compiling()) infoRow("", "Updating the physics model...");
+    if (!w.error().empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.45f, 0.4f, 1));
+        ImGui::TextWrapped("%s", w.error().c_str());
+        ImGui::PopStyleColor();
     }
-    helpMarker("MJCF (MuJoCo .xml) or URDF (ROS .urdf) files, e.g. from MuJoCo Menagerie: the robot's meshes, "
-               "joints, motors and sensors are loaded and placed on the floor where you are looking.");
-    ImGui::TextDisabled("Examples (bundled with MuJoCo):");
-    struct Ex {
-        const char* label;
-        const char* file;
-    } ex[] = {{"Humanoid", "/humanoid/humanoid.xml"}, {"Car", "/car/car.xml"}, {"Tendon arm", "/tendon_arm/arm26.xml"}};
-    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3;
-    for (int i = 0; i < 3; i++) {
-        if (i) ImGui::SameLine();
-        if (ImGui::Button(ex[i].label, ImVec2(bw, 0))) physapp::importRobot(app, paths::mujocoModels() + ex[i].file);
+    changed |= ui::DragFloat3("Gravity", &ps.gravity.x, 0.05f, -100.0f, 100.0f, "%.2f");
+    ui::SliderFloat("Time scale", &ps.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+    helpMarker("Slow motion (below 1x) or fast motion, still real-time paced.");
+    float hz = 1.0f / ps.timestep;
+    if (ui::SliderFloat("Solver rate", &hz, 100.0f, 2000.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic)) {
+        ps.timestep = 1.0f / hz;
+        changed = true;
     }
+    helpMarker("Physics steps per simulated second. Higher: stiffer, more accurate contacts (gears, fast robots), more CPU.");
+    changed |= ui::SliderInt("Iterations", &ps.iterations, 4, 200);
+    helpMarker("Constraint solver iterations per step: more = contacts and joints settle more exactly.");
+    infoRow("Engine", "%s, %.2f ms per frame", w.backendName().c_str(), w.stepMs());
+
+    sectionLabel("Ground");
+    changed |= ui::Checkbox("Ground plane", &ps.ground);
+    ImGui::BeginDisabled(!ps.ground);
+    ui::Checkbox("Visible", &ps.showGround);
+    helpMarker("Draw the grid floor (only while the scene has no geometry of its own).");
+    changed |= ui::DragFloat("Height", &ps.groundHeight, 0.01f, -1000.0f, 1000.0f, "%.2f m");
+    changed |= ui::SliderFloat("Friction", &ps.groundFriction, 0.0f, 2.0f, "%.2f");
+    ImGui::EndDisabled();
+    changed |= ui::Checkbox("Scene meshes collide", &ps.sceneCollision);
+    helpMarker("The Blender scene's meshes are solid, static obstacles.");
+
+    sectionLabel("Speed");
+    ui::Checkbox("Fast-forward", &ps.maxSpeed);
+    helpMarker("Not real time: the window is redrawn a few times a second and all the time in between steps physics, "
+               "so the simulation runs several times faster than real time. For long unattended runs. While you grab "
+               "something with the mouse it runs in real time.");
+    ImGui::BeginDisabled(!ps.maxSpeed);
+    ui::SliderFloat("Redraw rate", &ps.renderHz, 5.0f, 120.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    if (w.simulating()) infoRow("Running", "%.0f steps/s, %.1fx real time", w.stepsPerSecond(), w.realtimeFactor());
+
+    graspSettings(app);
+
+    sectionLabel("Robot import");
+    const char* detail[] = {"Single hull", "Fast", "Balanced", "Detailed"};
+    changed |= ui::Combo("Collision shapes", &ps.collisionDetail, detail, 4);
+    helpMarker("How imported robots' (URDF) parts collide. Single hull: one convex shape per part, which fills every gap "
+               "(a gripper jaw, a hook). Fast / Balanced / Detailed: each part is split into a few convex pieces that "
+               "follow its shape, computed once per robot and cached. View > Collision shapes shows them.");
+    changed |= ui::Checkbox("Honour URDF limits", &ps.urdfLimits);
+    helpMarker("A URDF's <limit effort velocity>: the servos Electro adds give at most that torque / force and move at most "
+               "that speed. Servo presets (Robot tab) override them per motor.");
     {  // where ROS packages are looked for
         std::vector<std::string> folders = urdf::robotFolders();
         char label[64];
         snprintf(label, sizeof(label), "ROS package folders (%zu)###rosfolders", folders.size());
-        if (ImGui::TreeNode(label)) {
-            ImGui::TextDisabled("Searched for the packages robot files name (package://, $(find)).");
+        if (ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_SpanAvailWidth)) {
             for (size_t i = 0; i < folders.size(); i++) {
                 ImGui::PushID((int)i);
-                if (ImGui::SmallButton("Remove")) urdf::removeRobotFolder(folders[i]);
+                if (iconButton("##rm", ic::Delete, ImVec2(0, 0), "Remove this folder", true)) urdf::removeRobotFolder(folders[i]);
                 ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
                 ImGui::TextUnformatted(folders[i].c_str());
                 ImGui::PopID();
             }
@@ -1814,66 +1711,74 @@ void robotPage(App& app) {
         }
         helpMarker("ROS robots name their parts by package (package://ur_description/meshes/...). Electro finds a package "
                    "above the robot file, near it, in these folders and in ROS_PACKAGE_PATH; when it cannot, it asks you "
-                   "once and remembers the answer (%APPDATA%\\Electro\\ros_packages.txt).");
+                   "once and remembers the answer.");
     }
 
-    sectionLabel("Robots");
-    if (w.robots().empty()) ImGui::TextDisabled("No robot loaded yet.");
-    for (const RobotDesc& r : w.robots()) {
-        const RobotInfo* ri = w.robotInfo(r.id);
-        char label[160];
-        if (ri) snprintf(label, sizeof(label), "%s   %zu joints, %zu motors##rb%u", r.name.c_str(), ri->joints.size(), ri->actuators.size(), r.id);
-        else snprintf(label, sizeof(label), "%s   %s##rb%u", r.name.c_str(), w.compiling() || w.error().empty() ? "loading..." : "failed", r.id);
-        if (ImGui::Selectable(label, editor::isSelectedRobot(app, r.id)))
-            editor::select(app, 0, r.id, ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift ? editor::Pick::Toggle : editor::Pick::Replace);
+    sectionLabel("Sim-to-real");
+    ui::SliderFloat("Sensor noise", &ps.sensorNoise, 0.0f, 3.0f, ps.sensorNoise > 0.0f ? "%.2fx training" : "off");
+    helpMarker("Trained policies see their sensors (joint angles, speeds, IMU) with this much random noise: 1x = the noise "
+               "they were trained with. Use it to check a policy copes with real, imperfect sensors.");
+    ui::SliderFloat("Sensor delay", &ps.sensorDelayMs, 0.0f, 100.0f, ps.sensorDelayMs > 0.0f ? "%.0f ms" : "none");
+    helpMarker("Trained policies see their sensors this late (a real robot's readings arrive a few ms old).");
+
+    sectionLabel("First person", false);
+    ImGui::BeginDisabled(w.simulating());
+    if (ImGui::Button("Play in first person  (Shift+P)", ImVec2(-FLT_MIN, 0))) physapp::play(app, true);
+    ImGui::EndDisabled();
+    helpMarker("Play with you in the scene as a capsule body: arrows / WASD walk, Shift runs, Space jumps, right or "
+               "middle mouse drag looks around, left mouse grabs objects, the wheel pushes / pulls them. Esc stops.");
+    changed |= ui::SliderFloat("Height", &ps.walkerHeight, 0.5f, 3.0f, "%.2f m");
+    changed |= ui::SliderFloat("Radius", &ps.walkerRadius, 0.1f, 0.8f, "%.2f m");
+    changed |= ui::SliderFloat("Body mass", &ps.walkerMass, 10.0f, 300.0f, "%.0f kg");
+    ui::SliderFloat("Walk speed", &ps.walkSpeed, 0.5f, 12.0f, "%.1f m/s");
+    ui::SliderFloat("Jump speed", &ps.jumpSpeed, 0.0f, 12.0f, "%.1f m/s");
+    ui::SliderFloat("Push strength", &ps.pushStrength, 0.0f, 1.0f, "%.2f");
+    ui::SliderFloat("Grab stiffness", &ps.dragStiffness, 2.0f, 60.0f, "%.0f");
+    if (changed) w.changed();
+}
+
+// "3 items selected": multi-edit applies to all of them.
+void multiNote(App& app, const char* active) {
+    int n = editor::selectionCount(app);
+    if (n < 2) return;
+    char s[128];
+    snprintf(s, sizeof(s), "Editing %d items (active: %s): a change applies to all of them.", n, active);
+    note(s);
+}
+
+// Selection > Object, for a robot: its name, placement, missing parts and file actions.
+void robotObjectPage(App& app, RobotDesc* rd) {
+    PhysicsWorld& w = app.physics;
+    const RobotInfo* info = w.robotInfo(rd->id);
+    sectionLabel("Robot");
+    multiNote(app, rd->name.c_str());
+    char name[96];
+    snprintf(name, sizeof(name), "%s", rd->name.c_str());
+    if (ui::InputText("Name", name, sizeof(name))) rd->name = name;
+    infoRow("File", "%s", std::filesystem::path(rd->path).filename().string().c_str());
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rd->path.c_str());
+    if (info) {
+        infoRow("Parts", "%d (%.1f kg)", info->bodies, info->mass);
+        infoRow("Joints", "%zu, %zu motors, %zu sensors", info->joints.size(), info->actuators.size(), info->sensors.size());
+    } else {
+        infoRow("", "%s", w.compiling() || w.error().empty() ? "Loading..." : "Failed to load");
     }
-    if (!w.compiling() && w.error().find("Robot: ") != std::string::npos) {  // (a robot made the scene's model fail)
+    if (!w.compiling() && w.error().find("Robot: ") != std::string::npos) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.4f, 1.0f));
         ImGui::TextWrapped("%s", w.error().c_str());
         ImGui::PopStyleColor();
     }
-    RobotDesc* rd = w.findRobot(app.selectedRobot);
-    if (!rd) return;
-    const RobotInfo* info = w.robotInfo(rd->id);
 
-    {  // parts the robot file names but Electro could not find (the robot loaded without them)
-        urdf::Report rep = urdf::report(rd->path);
-        if (!rep.missingPackages.empty() || !rep.missingParts.empty() || rep.missingCollisions) {
-            sectionLabel("Missing parts");
-            ImVec4 red(1.0f, 0.47f, 0.42f, 1.0f);
-            ImGui::PushStyleColor(ImGuiCol_Text, red);
-            ImGui::TextWrapped("%zu visible part(s)%s left out: the robot works without them, but looks incomplete and may weigh "
-                               "less.", rep.missingParts.size(), rep.missingCollisions ? " and collision shapes" : "");
-            ImGui::PopStyleColor();
-            for (const std::string& pkg : rep.missingPackages) {
-                ImGui::PushID(pkg.c_str());
-                ImGui::AlignTextToFramePadding();
-                ImGui::Text("ROS package '%s' not found", pkg.c_str());
-                ImGui::SameLine();
-                if (ImGui::Button("Locate...")) locatePackageUi(app, pkg);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick the package's folder (or a folder holding it): Electro remembers it");
-                ImGui::PopID();
-            }
-            if (rep.missingPackages.empty()) ImGui::TextDisabled("The mesh files are not where the robot file says.");
-            for (size_t i = 0; i < rep.missingParts.size() && i < 8; i++) ImGui::BulletText("%s", rep.missingParts[i].c_str());
-            if (rep.missingParts.size() > 8) ImGui::TextDisabled("... and %zu more", rep.missingParts.size() - 8);
-        }
-    }
-    sectionLabel("Placement");
+    sectionLabel("Transform");
     const glm::vec3 posWas = rd->position;
     const float yawWas = rd->yaw;
-    if (editor::selectionCount(app) > 1) {
-        ImGui::TextDisabled("%d items selected (active: %s)", editor::selectionCount(app), rd->name.c_str());
-        helpMarker("Position and heading move every selected robot by the same amount; a servo preset picked here is "
-                   "used by every selected robot.");
-    }
-    bool changed = ui::DragFloat3("Position", &rd->position.x, 0.01f, -1e4f, 1e4f, "%.2f");
+    bool changed = ui::DragFloat3("Location", &rd->position.x, 0.01f, -1e4f, 1e4f, "%.2f m");
     float yawDeg = glm::degrees(rd->yaw);
     if (ui::SliderFloat("Heading", &yawDeg, -180.0f, 180.0f, "%.0f°")) {
         rd->yaw = glm::radians(yawDeg);
         changed = true;
     }
-    if (changed && editor::selectionCount(app) > 1) {  // multi-edit
+    if (changed && editor::selectionCount(app) > 1) {  // multi-edit: everything selected moves by the same amount
         uint32_t active = rd->id;
         glm::vec3 dp = rd->position - posWas;
         float dy = rd->yaw - yawWas;
@@ -1887,50 +1792,191 @@ void robotPage(App& app) {
         rd = w.findRobot(active);
     }
     if (changed) w.changed();
-    if (w.simulating()) ImGui::TextDisabled("Placement and starting pose apply on Stop.");
-    if (info) ImGui::TextDisabled("%d parts   %.1f kg   %zu sensors", info->bodies, info->mass, info->sensors.size());
-    float hb = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+    if (w.simulating()) note("Placement and starting pose apply on Stop.");
     ImGui::BeginDisabled(!w.simulating());
-    if (ImGui::Button("Reset pose", ImVec2(hb, 0))) w.resetRobotPose(rd->id);
+    if (ImGui::Button("Reset pose", ImVec2(-FLT_MIN, 0))) w.resetRobotPose(rd->id);
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Remove  (Del)", ImVec2(hb, 0))) {
-        w.removeRobot(rd->id);
-        app.selectedRobot = 0;
-        return;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("While simulating: put the robot back in its starting pose and place");
+
+    {  // parts the robot file names but Electro could not find (the robot loaded without them)
+        urdf::Report rep = urdf::report(rd->path);
+        if (!rep.missingPackages.empty() || !rep.missingParts.empty() || rep.missingCollisions) {
+            sectionLabel("Missing parts");
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.47f, 0.42f, 1.0f));
+            ImGui::TextWrapped("%zu visible part(s)%s left out: the robot works without them, but looks incomplete and may weigh "
+                               "less.", rep.missingParts.size(), rep.missingCollisions ? " and collision shapes" : "");
+            ImGui::PopStyleColor();
+            for (const std::string& pkg : rep.missingPackages) {
+                ImGui::PushID(pkg.c_str());
+                ImGui::AlignTextToFramePadding();
+                ImGui::Text("ROS package '%s' not found", pkg.c_str());
+                ImGui::SameLine();
+                if (ImGui::Button("Locate...")) locatePackageUi(app, pkg);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick the package's folder (or a folder holding it): Electro remembers it");
+                ImGui::PopID();
+            }
+            if (rep.missingPackages.empty()) note("The mesh files are not where the robot file says.");
+            for (size_t i = 0; i < rep.missingParts.size() && i < 8; i++) ImGui::BulletText("%s", rep.missingParts[i].c_str());
+            if (rep.missingParts.size() > 8) note(("... and " + std::to_string(rep.missingParts.size() - 8) + " more").c_str());
+        }
     }
+
+    sectionLabel("Visibility", false);
+    bool shown = !rd->hidden;
+    if (ui::Checkbox("Show in viewport", &shown)) rd->hidden = !shown;
+    helpMarker("Hidden robots are still simulated (H hides, Alt+H shows all).");
+
+    sectionLabel("Export", false);
     if (ImGui::Button("Export as Electro simulates it...", ImVec2(-FLT_MIN, 0))) {
         std::string out = fileDialog(app.window, true, L"MuJoCo model (*.xml)\0*.xml\0", L"Export robot model", L"xml", rd->name + "_electro.xml");
         std::string e;
         if (!out.empty()) app.toast(app.physics.exportRobotModel(rd->path, out, e) ? "Exported " + out : "Export failed: " + e);
     }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("A MuJoCo file of this robot with everything Electro adds (URDF fixes, servos, collision pieces) and "
-                          "Electro's floor, time step and solver: open it in MuJoCo or train with it for the same physics.");
-    if (!info) {
-        ImGui::TextColored(kAccent, "Loading the robot...");
+    helpMarker("A MuJoCo file of this robot with everything Electro adds (URDF fixes, servos, collision pieces) and "
+               "Electro's floor, time step and solver: open it in MuJoCo or train with it for the same physics.");
+}
+
+// Selection > Object: name, shape, transform, material, visibility.
+void objectPage(App& app) {
+    PhysicsWorld& w = app.physics;
+    PhysicsObject* o = w.find(app.selectedBody);
+    if (!o) {
+        if (RobotDesc* rd = w.findRobot(app.selectedRobot)) robotObjectPage(app, rd);
         return;
     }
+    const PhysicsObject objWas = *o;
+    bool changed = false;
+    sectionLabel("Object");
+    multiNote(app, o->name.c_str());
+    char name[64];
+    snprintf(name, sizeof(name), "%s", o->name.c_str());
+    if (ui::InputText("Name", name, sizeof(name))) o->name = name;
+    int shape = (int)o->shape;
+    const char* sn[] = {"Box", "Sphere", "Capsule", "Cylinder", "Gear"};
+    if (ui::Combo("Shape", &shape, sn, 5)) {
+        o->shape = (ShapeType)shape;
+        changed = true;
+    }
 
-    graspSettings(app);
+    sectionLabel("Transform");
+    changed |= ui::DragFloat3("Location", &o->position.x, 0.01f, -1e4f, 1e4f, "%.2f m");
+    glm::vec3 e = glm::degrees(glm::eulerAngles(o->rotation));
+    if (ui::DragFloat3("Rotation", &e.x, 0.5f, -360.0f, 360.0f, "%.1f°")) {
+        o->rotation = glm::quat(glm::radians(e));
+        changed = true;
+    }
+    switch (o->shape) {  // (sizes as Blender shows them: whole dimensions, not half extents)
+        case ShapeType::Gear: break;
+        case ShapeType::Box: {
+            glm::vec3 d = o->size * 2.0f;
+            if (ui::DragFloat3("Dimensions", &d.x, 0.01f, 0.02f, 100.0f, "%.3f m")) o->size = d * 0.5f, changed = true;
+            break;
+        }
+        case ShapeType::Sphere: changed |= ui::DragFloat("Radius", &o->size.x, 0.005f, 0.01f, 50.0f, "%.3f m"); break;
+        default: {
+            changed |= ui::DragFloat("Radius", &o->size.x, 0.005f, 0.01f, 50.0f, "%.3f m");
+            float len = o->size.z * 2.0f;
+            if (ui::DragFloat("Length", &len, 0.01f, 0.02f, 100.0f, "%.3f m")) o->size.z = len * 0.5f, changed = true;
+            break;
+        }
+    }
+    if (w.simulating()) note("Location and rotation edits apply on Stop.");
+
+    if (o->shape == ShapeType::Gear) {
+        sectionLabel("Gear");
+        changed |= gearSection(app, *o);
+    }
+
+    sectionLabel("Material");
+    ui::ColorEdit3("Base color", &o->color.x, ImGuiColorEditFlags_NoInputs);
+    ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
+    ui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
+
+    sectionLabel("Visibility", false);
+    bool shown = !o->hidden;
+    if (ui::Checkbox("Show in viewport", &shown)) o->hidden = !shown;
+    helpMarker("Hidden objects are still simulated (H hides, Alt+H shows all).");
+
+    PhysicsObject now = *o;
+    now.name = objWas.name;  // (the name is never copied)
+    changed |= propagateEdits(app, objWas, now);
+    if (changed) w.changed();
+}
+
+// Selection > Physics (Blender's Physics tab: Rigid Body, Collisions).
+void physicsPage(App& app) {
+    PhysicsWorld& w = app.physics;
+    PhysicsObject* o = w.find(app.selectedBody);
+    if (!o) {
+        RobotDesc* rd = w.findRobot(app.selectedRobot);
+        if (!rd) return;
+        multiNote(app, rd->name.c_str());
+        const RobotDesc was = *rd;
+        if (robotCollisionSection(*rd)) {
+            for (uint32_t id : app.editor.robots)  // multi-edit: the changed setting
+                if (RobotDesc* r = id != rd->id && editor::selectionCount(app) > 1 ? w.findRobot(id) : nullptr) {
+                    if (rd->collisionGroups != was.collisionGroups) r->collisionGroups = rd->collisionGroups;
+                    if (rd->contactStiffness != was.contactStiffness) r->contactStiffness = rd->contactStiffness;
+                    if (rd->frictionScale != was.frictionScale) r->frictionScale = rd->frictionScale;
+                }
+            w.changed();
+        }
+        note("Grip assist, servo speed and how imported parts collide: Simulation tab.");
+        return;
+    }
+    const PhysicsObject objWas = *o;
+    bool changed = false;
+    sectionLabel("Rigid body");
+    multiNote(app, o->name.c_str());
+    int type = (int)o->type;
+    const char* tn[] = {"Dynamic", "Static", "Kinematic"};
+    ui::row("Type", [&](const char*) {
+        segmented(tn, 3, &type);
+        return false;
+    });
+    helpMarker("Dynamic: moved by gravity, forces and collisions.  Static: never moves.  Kinematic: moved only by "
+               "you (drag it during Play) and pushes everything with unlimited strength.");
+    if (type != (int)o->type) {
+        o->type = (BodyType)type;
+        changed = true;
+    }
+    if (o->type == BodyType::Dynamic) {
+        changed |= ui::DragFloat("Mass", &o->mass, 0.05f, 0.01f, 10000.0f, "%.2f kg", ImGuiSliderFlags_Logarithmic);
+        changed |= ui::SliderFloat("Damping", &o->damping, 0.0f, 2.0f, "%.3f");
+        helpMarker("Air drag: how quickly it loses speed on its own.");
+        if (o->shape != ShapeType::Gear || o->gear.axle == GearAxle::Free)
+            changed |= ui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
+    } else {
+        note(o->type == BodyType::Static ? "Static: it never moves, things rest on it." : "Kinematic: move it by dragging it during Play.");
+    }
+
+    sectionLabel("Collisions");
+    changed |= collisionSettings(*o);
+
+    PhysicsObject now = *o;
+    now.name = objWas.name;
+    changed |= propagateEdits(app, objWas, now);
+    if (changed) w.changed();
+}
+
+// Selection > Robot: its servos, policy, motors, joints, loads and sensors.
+void robotPage(App& app) {
+    PhysicsWorld& w = app.physics;
+    RobotDesc* rd = w.findRobot(app.selectedRobot);
+    if (!rd) return;
+    const RobotInfo* info = w.robotInfo(rd->id);
+    if (!info) {
+        sectionLabel("Robot");
+        note(w.compiling() || w.error().empty() ? "Loading the robot..." : "The robot failed to load (Object tab: why).");
+        return;
+    }
     {
         const std::string presetWas = rd->servoPreset;
         servoSection(app, *rd, info);
         if (rd->servoPreset != presetWas && editor::selectionCount(app) > 1) {  // multi-edit
             for (uint32_t id : app.editor.robots)
                 if (RobotDesc* o = id != rd->id ? w.findRobot(id) : nullptr) o->servoPreset = rd->servoPreset;
-            w.changed();
-        }
-    }
-    {
-        const RobotDesc was = *rd;
-        if (robotCollisionSection(*rd)) {
-            for (uint32_t id : app.editor.robots)  // multi-edit: the changed setting
-                if (RobotDesc* o = id != rd->id && editor::selectionCount(app) > 1 ? w.findRobot(id) : nullptr) {
-                    if (rd->collisionGroups != was.collisionGroups) o->collisionGroups = rd->collisionGroups;
-                    if (rd->contactStiffness != was.contactStiffness) o->contactStiffness = rd->contactStiffness;
-                    if (rd->frictionScale != was.frictionScale) o->frictionScale = rd->frictionScale;
-                }
             w.changed();
         }
     }
@@ -3328,21 +3374,59 @@ void physicsOverlay(App& app) {
 bool g_popped[CAT_COUNT] = {};  // pages open in their own panel
 std::string pageTitle(int cat) { return std::string(kCategories[cat].name) + "###page" + std::to_string(cat); }
 
+// Selection tabs show only while something is selected (the Robot tab: a robot), like Blender's object tabs.
+bool tabShown(App& app, int cat) {
+    if (!isSelectionTab(cat)) return true;
+    bool body = app.physics.find(app.selectedBody) != nullptr, robot = app.physics.findRobot(app.selectedRobot) != nullptr;
+    return cat == CAT_ROBOT ? robot && !body : body || robot;
+}
+
+// Under a selection tab's title: what it edits (Blender's breadcrumb), e.g. "● Box.001  + 2 more".
+void selectionContext(App& app, int cat) {
+    if (!isSelectionTab(cat)) return;
+    PhysicsWorld& w = app.physics;
+    const PhysicsObject* o = w.find(app.selectedBody);
+    const RobotDesc* r = o ? nullptr : w.findRobot(app.selectedRobot);
+    if (!o && !r) return;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float fs = ImGui::GetFontSize(), h = ImGui::GetFrameHeight();
+    std::string name = o ? o->name : r->name, kind = o ? std::string(shapeName(o->shape)) + (o->type == BodyType::Dynamic ? "" : std::string(", ") + bodyTypeName(o->type)) : "Robot";
+    float w0 = ImGui::GetContentRegionAvail().x;
+    dl->AddRectFilled(p, ImVec2(p.x + w0, p.y + h), col32(ImVec4(1, 1, 1, 0.04f)), 4.0f);
+    float x = p.x + fs * 0.6f, cy = p.y + h * 0.5f;
+    if (o) {
+        dl->AddCircleFilled(ImVec2(x + fs * 0.3f, cy), fs * 0.3f, col32(ImVec4(o->color.r, o->color.g, o->color.b, 1)));
+    } else {
+        drawIcon(dl, ImVec2(x + fs * 0.3f, cy), ic::Robots, col32(ImVec4(0.75f, 0.75f, 0.75f, 1)), fs);
+    }
+    x += fs * 1.0f;
+    float ty = p.y + (h - ImGui::GetTextLineHeight()) * 0.5f;
+    dl->AddText(ImVec2(x, ty), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+    x += ImGui::CalcTextSize(name.c_str()).x + fs * 0.6f;
+    std::string extra = kind;
+    int n = editor::selectionCount(app);
+    if (n > 1) extra += "   + " + std::to_string(n - 1) + " more";
+    dl->AddText(ImVec2(x, ty), ImGui::GetColorU32(ImGuiCol_TextDisabled), extra.c_str());
+    ImGui::Dummy(ImVec2(w0, h));
+}
+
 void drawPage(App& app, int cat) {
     static const char* scroll = std::getenv("BRT_SCROLL");  // (UI captures: scroll the page down this far, px)
     if (scroll) ImGui::SetScrollY((float)atof(scroll));
+    if (!tabShown(app, cat)) {
+        note(cat == CAT_ROBOT ? "Select a robot to see its motors, joints and sensors." : "Select an object or a robot to see its properties.");
+        return;
+    }
     switch (cat) {
         case CAT_RENDER: renderPage(app); break;
-        case CAT_CAMERA: cameraPage(app); break;
-        case CAT_LIGHT: lightPage(app); break;
-        case CAT_GI: giPage(app); break;
-        case CAT_SHADOWS: shadowsPage(app); break;
-        case CAT_FOG: fogPage(app); break;
-        case CAT_EFFECTS: effectsPage(app); break;
+        case CAT_VIEW: viewPage(app); break;
+        case CAT_WORLD: worldPage(app); break;
+        case CAT_LIGHTING: lightingPage(app); break;
         case CAT_COLOR: colorPage(app); break;
-        case CAT_GEOMETRY: geometryPage(app); break;
         case CAT_SCENE: scenePage(app); break;
-        case CAT_PERF: perfPage(app); break;
+        case CAT_SIM: simulationPage(app); break;
+        case CAT_OBJECT: objectPage(app); break;
         case CAT_PHYSICS: physicsPage(app); break;
         case CAT_ROBOT: robotPage(app); break;
         case CAT_TRAIN: trainingPage(app); break;
@@ -3368,6 +3452,14 @@ void propertiesPanel(App& app) {
     if (g_popped[g_category])  // (the current page went to its own panel: show another one here)
         for (int i = 0; i < CAT_COUNT; i++)
             if (!g_popped[i]) { g_category = i; break; }
+    // a selection tab with nothing selected (or the Robot tab for an object): its nearest shown neighbour; the
+    // choice comes back when something is selected again
+    static int wanted = -1;
+    if (wanted >= 0 && tabShown(app, wanted) && !g_popped[wanted]) g_category = wanted, wanted = -1;
+    if (!tabShown(app, g_category)) {
+        wanted = g_category;
+        g_category = g_category == CAT_ROBOT && tabShown(app, CAT_PHYSICS) ? CAT_PHYSICS : CAT_SIM;
+    }
     ImVec2 wp = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
 
     // ---- vertical icon rail
@@ -3379,11 +3471,12 @@ void propertiesPanel(App& app) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float bs = tabW - 14;
     for (int i = 0; i < CAT_COUNT; i++) {
+        if (!tabShown(app, i)) continue;
         bool active = g_category == i && !g_popped[i];
-        if (i == CAT_PHYSICS || i == CAT_SCENE) {  // group separators
+        if (startsGroup(i)) {  // group separators
             ImVec2 sp = ImGui::GetCursorScreenPos();
-            dl->AddLine(ImVec2(sp.x + 14, sp.y + 2), ImVec2(sp.x + tabW - 14, sp.y + 2), IM_COL32(255, 255, 255, 18));
-            ImGui::Dummy(ImVec2(0, 6));
+            dl->AddLine(ImVec2(sp.x + 14, sp.y + 3), ImVec2(sp.x + tabW - 14, sp.y + 3), IM_COL32(255, 255, 255, 22));
+            ImGui::Dummy(ImVec2(0, 8));
         }
         ImGui::SetCursorPosX(7);
         ImGui::PushID(i);
@@ -3425,6 +3518,8 @@ void propertiesPanel(App& app) {
         ImGui::SameLine(ImGui::GetContentRegionMax().x - bsz + 4);
         if (iconButton("##popout", ic::PopOut, ImVec2(bsz, bsz), "Open this page in its own panel (dock it anywhere)", true))
             g_popped[g_category] = true;
+        selectionContext(app, g_category);
+        ImGui::Dummy(ImVec2(0, 2));
     }
     drawPage(app, g_category);
     ImGui::EndChild();
@@ -3441,7 +3536,10 @@ void pageWindows(App& app) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
         bool open = ImGui::Begin(pageTitle(i).c_str(), &g_popped[i]);
         ImGui::PopStyleVar();
-        if (open) drawPage(app, i);
+        if (open) {
+            selectionContext(app, i);
+            drawPage(app, i);
+        }
         ImGui::End();
     }
 }
@@ -3895,12 +3993,23 @@ void viewMenuItems(App& app) {
     ImGui::MenuItem("Follow Blender camera", "Numpad 0", &app.followBlender);
 }
 
-void applyWorkspace(App& app, int i) {
-    const int cat[5] = {CAT_PHYSICS, CAT_RENDER, CAT_ROBOT, CAT_TRAIN, CAT_HW};
-    g_workspace = i;
+// Shows a Properties tab (or brings its own panel forward when it was popped out).
+void openPage(App& app, int cat) {
     app.showProperties = true;
-    if (g_popped[cat[i]]) ImGui::SetWindowFocus(pageTitle(cat[i]).c_str());
-    else g_category = cat[i];
+    if (g_popped[cat]) ImGui::SetWindowFocus(pageTitle(cat).c_str());
+    else g_category = cat;
+}
+
+void applyWorkspace(App& app, int i) {
+    g_workspace = i;
+    PhysicsWorld& w = app.physics;
+    bool sel = w.find(app.selectedBody) || w.findRobot(app.selectedRobot);
+    if (i == 2 && !w.findRobot(app.selectedRobot) && !w.robots().empty()) {  // Robots: the first robot when none is picked
+        editor::select(app, 0, w.robots().front().id);
+        sel = true;
+    }
+    const int cat[5] = {sel ? CAT_OBJECT : CAT_SIM, CAT_RENDER, w.findRobot(app.selectedRobot) ? CAT_ROBOT : CAT_SIM, CAT_TRAIN, CAT_HW};
+    openPage(app, cat[i]);
     if (i == 3) g_showCurves = true;
 }
 
@@ -4053,13 +4162,13 @@ void topBar(App& app) {
         ImGui::Separator();
         if (ImGui::MenuItem("Ultra performance (cheap rendering)", nullptr, &app.perfMode)) app.renderer.resetHistory();
         ImGui::MenuItem("Fast-forward physics (training)", nullptr, &w.settings.maxSpeed);
-        if (ImGui::MenuItem("Robot grasping settings...")) applyWorkspace(app, 2);
+        if (ImGui::MenuItem("Robot grasping settings...")) openPage(app, CAT_SIM);
         if (ImGui::MenuItem("Play in first person", "Shift+P", false, !sim)) physapp::play(app, true);
         bool changed = ImGui::MenuItem("Ground plane", nullptr, &w.settings.ground);
         changed |= ImGui::MenuItem("Scene meshes collide", nullptr, &w.settings.sceneCollision);
         if (changed) w.changed();
         ImGui::Separator();
-        if (ImGui::MenuItem("Physics settings...")) applyWorkspace(app, 0);
+        if (ImGui::MenuItem("Physics settings...")) openPage(app, CAT_SIM);
         if (ImGui::MenuItem("Training...")) applyWorkspace(app, 3);
         if (ImGui::MenuItem("Hardware input...")) applyWorkspace(app, 4);
         ImGui::EndMenu();
@@ -4141,19 +4250,18 @@ void topBar(App& app) {
         std::string scene = sceneName(app) + (sceneDirty(app) ? "  *" : "");
         char status[96];
         snprintf(status, sizeof(status), "%s Blender", app.bridge.connected() ? "●" : "○");
-        float ws = ImGui::CalcTextSize(scene.c_str()).x, wb = ImGui::CalcTextSize(status).x;
+        bool linked = app.bridge.connected();
+        float ws = ImGui::CalcTextSize(scene.c_str()).x, wb = linked ? ImGui::CalcTextSize(status).x : -20.0f;
         float right = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 6;
         ImGui::SameLine(right - wb - ws - 28);
         ImGui::TextColored(sceneDirty(app) ? ImVec4(0.95f, 0.75f, 0.40f, 1) : ImVec4(0.72f, 0.72f, 0.72f, 1), "%s", scene.c_str());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", app.scenePath.empty() ? "Not saved yet (Ctrl+S)" : app.scenePath.c_str());
-        ImGui::SameLine(right - wb);
-        if (app.bridge.connected() && app.addonProtocol < kBridgeProtocol) ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1), "%s", status);
-        else if (app.bridge.connected()) ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.55f, 1), "%s", status);
-        else ImGui::TextDisabled("%s", status);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(app.bridge.connected() && app.addonProtocol < kBridgeProtocol ? "Update the add-on and restart Blender"
-                              : app.bridge.connected()                                    ? "Blender is streaming its scene"
-                                                                                          : "Blender is not connected");
+        if (linked) ImGui::SameLine(right - wb);
+        if (!linked) {
+        } else if (app.addonProtocol < kBridgeProtocol) ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1), "%s", status);
+        else ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.55f, 1), "%s", status);
+        if (linked && ImGui::IsItemHovered())
+            ImGui::SetTooltip(app.addonProtocol < kBridgeProtocol ? "Update the add-on and restart Blender" : "Blender is streaming its scene");
     }
     ImGui::EndMainMenuBar();
     ImGui::PopStyleVar(2);
@@ -4458,7 +4566,7 @@ void healthPanel(App& app) {
                 if (is.object) editor::select(app, is.object, 0);
                 else if (is.robot) {
                     editor::select(app, 0, is.robot);
-                    applyWorkspace(app, 2);
+                    openPage(app, CAT_ROBOT);
                 }
             }
         }
