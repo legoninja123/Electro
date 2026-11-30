@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <map>
 #include <fstream>
+#include <sstream>
 #include <unordered_set>
 #include <cmath>
 #include <cstdio>
@@ -30,9 +31,7 @@
 #include <string>
 #include <unordered_map>
 
-#ifndef BRT_PROJECT_ROOT
-#define BRT_PROJECT_ROOT "."
-#endif
+#include "paths.h"
 
 namespace {
 
@@ -1141,6 +1140,55 @@ void graspSettings(App& app) {
     if (changed) app.physics.changed();
 }
 
+// Multi-edit: what was just changed on the active object goes to every other selected object (Blender's Alt-edit,
+// always on). Position and rotation move them all by the same amount; other fields are copied, and only the fields
+// that changed, so each object keeps its own values for the rest. Returns true when something was changed.
+bool propagateEdits(App& app, const PhysicsObject& was, const PhysicsObject& now) {
+    if (was == now || editor::selectionCount(app) < 2) return false;
+    bool any = false;
+    auto copy3 = [](glm::vec3& t, const glm::vec3& a, const glm::vec3& b) {  // only the components that changed
+        for (int k = 0; k < 3; k++)
+            if (a[k] != b[k]) t[k] = b[k];
+    };
+    for (uint32_t id : app.editor.bodies) {
+        if (id == now.id) continue;
+        PhysicsObject* t = app.physics.find(id);
+        if (!t) continue;
+        PhysicsObject keep = *t;
+        if (now.shape != was.shape) t->shape = now.shape;
+        if (now.type != was.type) t->type = now.type;
+        if (now.size != was.size && t->shape == now.shape && now.shape != ShapeType::Gear) copy3(t->size, was.size, now.size);
+        if (now.gear != was.gear && t->shape == ShapeType::Gear && now.shape == ShapeType::Gear) {
+            const GearParams &a = was.gear, &b = now.gear;
+            GearParams& g = t->gear;  // (not meshWith: each gear keeps its own partner)
+            if (a.teeth != b.teeth) g.teeth = b.teeth;
+            if (a.module != b.module && !g.meshWith) g.module = b.module;
+            if (a.thickness != b.thickness) g.thickness = b.thickness;
+            if (a.pressureAngle != b.pressureAngle) g.pressureAngle = b.pressureAngle;
+            if (a.bore != b.bore) g.bore = b.bore;
+            if (a.backlash != b.backlash) g.backlash = b.backlash;
+            if (a.axle != b.axle) g.axle = b.axle;
+            if (a.axleFriction != b.axleFriction) g.axleFriction = b.axleFriction;
+            if (a.motor != b.motor) g.motor = b.motor;
+            if (a.motorRpm != b.motorRpm) g.motorRpm = b.motorRpm;
+            if (a.motorTorque != b.motorTorque) g.motorTorque = b.motorTorque;
+        }
+        if (now.position != was.position) t->position += now.position - was.position;
+        if (now.rotation != was.rotation) t->rotation = glm::normalize(now.rotation * glm::inverse(was.rotation) * t->rotation);
+        if (now.initialVelocity != was.initialVelocity) copy3(t->initialVelocity, was.initialVelocity, now.initialVelocity);
+        if (now.mass != was.mass) t->mass = now.mass;
+        if (now.friction != was.friction) t->friction = now.friction;
+        if (now.bounciness != was.bounciness) t->bounciness = now.bounciness;
+        if (now.damping != was.damping) t->damping = now.damping;
+        if (now.collide != was.collide) t->collide = now.collide;
+        if (now.color != was.color) copy3(t->color, was.color, now.color);
+        if (now.roughness != was.roughness) t->roughness = now.roughness;
+        if (now.metallic != was.metallic) t->metallic = now.metallic;
+        any |= !(keep == *t);
+    }
+    return any;
+}
+
 void physicsPage(App& app) {
     PhysicsWorld& w = app.physics;
     PhysicsSettings& ps = w.settings;
@@ -1209,8 +1257,12 @@ void physicsPage(App& app) {
 
     if (PhysicsObject* o = w.find(app.selectedBody)) {
         sectionLabel("Selected");
-        if (editor::selectionCount(app) > 1)
-            ImGui::TextDisabled("%d items selected. These fields edit the active one (%s).", editor::selectionCount(app), o->name.c_str());
+        const PhysicsObject objWas = *o;
+        if (editor::selectionCount(app) > 1) {
+            ImGui::TextDisabled("%d items selected (active: %s)", editor::selectionCount(app), o->name.c_str());
+            helpMarker("Changing a field changes it on every selected object: position and rotation move them all by the "
+                       "same amount, the other fields are set to the same value. The name stays per object.");
+        }
         char name[64];
         snprintf(name, sizeof(name), "%s", o->name.c_str());
         if (ui::InputText("Name", name, sizeof(name))) o->name = name;
@@ -1259,6 +1311,11 @@ void physicsPage(App& app) {
         ui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
         ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
         ui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
+        {
+            PhysicsObject now = *o;
+            now.name = objWas.name;  // (the name is never copied)
+            if (propagateEdits(app, objWas, now)) changed = true;
+        }
         if (ImGui::Button("Duplicate  (Ctrl+D)")) physapp::duplicateSelected(app);
         ImGui::SameLine();
         if (ImGui::Button("Delete  (Del)")) physapp::deleteSelected(app);
@@ -1596,7 +1653,7 @@ void robotPage(App& app) {
     float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3;
     for (int i = 0; i < 3; i++) {
         if (i) ImGui::SameLine();
-        if (ImGui::Button(ex[i].label, ImVec2(bw, 0))) physapp::importRobot(app, std::string(BRT_MUJOCO_MODELS) + ex[i].file);
+        if (ImGui::Button(ex[i].label, ImVec2(bw, 0))) physapp::importRobot(app, paths::mujocoModels() + ex[i].file);
     }
 
     sectionLabel("Robots");
@@ -1619,11 +1676,31 @@ void robotPage(App& app) {
     const RobotInfo* info = w.robotInfo(rd->id);
 
     sectionLabel("Placement");
+    const glm::vec3 posWas = rd->position;
+    const float yawWas = rd->yaw;
+    if (editor::selectionCount(app) > 1) {
+        ImGui::TextDisabled("%d items selected (active: %s)", editor::selectionCount(app), rd->name.c_str());
+        helpMarker("Position and heading move every selected robot by the same amount; a servo preset picked here is "
+                   "used by every selected robot.");
+    }
     bool changed = ui::DragFloat3("Position", &rd->position.x, 0.01f, -1e4f, 1e4f, "%.2f");
     float yawDeg = glm::degrees(rd->yaw);
     if (ui::SliderFloat("Heading", &yawDeg, -180.0f, 180.0f, "%.0f°")) {
         rd->yaw = glm::radians(yawDeg);
         changed = true;
+    }
+    if (changed && editor::selectionCount(app) > 1) {  // multi-edit
+        uint32_t active = rd->id;
+        glm::vec3 dp = rd->position - posWas;
+        float dy = rd->yaw - yawWas;
+        for (uint32_t id : std::vector<uint32_t>(app.editor.robots.begin(), app.editor.robots.end()))
+            if (RobotDesc* o = id != active ? w.findRobot(id) : nullptr) o->position += dp, o->yaw += dy;
+        for (uint32_t id : app.editor.bodies)
+            if (PhysicsObject* o = w.find(id)) {
+                o->position += dp;
+                if (dy != 0.0f) o->rotation = glm::normalize(glm::angleAxis(dy, glm::vec3(0, 0, 1)) * o->rotation);
+            }
+        rd = w.findRobot(active);
     }
     if (changed) w.changed();
     if (w.simulating()) ImGui::TextDisabled("Placement and starting pose apply on Stop.");
@@ -1652,7 +1729,15 @@ void robotPage(App& app) {
     }
 
     graspSettings(app);
-    servoSection(app, *rd, info);
+    {
+        const std::string presetWas = rd->servoPreset;
+        servoSection(app, *rd, info);
+        if (rd->servoPreset != presetWas && editor::selectionCount(app) > 1) {  // multi-edit
+            for (uint32_t id : app.editor.robots)
+                if (RobotDesc* o = id != rd->id ? w.findRobot(id) : nullptr) o->servoPreset = rd->servoPreset;
+            w.changed();
+        }
+    }
     policySection(app, *rd);
 
     // ---- motors
@@ -3296,10 +3381,53 @@ void resetHistory(App& app) {
     app.sceneSavedVersion = app.editor.version;
 }
 
+// A scene file also keeps the view: the camera, the 3D cursor and the render settings (lines the physics loader
+// skips, so the file stays readable by older builds and by the physics-only tools).
+bool saveSceneView(App& app, const std::string& path) {
+    std::ofstream f(path, std::ios::app);
+    if (!f) return false;
+    const OrbitCamera& c = app.camera;
+    char b[256];
+    snprintf(b, sizeof(b), "camera %.9g %.9g %.9g %.9g %.9g %.9g %.9g %d\n", c.pivot.x, c.pivot.y, c.pivot.z, c.distance, c.yaw,
+             c.pitch, c.fovY, c.ortho ? 1 : 0);
+    f << b;
+    snprintf(b, sizeof(b), "cursor3d %.9g %.9g %.9g\n", app.cursor3d.x, app.cursor3d.y, app.cursor3d.z);
+    f << b;
+    for (const SettingRef& s : settingRegistry(app)) f << "render " << s.key << " " << formatSetting(s) << "\n";
+    return (bool)f;
+}
+void loadSceneView(App& app, const std::string& path) {
+    std::ifstream f(path);
+    std::string line;
+    bool render = false;
+    while (std::getline(f, line)) {
+        std::istringstream ls(line);
+        std::string tag;
+        ls >> tag;
+        if (tag == "camera") {
+            OrbitCamera& c = app.camera;
+            glm::vec3 p;
+            float dist, yaw, pitch, fov;
+            int ortho = 0;
+            if (ls >> p.x >> p.y >> p.z >> dist >> yaw >> pitch >> fov >> ortho) {
+                if (c.walking()) c.endWalk(true);
+                c.pivot = p, c.distance = dist, c.yaw = yaw, c.pitch = pitch, c.fovY = fov, c.ortho = ortho != 0;
+            }
+        } else if (tag == "cursor3d") {
+            glm::vec3 p;
+            if (ls >> p.x >> p.y >> p.z) app.cursor3d = p;
+        } else if (tag == "render") {
+            std::string key, value;
+            if (ls >> key >> value) render |= applySetting(app, key, value);
+        }
+    }
+    if (render) app.renderer.resetHistory();
+}
+
 bool saveSceneTo(App& app, std::string path) {
     if (path.empty()) return false;
     if (path.find('.', path.find_last_of("/\\") + 1) == std::string::npos) path += ".electro";
-    if (!app.physics.save(path)) {
+    if (!app.physics.save(path) || !saveSceneView(app, path)) {
         app.toast("Could not save " + path);
         return false;
     }
@@ -3333,6 +3461,7 @@ void openSceneFile(App& app, const std::string& path) {
         g_recent.erase(std::remove(g_recent.begin(), g_recent.end(), path), g_recent.end());
         return;
     }
+    loadSceneView(app, path);
     app.scenePath = path;
     resetHistory(app);
     addRecent(app, path);
@@ -3427,11 +3556,11 @@ struct RobotExample {
     std::string path;
 };
 std::vector<RobotExample> robotExamples() {
-    std::vector<RobotExample> ex = {{"Humanoid", std::string(BRT_MUJOCO_MODELS) + "/humanoid/humanoid.xml"},
-                                    {"Car", std::string(BRT_MUJOCO_MODELS) + "/car/car.xml"},
-                                    {"Tendon arm", std::string(BRT_MUJOCO_MODELS) + "/tendon_arm/arm26.xml"},
-                                    {"Unitree Go2 (quadruped)", std::string(BRT_PROJECT_ROOT) + "/third_party/menagerie/unitree_go2/scene.xml"},
-                                    {"Unitree H1 (humanoid)", std::string(BRT_PROJECT_ROOT) + "/third_party/menagerie/unitree_h1/scene.xml"}};
+    std::vector<RobotExample> ex = {{"Humanoid", paths::mujocoModels() + "/humanoid/humanoid.xml"},
+                                    {"Car", paths::mujocoModels() + "/car/car.xml"},
+                                    {"Tendon arm", paths::mujocoModels() + "/tendon_arm/arm26.xml"},
+                                    {"Unitree Go2 (quadruped)", paths::appRoot() + "/third_party/menagerie/unitree_go2/scene.xml"},
+                                    {"Unitree H1 (humanoid)", paths::appRoot() + "/third_party/menagerie/unitree_h1/scene.xml"}};
     ex.erase(std::remove_if(ex.begin(), ex.end(), [](const RobotExample& e) { return !std::filesystem::exists(e.path); }), ex.end());
     return ex;
 }
@@ -3680,8 +3809,8 @@ void topBar(App& app) {
     }
     if (ImGui::BeginMenu("Help")) {
         ImGui::MenuItem("Keyboard and mouse", nullptr, &app.showHelp);
-        if (ImGui::MenuItem("Project guide")) openPath(std::string(BRT_PROJECT_ROOT) + "/docs/PROJECT_GUIDE.md");
-        if (ImGui::MenuItem("Blender add-on folder")) openPath(std::string(BRT_PROJECT_ROOT) + "/blender_addon");
+        if (ImGui::MenuItem("Project guide")) openPath(paths::appRoot() + "/docs/PROJECT_GUIDE.md");
+        if (ImGui::MenuItem("Blender add-on folder")) openPath(paths::appRoot() + "/blender_addon");
         ImGui::Separator();
         if (ImGui::MenuItem("About Electro")) g_showAbout = true;
         ImGui::EndMenu();
@@ -4194,6 +4323,12 @@ void statusBar(App& app) {
 }  // namespace
 
 namespace gui {
+bool saveSceneFile(App& app, const std::string& path) { return saveSceneTo(app, path); }
+bool openSceneFile(App& app, const std::string& path) {
+    ::openSceneFile(app, path);
+    return app.scenePath == path;
+}
+bool multiEdit(App& app, const PhysicsObject& was, const PhysicsObject& now) { return propagateEdits(app, was, now); }
 
 void init(App& app) {
     IMGUI_CHECKVERSION();
@@ -4222,8 +4357,8 @@ void init(App& app) {
         iconCfg.MergeMode = true;
         iconCfg.GlyphOffset = ImVec2(0, 2.5f);  // (icons next to text: their middle on the text's middle)
         iconCfg.GlyphRanges = range;
-        std::string paths[] = {std::string(BRT_PROJECT_ROOT) + "/assets/fonts/phosphor/Phosphor-Fill.ttf", "assets/fonts/phosphor/Phosphor-Fill.ttf"};
-        for (const std::string& f : paths)
+        std::string fontFiles[] = {paths::appRoot() + "/assets/fonts/phosphor/Phosphor-Fill.ttf", "assets/fonts/phosphor/Phosphor-Fill.ttf"};
+        for (const std::string& f : fontFiles)
             if (std::filesystem::exists(f) && io.Fonts->AddFontFromFileTTF(f.c_str(), 17.0f, &iconCfg)) break;
     };
     ImFont* font = nullptr;

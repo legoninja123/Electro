@@ -22,9 +22,7 @@
 #include <sstream>
 #include <vector>
 
-#ifndef BRT_PROJECT_ROOT
-#define BRT_PROJECT_ROOT "."
-#endif
+#include "paths.h"
 
 namespace fs = std::filesystem;
 
@@ -75,10 +73,10 @@ std::string fileTag(const fs::path& p) {
 // Runs one of the project's Python tools (tools/<script>) with the project's .venv, hidden, and waits.
 // stdout + stderr go to `outFile`. False (err set) if Python is missing, it fails or takes over 3 minutes.
 bool runTool(const std::string& script, const std::string& args, const fs::path& outFile, std::string& err) {
-    fs::path root = fs::path(BRT_PROJECT_ROOT);
-    fs::path py = root / ".venv" / "Scripts" / "python.exe";
-    if (!fs::exists(py)) {
-        err = "the project's Python (.venv) is missing, needed for " + script;
+    fs::path root = fs::path(paths::appRoot());
+    fs::path py = paths::python();
+    if (py.empty() || !fs::exists(py)) {
+        err = "Electro's Python (python\\ in the app folder, or the project's .venv) is missing, needed for " + script;
         return false;
     }
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};

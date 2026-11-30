@@ -76,21 +76,24 @@ std::string userFile(const char* name) {
     return p.string();
 }
 
+std::string formatSetting(const SettingRef& s) {
+    char buf[128];
+    const float* p = (const float*)s.ptr;
+    switch (s.type) {
+        case SettingRef::Float: snprintf(buf, sizeof(buf), "%.9g", *p); break;
+        case SettingRef::Bool: snprintf(buf, sizeof(buf), "%d", *(const bool*)s.ptr ? 1 : 0); break;
+        case SettingRef::UInt: snprintf(buf, sizeof(buf), "%u", *(const uint32_t*)s.ptr); break;
+        case SettingRef::Vec3: snprintf(buf, sizeof(buf), "%.9g,%.9g,%.9g", p[0], p[1], p[2]); break;
+        case SettingRef::Vec4: snprintf(buf, sizeof(buf), "%.9g,%.9g,%.9g,%.9g", p[0], p[1], p[2], p[3]); break;
+        default: buf[0] = 0;
+    }
+    return buf;
+}
+
 void saveSettings(App& app, const std::string& path) {
     std::ofstream f(path);
     f << "# Electro settings (key = value)\n";
-    for (const SettingRef& s : settingRegistry(app)) {
-        char buf[128];
-        const float* p = (const float*)s.ptr;
-        switch (s.type) {
-            case SettingRef::Float: snprintf(buf, sizeof(buf), "%g", *p); break;
-            case SettingRef::Bool: snprintf(buf, sizeof(buf), "%d", *(const bool*)s.ptr ? 1 : 0); break;
-            case SettingRef::UInt: snprintf(buf, sizeof(buf), "%u", *(const uint32_t*)s.ptr); break;
-            case SettingRef::Vec3: snprintf(buf, sizeof(buf), "%g,%g,%g", p[0], p[1], p[2]); break;
-            case SettingRef::Vec4: snprintf(buf, sizeof(buf), "%g,%g,%g,%g", p[0], p[1], p[2], p[3]); break;
-        }
-        f << s.key << " = " << buf << "\n";
-    }
+    for (const SettingRef& s : settingRegistry(app)) f << s.key << " = " << formatSetting(s) << "\n";
 }
 
 void loadSettings(App& app, const std::string& path) {

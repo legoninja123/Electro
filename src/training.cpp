@@ -19,9 +19,7 @@
 #include <fstream>
 #include <sstream>
 
-#ifndef BRT_PROJECT_ROOT
-#define BRT_PROJECT_ROOT "."
-#endif
+#include "paths.h"
 
 namespace fs = std::filesystem;
 using json = nlohmann::ordered_json;  // (keeps the file's key order)
@@ -149,7 +147,7 @@ struct Training::Impl {
 };
 
 Training::Training() : impl_(new Impl) {
-    root = fs::path(BRT_PROJECT_ROOT).lexically_normal().string();
+    root = paths::appRoot();
     WSADATA wd;
     impl_->wsa = WSAStartup(MAKEWORD(2, 2), &wd) == 0;
 }
@@ -287,9 +285,10 @@ bool Training::start(App& app, std::string& err) {
         return false;
     }
     if (taskDirty && !saveTask(taskFiles[taskIndex], err)) return false;
-    fs::path py = fs::path(root) / ".venv" / "Scripts" / "python.exe";
-    if (!fs::exists(py)) {
-        err = "Python environment not found: " + py.string();
+    fs::path py = paths::python();
+    if (py.empty() || !fs::exists(py)) {
+        err = "Python for training not found: expected " + (fs::path(root) / "python" / "python.exe").string() + " (packaged app) or " +
+              (fs::path(root) / ".venv").string() + " (developer)";
         return false;
     }
     // Link: the engine listens on a free local port, the trainer connects to it.
@@ -708,7 +707,7 @@ bool Training::usePolicy(App& app, const Run& run, uint32_t robotId, std::string
         err = "a policy is already being exported";
         return false;
     }
-    fs::path py = fs::path(root) / ".venv" / "Scripts" / "python.exe";
+    fs::path py = paths::python();
     I.exportOut = fs::path(run.latest).replace_extension(".policy").string();
     std::string cmd = quote(py.string()) + " -u -I tools\\train\\export_policy.py " + quote(run.latest) + " " + quote(I.exportOut);
     I.exportProc = launch(cmd, root, (fs::path(root) / "runs" / "_export.log").string(), err);
@@ -755,7 +754,7 @@ bool Training::renderClip(const std::string& checkpoint, std::string& err) {
         err = "a clip is already being rendered";
         return false;
     }
-    fs::path py = fs::path(root) / ".venv" / "Scripts" / "python.exe";
+    fs::path py = paths::python();
     fs::path ck(checkpoint);
     I.clipOut = (ck.parent_path() / (ck.stem().string() + "_play.gif")).string();
     std::string cmd = quote(py.string()) + " -u -I tools\\train\\play.py " + quote(checkpoint) + " " + quote(I.clipOut);
@@ -779,17 +778,18 @@ void Training::openTensorBoard() {
     I.tbProc = nullptr;
     tbReady = false;
     std::string err;
-    fs::path tb = fs::path(root) / ".venv" / "Scripts" / "tensorboard.exe";
+    fs::path py = paths::python();  // (python -m tensorboard: works in the portable Python too, unlike Scripts\tensorboard.exe)
     if (portOpen(6006)) {  // (one started earlier, e.g. by hand)
         tbReady = true;
         if (!std::getenv("BRT_NO_BROWSER")) ShellExecuteW(nullptr, L"open", L"http://localhost:6006", nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-    if (!fs::exists(tb)) {
-        clipStatus = "TensorBoard is not installed in the project's .venv.";
+    std::error_code ec;
+    if (py.empty() || !fs::exists(fs::path(py).parent_path() / (py.parent_path().filename() == "Scripts" ? "../Lib" : "Lib") / "site-packages" / "tensorboard", ec)) {
+        clipStatus = "TensorBoard is not installed in Electro's Python.";
         return;
     }
-    I.tbProc = launch(quote(tb.string()) + " --logdir runs --port 6006", root, (fs::path(root) / "runs" / "_tensorboard.log").string(), err);
+    I.tbProc = launch(quote(py.string()) + " -I -m tensorboard.main --logdir runs --port 6006", root, (fs::path(root) / "runs" / "_tensorboard.log").string(), err);
     if (!I.tbProc) {
         clipStatus = err;
         return;

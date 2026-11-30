@@ -14,6 +14,7 @@ struct SettingRef {
 std::vector<SettingRef> settingRegistry(App& app);
 bool applySetting(App& app, const std::string& key, const std::string& value);
 void saveSettings(App& app, const std::string& path);
+std::string formatSetting(const SettingRef& s);  // the value as saved ("0.5", "1", "1,0.9,0.8")
 void loadSettings(App& app, const std::string& path);
 void resetSettings(App& app);
 // Where Electro keeps a per-user file (settings.ini, ui.ini, physics.txt, hardware.json): %APPDATA%\Electro\<name>.

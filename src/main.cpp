@@ -4,6 +4,8 @@
 #endif
 #include "policy.h"
 #include "gui.h"
+#include "editor.h"
+#include "paths.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <deque>
@@ -562,6 +564,13 @@ int main(int argc, char** argv) {
 #endif
     App app;
     app.opt = parseArgs(argc, argv);
+    if (app.opt.physScript == "paths") {  // where this Electro finds its files (packaged app folder or the project)
+        printf("PATHS root=%s python=%s models=%s portable=%d training.root=%s%c", paths::appRoot().c_str(),
+               paths::python().empty() ? "(none)" : paths::python().c_str(), paths::mujocoModels().c_str(), paths::portable() ? 1 : 0,
+               app.training.root.c_str(), 10);
+        fflush(stdout);
+        return 0;
+    }
     // Saved settings from the last session (not for automated captures, which must start from defaults).
     if (app.opt.capture.empty()) {
         loadSettings(app, userFile("settings.ini"));
@@ -923,7 +932,9 @@ int main(int argc, char** argv) {
                 static uint64_t f0 = 0;
                 static uint32_t A = 0, B = 0, R = 0;
                 static int fails = 0;
-                static std::deque<std::function<void()>> frames;  // one entry per frame of input
+                // one entry per frame of input. Every frame that clicks also sets the mouse position: while the window has
+                // focus the GLFW backend queues the real cursor position each frame, which would move the click.
+                static std::deque<std::function<void()>> frames;
                 PhysicsWorld& w = app.physics;
                 auto check = [&](const char* what, bool ok) {
                     printf("OUTLINER %-30s %s%c", what, ok ? "ok" : "FAIL", 10);
@@ -1034,8 +1045,8 @@ int main(int argc, char** argv) {
                     float x, y;
                     if (gui::outlinerSpot(5, 1, x, y)) {
                         frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(0, false); });
                         frames.push_back([] {});
                     } else check("context menu Delete found", false);
                 } else if (f == 220) {
@@ -1046,10 +1057,10 @@ int main(int argc, char** argv) {
                     float x, y;  // double-click A's name: rename
                     if (gui::outlinerSpot(0, A, x, y)) {
                         frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x, y); ImGui::GetIO().AddMouseButtonEvent(0, false); });
                         frames.push_back([] {});
                         frames.push_back([] { for (char c : std::string("Dbl")) ImGui::GetIO().AddInputCharacter(c); });
                         frames.push_back([] { ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true); });
@@ -1071,10 +1082,10 @@ int main(int argc, char** argv) {
                     float x0, y0, x1, y1;  // drag A's row onto the empty space: out of the group
                     if (gui::outlinerSpot(0, A, x0, y0) && gui::outlinerSpot(6, 0, x1, y1)) {
                         frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x0, y0); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, true); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x0, y0); ImGui::GetIO().AddMouseButtonEvent(0, true); });
                         for (int k = 1; k <= 8; k++)
                             frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x0 + (x1 - x0) * k / 8, y0 + (y1 - y0) * k / 8); });
-                        frames.push_back([=] { ImGui::GetIO().AddMouseButtonEvent(0, false); });
+                        frames.push_back([=] { ImGui::GetIO().AddMousePosEvent(x1, y1); ImGui::GetIO().AddMouseButtonEvent(0, false); });
                         frames.push_back([] {});
                     } else check("drag spots found", false);
                 } else if (f == 285) {
@@ -1132,7 +1143,44 @@ int main(int argc, char** argv) {
                         ok &= glm::length(o1[0].position - o0[0].position) < 1e-5f;
                         ok &= r1[0].servoPreset == "MG996R (standard)" && r1[0].jointServo["FL_hip"] == "Braccio SR311 (wrist, gripper)";
                     }
-                    printf("SCENEFILE %s (%zu objects, %zu robots)%c", ok ? "PASSED" : "FAILED", o1.size(), r1.size(), 10);
+                    // the view: camera, 3D cursor and render settings come back with the scene
+                    app.camera.pivot = glm::vec3(1.5f, -2.25f, 0.75f), app.camera.distance = 3.5f, app.camera.yaw = 0.7f;
+                    app.camera.pitch = -0.3f;
+                    app.cursor3d = glm::vec3(0.25f, 0.5f, 0.0f);
+                    app.settings.exposure = 1.75f, app.settings.bloom = false, app.sunElevation = 33.0f;
+                    bool viewSaved = gui::saveSceneFile(app, path);
+                    app.camera.pivot = glm::vec3(0.0f), app.camera.yaw = 0.0f, app.cursor3d = glm::vec3(9.0f);
+                    app.settings.exposure = 1.0f, app.settings.bloom = true, app.sunElevation = 60.0f;
+                    bool viewLoaded = gui::openSceneFile(app, path);
+                    bool view = viewSaved && viewLoaded && glm::length(app.camera.pivot - glm::vec3(1.5f, -2.25f, 0.75f)) < 1e-5f &&
+                                std::fabs(app.camera.yaw - 0.7f) < 1e-6f && std::fabs(app.camera.distance - 3.5f) < 1e-6f &&
+                                glm::length(app.cursor3d - glm::vec3(0.25f, 0.5f, 0.0f)) < 1e-6f && app.settings.exposure == 1.75f &&
+                                !app.settings.bloom && app.sunElevation == 33.0f && app.physics.objects().size() == 2;
+                    ok &= view;
+                    // multi-edit: a change to the active object goes to the other selected ones
+                    {
+                        std::vector<uint32_t> ids;
+                        for (int i = 0; i < 3; i++) ids.push_back(w.add(ShapeType::Box, glm::vec3((float)i, 5.0f, 0.5f)));
+                        float red[3];
+                        for (int i = 0; i < 3; i++) w.find(ids[i])->mass = 1.0f + ids[i], red[i] = w.find(ids[i])->color.r;
+                        editor::select(app, ids[0], 0, editor::Pick::Replace);
+                        editor::select(app, ids[1], 0, editor::Pick::Toggle);
+                        editor::select(app, ids[2], 0, editor::Pick::Toggle);
+                        PhysicsObject was = *w.find(ids[2]), now = was;
+                        now.friction = 0.33f, now.position.z += 1.0f, now.color.g = 0.1f;
+                        *w.find(ids[2]) = now;
+                        gui::multiEdit(app, was, now);
+                        bool me = true;
+                        for (int i = 0; i < 3; i++) {
+                            const PhysicsObject* o = w.find(ids[i]);
+                            me &= o->friction == 0.33f && std::fabs(o->position.z - 1.5f) < 1e-6f && o->position.x == (float)i &&
+                                  o->color.g == 0.1f && o->color.r == red[i] && o->mass == 1.0f + ids[i];
+                        }
+                        printf("MULTIEDIT %s%c", me ? "PASSED" : "FAILED", 10);
+                        ok &= me;
+                    }
+                    printf("SCENEFILE %s (%zu objects, %zu robots, view %s)%c", ok ? "PASSED" : "FAILED", o1.size(), r1.size(),
+                           view ? "ok" : "FAILED", 10);
                     fflush(stdout);
                     std::filesystem::remove(path);
                 }

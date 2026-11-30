@@ -145,6 +145,19 @@ cmake --build build 2>&1 | grep -E "error" -A3
   running exe and rebuild: `mv build/Electro.exe build/blender_rt.old$RANDOM.exe`. Old copies pile up in
   `build/` and can be deleted once those processes have exited.
 - Static linking (`-static`) for MinGW; `mujoco.lib` is an import library for the DLL.
+- **The app folder (2026-11-30):** `powershell -ExecutionPolicy Bypass -File tools/package.ps1` (`-Build` builds
+  first, `-NoPython` leaves Python out, `-Zip` also writes a zip, `-Out <folder>`) writes `dist/Electro`: Electro.exe,
+  mujoco.dll + the Visual C++ runtime DLLs it needs (copied from System32), `shaders/`, `assets/`, `docs/`,
+  `blender_addon/`, `tools/train/*.py`, `tools/xacro_expand.py` / `dae_to_obj.py`, `tasks/`, an empty `runs/`, MuJoCo's
+  example models and the Menagerie Go2 / H1 (with licenses) under `third_party/`, and `python/`: a portable Python
+  (the base interpreter named in `.venv/pyvenv.cfg`, without tcl / tests / pdb files, plus the venv's site-packages;
+  about 4.5 GB because of torch). The script checks that the packaged Python imports torch, mujoco and gymnasium.
+- **Paths (`paths.*`):** nothing uses the project folder at compile time any more. `paths::appRoot()` is the first
+  of the exe's folder or its parent that holds `tools/train/train.py` (so `build/Electro.exe` finds the project and
+  a packaged `Electro.exe` finds its own folder); `BRT_PROJECT_ROOT` is only a last fallback. `paths::python()`:
+  `<root>/python/python.exe`, else `<root>/.venv/Scripts/python.exe`. TensorBoard runs as `python -m
+  tensorboard.main` (venv launcher exes hold absolute paths). Shaders were already exe-relative (`vk_context.cpp`).
+  User settings stay in `%APPDATA%\Electro`. Check: `Electro.exe --phys-script paths` prints `PATHS root=... python=...`.
 - **MuJoCo ships its own Dear ImGui headers** in `third_party/mujoco/include`. That folder is added **only to
   `src/physics.cpp`** (`set_source_files_properties`). Never add it to the target's include path: the UI would
   silently compile against the wrong `imgui.h`, giving wrong colours and translucent blue panels. This happened
@@ -641,6 +654,19 @@ Caches that depend on scene changes:
 - **Clipboard:** copies of the objects / robot descriptions; each paste lands 0.5 m further along X and Y.
   Pasted / duplicated names are made unique (`Box.007`, `go2 (2)`); `addObject` / `addRobotCopy`.
 - **Hidden** (`PhysicsObject::hidden`, `RobotDesc::hidden`, saved): not drawn, not pickable, still simulated.
+- **Multi-edit (2026-11-30):** with several items selected, a field changed in Properties changes every selected
+  object (`propagateEdits` in gui.cpp, `gui::multiEdit` for tests): position and rotation move them all by the same
+  amount, other fields are copied, only the fields that changed (and the size only between objects of the same
+  shape; gear parameters except `meshWith`); the name stays per object. Robots: position / heading move every
+  selected robot and object; a robot-wide servo preset goes to every selected robot.
+- **Scale tool (R, 4th toolbar button):** `tgizmo::Mode::Scale`, handles `kScale` 10-12 (axis squares) and
+  `kScaleAll` 13 (centre ring); `scaleBegin` / `scaleApply` resize box half sizes, sphere radius, capsule / cylinder
+  radius + half length, gear module; other selected objects scale about the active one. Ctrl: 0.1x steps.
+- **Box select:** a left drag on empty space with the Select tool (`App::boxSel`); Shift adds, Ctrl removes.
+- **Right-click menu** in the viewport (`##vpctx`): Add (at the clicked point), Paste, Duplicate, Copy, Group, Hide,
+  Frame, Delete, 3D cursor tools, Select all / none. A right *drag* still looks around (it opens only on a click).
+- **3D cursor** (`App::cursor3d`, red / white ring): Shift+right-click places it; new shapes and imported robots
+  appear there while it is in view (`spawnPoint`), else where the camera looks. Saved in scene files.
 - **Groups:** `folder` on objects and robots (saved, undoable); a group exists while it has items.
   `groupSelection`, `moveToFolder`, `selectFolder`, `renameFolder`, `ungroup`, `deleteFolder`.
 - Undo / redo also work while simulating (deleting, adding, renaming during Play); a restored object comes back
@@ -817,9 +843,11 @@ scene bounds.
   Save As, Import (robot, merge another scene), Export (MuJoCo model XML, screenshots). Ctrl+N / Ctrl+O / Ctrl+S /
   Ctrl+Shift+S arrive as `App::fileRequest` (the key callback) and run in the frame (`fileRequests`). Unsaved =
   `editor.version != App::sceneSavedVersion`; New / Open ask "Save changes?" (`unsavedModal`) and clear the undo
-  history. Recent files and the open scene's path: `%APPDATA%\Electro
-ecent.txt`; the window title shows the
-  scene name. Test: `--robot <go2> --phys-script scenefile` (`SCENEFILE PASSED`); `--phys-script menu` opens a
+  history. Recent files and the open scene's path: `%APPDATA%\Electro\recent.txt`; the window title shows the
+  scene name. A scene file also keeps the view (`saveSceneView` / `loadSceneView`, lines the physics loader skips):
+  `camera` (pivot, distance, yaw, pitch, fov, ortho), `cursor3d`, and one `render <key> <value>` per
+  `settingRegistry` entry; opening applies them (files without them keep the current view).
+  Test: `--robot <go2> --phys-script scenefile` (`SCENEFILE PASSED`, includes the view and `MULTIEDIT PASSED`); `--phys-script menu` opens a
   top-bar menu for UI captures (`BRT_MENU_X`).
 - Icons: Phosphor, Fill weight (assets/fonts/phosphor: Phosphor-Fill.ttf from @phosphor-icons/web 2.1.2, MIT
   LICENSE, style.css = name -> code point), merged into the text fonts for 0xE000-0xEFFF, chosen to resemble UE5's
@@ -924,7 +952,6 @@ toasts; help window.
     behind it.
   - Capped at 12k pieces.
   - The compile takes 0.3–0.8 s in big scenes (in the background, but new shapes appear after that delay).
-- **Physics on the main thread:** it competes with frame preparation and is not yet on its own thread.
 - **Actively colliding piles are CPU-heavy:** 400 boxes in contact cost about 3.6 ms per solver step until they sleep.
 - **Max-speed mode speeds up the walker too.**
 - **Gears:** spur gears only (no rack, internal ring, bevel or helical yet); no undercut roots, so small pinions

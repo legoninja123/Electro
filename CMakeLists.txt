@@ -149,6 +149,7 @@ add_executable(blender_rt WIN32 ${ELECTRO_RC}
   src/editor.cpp
   src/convex_decomp.cpp
   src/servo_library.cpp
+  src/paths.cpp
   src/vma_impl.cpp)
 target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo
   ${nlohmann_json_SOURCE_DIR}/single_include)
@@ -157,8 +158,7 @@ target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui
 target_compile_definitions(blender_rt PRIVATE
   GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL
   NOMINMAX WIN32_LEAN_AND_MEAN
-  BRT_MUJOCO_MODELS="${CMAKE_SOURCE_DIR}/third_party/mujoco/model"
-  BRT_PROJECT_ROOT="${CMAKE_SOURCE_DIR}")
+  BRT_PROJECT_ROOT="${CMAKE_SOURCE_DIR}")  # (only a fallback: paths.cpp finds the app folder from the exe)
 if(MINGW)
   target_link_options(blender_rt PRIVATE -static)
 endif()
