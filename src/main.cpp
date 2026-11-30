@@ -526,6 +526,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--policy") o.policy = next();
         else if (a == "--drive-run") o.driveRun = next();
         else if (a == "--tools-test") o.toolsTest = true;
+        else if (a == "--hw-test") o.hwTest = true;
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
         else if (a == "--spin") o.spin = (float)atof(next());
@@ -623,6 +624,16 @@ int main(int argc, char** argv) {
         gui::newFrame();
         updateInput(app, dt);
         app.training.update(app);  // (before the physics update: it poses the live-view robots)
+        app.hardware.update(app, dt);  // serial input -> mapped joints (before the physics update)
+        {
+            static double hwSaveAt = 0.0;  // settings saved shortly after a change
+            if (app.hardware.dirty() && hwSaveAt == 0.0) hwSaveAt = glfwGetTime() + 1.5;
+            if (hwSaveAt > 0.0 && glfwGetTime() > hwSaveAt) {
+                if (!app.opt.hwTest) app.hardware.save("blender_rt_hardware.json");
+                app.hardware.clearDirty();
+                hwSaveAt = 0.0;
+            }
+        }
         physapp::update(app, dt);
         gui::build(app);
 
@@ -749,6 +760,57 @@ int main(int argc, char** argv) {
                 } else if (stage == 2 && (tr.tbReady || glfwGetTime() - t0 > 90.0)) {
                     printf("TOOLS tensorboard ready=%d status='%s' s=%.0f%c", (int)tr.tbReady, tr.clipStatus.c_str(), glfwGetTime() - t0, 10);
                     fflush(stdout);
+                    stage = 3;
+                    if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
+                }
+            }
+            // --hw-test: the simulated device's pot1 / pot2 mapped onto the first two hinge joints of the first robot
+            // (the editor pose follows), then Play (the servos follow); prints the joints against their targets
+            if (app.opt.hwTest && !app.physics.robots().empty()) {
+                static int stage = 0;
+                static double t0 = 0.0;
+                hw::Link& L = app.hardware;
+                const RobotDesc& r0 = app.physics.robots().front();
+                const RobotInfo* info = app.physics.robotInfo(r0.id);
+                if (stage == 0 && info) {
+                    L.port = hw::simulatedPortName();
+                    std::string e;
+                    L.open(e);
+                    L.mappings.clear();
+                    int n = 0;
+                    for (const RobotJoint& j : info->joints)
+                        if (j.type == 3 && n < 2) {
+                            hw::Mapping m;
+                            m.channel = n == 0 ? "pot1" : "pot2";
+                            m.robot = r0.name;
+                            m.joint = j.name;
+                            m.outMin = j.limited ? j.lo : -1.0f;
+                            m.outMax = j.limited ? j.hi : 1.0f;
+                            m.smoothing = 0.0f;
+                            L.mappings.push_back(m);
+                            n++;
+                        }
+                    t0 = glfwGetTime();
+                    stage = 1;
+                }
+                auto report = [&](const char* when) {
+                    for (const hw::Mapping& m : L.mappings) {
+                        const hw::Channel* c = L.findChannel(m.channel);
+                        float q = 0.0f;
+                        for (const RobotJoint& j : info->joints)
+                            if (j.name == m.joint) q = app.physics.jointPosition(j);
+                        printf("HW %s %s=%.0f -> %s target=%.3f joint=%.3f status='%s'%c", when, m.channel.c_str(), c ? c->value : -1.0f,
+                               m.joint.c_str(), m.current, q, m.status.c_str(), 10);
+                    }
+                    fflush(stdout);
+                };
+                if (stage == 1 && glfwGetTime() - t0 > 1.5) {
+                    printf("HW channels=%zu lines_per_s=%.0f status='%s'%c", L.channels.size(), L.linesPerSecond(), L.status().c_str(), 10);
+                    report("editing");
+                    physapp::play(app);
+                    stage = 2;
+                } else if (stage == 2 && app.physics.simTime() > 2.0) {
+                    report("playing");
                     stage = 3;
                     if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
                 }
@@ -1115,6 +1177,8 @@ int main(int argc, char** argv) {
     }
 
     vkDeviceWaitIdle(app.ctx.device);
+    if (!app.opt.hwTest) app.hardware.save("blender_rt_hardware.json");
+    app.hardware.close();
     app.training.shutdown(&app);  // a running trainer saves its model and stops; view robots are not saved
     if (app.opt.capture.empty()) {
         saveSettings(app, "blender_rt_settings.ini");

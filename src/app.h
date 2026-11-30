@@ -6,6 +6,7 @@
 #include "scene.h"
 #include "textures.h"
 #include "training.h"
+#include "hardware.h"
 #include "transform_gizmo.h"
 #include "vk_context.h"
 
@@ -33,7 +34,8 @@ struct Options {
     std::string view;  // "yaw,pitch,distance" in degrees/meters (test captures)
     std::string pivot;  // "x,y,z": orbit pivot for test captures (default 0,0,1)
     int trainTest = 0;  // test: start a small training run, capture after this many training iterations
-    bool toolsTest = false;  // test: Training tab's Render clip + TensorBoard (no windows opened)
+    bool toolsTest = false;
+    bool hwTest = false;      // test: hardware input (simulated device) mapped onto the first robot  // test: Training tab's Render clip + TensorBoard (no windows opened)
     std::string driveRun;  // test: Training::driveInScene with the newest run whose folder contains this ("-": any)
     std::string policy;  // tests: .policy file for the first --robot ("drive" script: a command sequence)
     int debugMode = 0;
@@ -111,6 +113,7 @@ struct App {
     PhysDrag physDrag;
     tgizmo::State xgizmo;  // move / rotate gizmo (editor)
     train::Training training;  // robot training runs (Training tab)
+    hw::Link hardware;          // microcontroller over a serial port -> named channels -> robot joints (Hardware tab)
     // Policy-driven robots: WASD drives the selected one while simulating, the camera can follow it.
     bool policyDrive = true, policyFollow = true;
     uint32_t followRobot = 0;

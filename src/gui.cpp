@@ -28,23 +28,25 @@ namespace {
 VkFormat g_swapFormat = VK_FORMAT_UNDEFINED;
 const ImVec4 kAccent(0.34f, 0.55f, 1.00f, 1.00f);
 const ImVec4 kSection(0.50f, 0.56f, 0.68f, 1.00f);
+const ImVec4 kCardBg(0.102f, 0.108f, 0.128f, 1.00f);      // section cards, a step above the panel
+const ImVec4 kCardHeader(0.118f, 0.125f, 0.148f, 1.00f);  // their header strip
 
 void applyTheme(float scale) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 12.0f;
-    s.ChildRounding = 10.0f;
-    s.FrameRounding = 7.0f;
-    s.PopupRounding = 10.0f;
-    s.GrabRounding = 7.0f;
-    s.TabRounding = 7.0f;
+    s.WindowRounding = 10.0f;
+    s.ChildRounding = 8.0f;
+    s.FrameRounding = 5.0f;
+    s.PopupRounding = 8.0f;
+    s.GrabRounding = 4.0f;
+    s.TabRounding = 5.0f;
     s.ScrollbarRounding = 8.0f;
     s.WindowBorderSize = 1.0f;
     s.ChildBorderSize = 0.0f;
     s.FrameBorderSize = 0.0f;
     s.PopupBorderSize = 1.0f;
     s.WindowPadding = ImVec2(16, 14);
-    s.FramePadding = ImVec2(10, 6);
-    s.ItemSpacing = ImVec2(8, 7);
+    s.FramePadding = ImVec2(9, 5);
+    s.ItemSpacing = ImVec2(8, 6);
     s.ItemInnerSpacing = ImVec2(6, 5);
     s.IndentSpacing = 14.0f;
     s.ScrollbarSize = 8.0f;
@@ -58,14 +60,14 @@ void applyTheme(float scale) {
     ImVec4* c = s.Colors;
     c[ImGuiCol_Text] = ImVec4(0.93f, 0.94f, 0.96f, 1.00f);
     c[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.53f, 0.60f, 1.00f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.075f, 0.080f, 0.096f, 0.96f);
+    c[ImGuiCol_WindowBg] = ImVec4(0.066f, 0.070f, 0.084f, 0.97f);
     c[ImGuiCol_ChildBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
     c[ImGuiCol_PopupBg] = ImVec4(0.095f, 0.10f, 0.12f, 0.98f);
-    c[ImGuiCol_Border] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
+    c[ImGuiCol_Border] = ImVec4(1.0f, 1.0f, 1.0f, 0.075f);
     c[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.135f, 0.145f, 0.172f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.165f, 0.178f, 0.210f, 1.00f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.195f, 0.210f, 0.250f, 1.00f);
+    c[ImGuiCol_FrameBg] = ImVec4(0.150f, 0.160f, 0.190f, 1.00f);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.180f, 0.192f, 0.228f, 1.00f);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.205f, 0.220f, 0.262f, 1.00f);
     c[ImGuiCol_TitleBg] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
     c[ImGuiCol_TitleBgActive] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
     c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
@@ -77,13 +79,13 @@ void applyTheme(float scale) {
     c[ImGuiCol_CheckMark] = kAccent;
     c[ImGuiCol_SliderGrab] = kAccent;
     c[ImGuiCol_SliderGrabActive] = ImVec4(0.50f, 0.68f, 1.00f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.150f, 0.162f, 0.192f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.200f, 0.216f, 0.256f, 1.00f);
+    c[ImGuiCol_Button] = ImVec4(0.165f, 0.177f, 0.210f, 1.00f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.215f, 0.231f, 0.272f, 1.00f);
     c[ImGuiCol_ButtonActive] = ImVec4(0.26f, 0.42f, 0.82f, 1.00f);
     c[ImGuiCol_Header] = ImVec4(0.34f, 0.55f, 1.00f, 0.20f);
     c[ImGuiCol_HeaderHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
     c[ImGuiCol_HeaderActive] = ImVec4(0.34f, 0.55f, 1.00f, 0.30f);
-    c[ImGuiCol_Separator] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
+    c[ImGuiCol_Separator] = ImVec4(1.0f, 1.0f, 1.0f, 0.07f);
     c[ImGuiCol_SeparatorHovered] = ImVec4(0.34f, 0.55f, 1.00f, 0.6f);
     c[ImGuiCol_SeparatorActive] = kAccent;
     c[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
@@ -112,9 +114,7 @@ bool sliderDeg(const char* label, float* radians, float lo, float hi) {
     return changed;
 }
 
-ImFont* g_headingFont = nullptr;  // semibold, for page titles
-
-ImU32 col32(const ImVec4& c, float alphaMul = 1.0f) { return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alphaMul)); }
+ImU32 col32(const ImVec4& c, float alphaMul) { return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alphaMul)); }
 
 // Help text: shown when hovering the control it follows (no "(?)" clutter).
 void helpMarker(const char* text) {
@@ -127,22 +127,108 @@ void helpMarker(const char* text) {
     }
 }
 
-// Section header: small caps-style label, faint rule.
+// ---- section cards
+// Every page is a stack of cards. sectionLabel("Title (n)") closes the open card and opens the next one: a rounded
+// panel with a header (chevron, title, count) that collapses it; endCard() closes the last one (the page frame
+// calls it after each page). A collapsed card still runs its widgets, clipped away and not counted in its height.
+struct CardState {
+    bool open = false, collapsed = false;
+    ImVec2 savedMax{0, 0};
+};
+CardState g_card;
+ImFont* g_headingFont = nullptr;  // semibold, for page titles
+
+ImU32 col32(const ImVec4& c, float alphaMul = 1.0f);
+
+// A sub-section inside a card (collapsible): a quiet tinted bar, not the accent colour.
+bool subHeader(const char* label) {
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(1.0f, 1.0f, 1.0f, 0.045f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(1.0f, 1.0f, 1.0f, 0.11f));
+    bool open = ImGui::CollapsingHeader(label);
+    ImGui::PopStyleColor(3);
+    return open;
+}
+
+void endCard() {
+    if (!g_card.open) return;
+    g_card.open = false;
+    if (g_card.collapsed) {
+        ImGui::PopClipRect();
+        ImGui::GetCurrentWindow()->DC.CursorMaxPos = g_card.savedMax;
+    } else {
+        ImGui::Dummy(ImVec2(0, 2));
+    }
+    ImGui::EndChild();
+    ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.25f));
+}
+
 void sectionLabel(const char* text) {
-    ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.55f));
-    char upper[96];
-    size_t n = 0;
-    for (; text[n] && n + 1 < sizeof(upper); n++) upper[n] = (char)((text[n] >= 'a' && text[n] <= 'z') ? text[n] - 32 : text[n]);
-    upper[n] = 0;
-    ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 0.78f);
-    ImGui::PushStyleColor(ImGuiCol_Text, kSection);
-    ImGui::TextUnformatted(upper);
-    ImGui::PopStyleColor();
+    endCard();
+    std::string full(text), title = full, count;
+    size_t paren = full.rfind(" (");
+    if (paren != std::string::npos && full.back() == ')') {
+        title = full.substr(0, paren);
+        count = full.substr(paren + 2, full.size() - paren - 3);
+    }
+    ImGuiStorage* storage = ImGui::GetStateStorage();  // the page's: survives the card child
+    ImGuiID id = ImGui::GetID(("card/" + title).c_str());
+    bool collapsed = storage->GetBool(id, false);
+    float pad = ImGui::GetFontSize() * 0.8f;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, kCardBg);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.065f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, 0.0f));
+    ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    g_card.open = true;
+    g_card.collapsed = collapsed;
+
+    // header strip: the whole width of the card is the toggle
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float hh = ImGui::GetFrameHeight() * 1.15f;
+    ImVec2 wp = win->Pos;
+    float ww = win->Size.x;
+    ImGui::SetCursorScreenPos(wp);
+    bool clicked = ImGui::InvisibleButton("##cardhdr", ImVec2(ww, hh));
+    bool hov = ImGui::IsItemHovered();
+    if (clicked) {
+        collapsed = !collapsed;
+        storage->SetBool(id, collapsed);
+    }
+    dl->AddRectFilled(wp, ImVec2(wp.x + ww, wp.y + hh), col32(hov ? ImVec4(0.135f, 0.143f, 0.170f, 1.0f) : kCardHeader), 8.0f,
+                      collapsed ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersTop);
+    float fs = ImGui::GetFontSize();
+    // chevron
+    float cx = wp.x + pad + fs * 0.3f, cy = wp.y + hh * 0.5f, r = fs * 0.22f;
+    ImU32 chev = col32(ImVec4(0.55f, 0.59f, 0.68f, 1.0f));
+    if (collapsed) dl->AddTriangleFilled(ImVec2(cx - r * 0.6f, cy - r), ImVec2(cx - r * 0.6f, cy + r), ImVec2(cx + r * 0.8f, cy), chev);
+    else dl->AddTriangleFilled(ImVec2(cx - r, cy - r * 0.6f), ImVec2(cx + r, cy - r * 0.6f), ImVec2(cx, cy + r * 0.8f), chev);
+    // title + count
+    ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 0.95f);
+    ImVec2 ts = ImGui::CalcTextSize(title.c_str());
+    float tx = wp.x + pad + fs * 1.1f, ty = wp.y + (hh - ts.y) * 0.5f;
+    dl->AddText(ImVec2(tx, ty), col32(ImVec4(0.90f, 0.92f, 0.96f, 1.0f)), title.c_str());
     ImGui::PopFont();
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    float w = ImGui::GetContentRegionAvail().x;
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y - 2), ImVec2(p.x + w, p.y - 2), IM_COL32(255, 255, 255, 14));
-    ImGui::Dummy(ImVec2(0, 2));
+    if (!count.empty()) {
+        ImVec2 cs = ImGui::CalcTextSize(count.c_str());
+        float bx = tx + ts.x + fs * 0.55f, by = wp.y + (hh - cs.y) * 0.5f;
+        dl->AddRectFilled(ImVec2(bx - fs * 0.35f, by - 1), ImVec2(bx + cs.x + fs * 0.35f, by + cs.y + 1), col32(ImVec4(1, 1, 1, 0.06f)),
+                          cs.y);
+        dl->AddText(ImVec2(bx, by), col32(ImVec4(0.62f, 0.66f, 0.75f, 1.0f)), count.c_str());
+    }
+    ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, wp.y + hh));
+    if (collapsed) {
+        g_card.savedMax = ImVec2(wp.x + pad, wp.y + hh);
+        ImGui::PushClipRect(ImVec2(0, 0), ImVec2(0, 0), false);  // the content still runs, invisibly
+    } else {
+        dl->AddLine(ImVec2(wp.x, wp.y + hh), ImVec2(wp.x + ww, wp.y + hh), col32(ImVec4(1, 1, 1, 0.07f)));
+        ImGui::Dummy(ImVec2(0, fs * 0.35f));
+    }
 }
 
 // Segmented control: one rounded track, the selected segment filled with the accent.
@@ -400,7 +486,7 @@ std::string icon(uint32_t cp) {  // UTF-8 for a Segoe Fluent Icons / MDL2 code p
 }
 
 enum Category { CAT_RENDER, CAT_CAMERA, CAT_LIGHT, CAT_GI, CAT_SHADOWS, CAT_FOG, CAT_EFFECTS, CAT_COLOR, CAT_GEOMETRY,
-                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_ROBOT, CAT_TRAIN, CAT_COUNT };
+                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_ROBOT, CAT_TRAIN, CAT_HW, CAT_COUNT };
 struct CategoryInfo {
     uint32_t icon;
     const char* name;
@@ -409,7 +495,7 @@ const CategoryInfo kCategories[CAT_COUNT] = {
     {0xE7F4, "Render"},  {0xE722, "Camera"},  {0xE706, "Light"},    {0xE82F, "Global Illumination"},
     {0xE708, "Shadows"}, {0xE753, "Fog"},     {0xE9E9, "Effects"},  {0xE790, "Color"},
     {0xE81E, "Geometry"}, {0xE80F, "Scene"},  {0xE9D9, "Performance"},
-    {0xE7FC, "Physics"}, {0xE99A, "Robots"}, {0xE7BE, "Training"}};
+    {0xE7FC, "Physics"}, {0xE99A, "Robots"}, {0xE7BE, "Training"}, {0xE88E, "Hardware"}};
 int g_category = CAT_RENDER;
 
 
@@ -1453,6 +1539,248 @@ void statPlot(const char* name, const std::vector<train::Stat>& st, float (*get)
     ImGui::PopStyleColor();
 }
 
+// Microcontroller input: serial connection, the channels it sends (renamable), channel -> joint mappings.
+void hardwarePage(App& app) {
+    hw::Link& L = app.hardware;
+    PhysicsWorld& w = app.physics;
+
+    sectionLabel("Connection");
+    {
+        float bw = ImGui::GetFrameHeight();
+        ImGui::BeginDisabled(L.connected());
+        float full = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextItemWidth(full - bw - ImGui::GetStyle().ItemSpacing.x);
+        if (ImGui::BeginCombo("##port", L.port.c_str())) {
+            for (const std::string& p : L.ports)
+                if (ImGui::Selectable(p.c_str(), p == L.port)) {
+                    L.port = p;
+                    L.markDirty();
+                }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button((icon(0xE72C) + "##refresh").c_str(), ImVec2(bw, bw))) L.refreshPorts();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Look for serial ports again (after plugging a board in)");
+        const int bauds[] = {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600};
+        int bi = 4;
+        for (int i = 0; i < 8; i++)
+            if (bauds[i] == L.baud) bi = i;
+        const char* names[] = {"9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"};
+        if (ui::Combo("Baud rate", &bi, names, 8)) {
+            L.baud = bauds[bi];
+            L.markDirty();
+        }
+        helpMarker("Must match Serial.begin(...) in your sketch.");
+        if (ui::Checkbox("DTR", &L.dtr)) L.markDirty();
+        helpMarker("Data Terminal Ready. On: boards with native USB (ESP32-S2/S3, Leonardo) send only when it is on. Classic "
+                   "ESP32 dev boards use DTR / RTS to reset or enter the boot loader.");
+        if (ui::Checkbox("RTS", &L.rts)) L.markDirty();
+        helpMarker("Request To Send. Leave off for ESP32 dev boards (on can hold the chip in reset).");
+        ImGui::EndDisabled();
+        if (!L.connected()) {
+            if (ImGui::Button((icon(0xE703) + "  Connect").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
+                std::string e;
+                L.open(e);
+            }
+        } else if (ImGui::Button((icon(0xE711) + "  Disconnect").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
+            L.close();
+        }
+        if (!L.status().empty()) {
+            bool bad = !L.connected() && L.status() != "Disconnected";
+            ImGui::PushStyleColor(ImGuiCol_Text, bad ? ImVec4(1.0f, 0.5f, 0.45f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", L.status().c_str());
+            ImGui::PopStyleColor();
+        }
+        if (L.connected()) {
+            ImGui::TextDisabled("%.0f lines / s", L.linesPerSecond());
+            for (const std::string& line : L.recentLines()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.66f, 0.74f, 1.0f));
+                ImGui::TextUnformatted(line.size() > 70 ? (line.substr(0, 70) + "...").c_str() : line.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+    }
+
+    char title[64];
+    snprintf(title, sizeof(title), "Incoming data (%zu)", L.channels.size());
+    sectionLabel(title);
+    if (L.channels.empty()) {
+        ImGui::TextWrapped("No data yet. Print one line per reading from your board, for example:");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.66f, 0.74f, 1.0f));
+        ImGui::TextUnformatted("  Serial.printf(\"pot1:%d,pot2:%d\\n\", a, b);");
+        ImGui::TextUnformatted("  Serial.println(String(a) + \" \" + b);");
+        ImGui::PopStyleColor();
+        ImGui::TextDisabled("Named values become channels with those names; plain numbers become ch1, ch2...");
+    }
+    int removeChannel = -1;
+    for (size_t i = 0; i < L.channels.size(); i++) {
+        hw::Channel& c = L.channels[i];
+        ImGui::PushID((int)i);
+        float avail = ImGui::GetContentRegionAvail().x;
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s", c.name.c_str());
+        ImGui::SetNextItemWidth(avail * 0.38f);
+        if (ImGui::InputText("##name", buf, sizeof(buf))) {
+            c.name = buf;
+            L.markDirty();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Name for \"%s\" (as the board sends it)", c.key.c_str());
+        ImGui::SameLine();
+        float frac = c.hi > c.lo ? (c.value - c.lo) / (c.hi - c.lo) : 0.5f;
+        char ov[48];
+        if (c.seen) snprintf(ov, sizeof(ov), "%g", c.value);
+        else snprintf(ov, sizeof(ov), "no data");
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, c.seen ? kAccent : ImVec4(0.3f, 0.32f, 0.36f, 1.0f));
+        ImGui::ProgressBar(c.seen ? frac : 0.0f, ImVec2(avail * 0.62f - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x * 2, 0), ov);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered() && c.seen) ImGui::SetTooltip("Seen since connecting: %g .. %g", c.lo, c.hi);
+        ImGui::SameLine();
+        if (ImGui::Button((icon(0xE711) + "##rm").c_str(), ImVec2(ImGui::GetFrameHeight(), 0))) removeChannel = (int)i;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Forget this channel");
+        ImGui::PopID();
+    }
+    if (removeChannel >= 0) {
+        L.channels.erase(L.channels.begin() + removeChannel);
+        L.markDirty();
+    }
+
+    snprintf(title, sizeof(title), "Joint mapping (%zu)", L.mappings.size());
+    sectionLabel(title);
+    auto channelLabel = [&](const std::string& key) {
+        hw::Channel* c = L.findChannel(key);
+        return c && c->name != c->key ? c->name + "  (" + c->key + ")" : key;
+    };
+    int removeMapping = -1;
+    for (size_t i = 0; i < L.mappings.size(); i++) {
+        hw::Mapping& m = L.mappings[i];
+        ImGui::PushID(1000 + (int)i);
+        if (i) {
+            ImGui::Dummy(ImVec2(0, 2));
+            ImGui::Separator();
+            ImGui::Dummy(ImVec2(0, 2));
+        }
+        if (ImGui::Checkbox("##on", &m.enabled)) L.markDirty();
+        ImGui::SameLine();
+        ImGui::TextUnformatted((channelLabel(m.channel) + "   " + icon(0xE72A) + "   " + (m.joint.empty() ? "(choose a joint)" : m.joint)).c_str());
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - ImGui::GetFrameHeight());
+        if (ImGui::Button((icon(0xE74D) + "##del").c_str(), ImVec2(ImGui::GetFrameHeight(), 0))) removeMapping = (int)i;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete this mapping");
+        // channel
+        if (ui::row("Channel", [&](const char*) {
+                bool ch = false;
+                if (ImGui::BeginCombo("##ch", channelLabel(m.channel).c_str())) {
+                    for (const hw::Channel& c : L.channels)
+                        if (ImGui::Selectable(channelLabel(c.key).c_str(), c.key == m.channel)) m.channel = c.key, ch = true;
+                    ImGui::EndCombo();
+                }
+                return ch;
+            })) {
+            m.started = false;
+            L.markDirty();
+        }
+        // robot and joint
+        if (ui::row("Robot", [&](const char*) {
+                bool ch = false;
+                if (ImGui::BeginCombo("##rb", m.robot.empty() ? "(choose)" : m.robot.c_str())) {
+                    for (const RobotDesc& r : w.robots())
+                        if (!r.transient && ImGui::Selectable(r.name.c_str(), r.name == m.robot)) m.robot = r.name, ch = true;
+                    ImGui::EndCombo();
+                }
+                return ch;
+            }))
+            L.markDirty();
+        const RobotInfo* info = nullptr;
+        for (const RobotDesc& r : w.robots())
+            if (r.name == m.robot && !r.transient) info = w.robotInfo(r.id);
+        if (ui::row("Joint", [&](const char*) {
+                bool ch = false;
+                if (ImGui::BeginCombo("##jt", m.joint.empty() ? "(choose)" : m.joint.c_str())) {
+                    if (info)
+                        for (const RobotJoint& j : info->joints)
+                            if ((j.type == 2 || j.type == 3) && ImGui::Selectable(j.name.c_str(), j.name == m.joint)) {
+                                m.joint = j.name;
+                                m.outMin = j.limited ? j.lo : (j.type == 3 ? -3.14159f : -0.5f);
+                                m.outMax = j.limited ? j.hi : (j.type == 3 ? 3.14159f : 0.5f);
+                                m.started = false;
+                                ch = true;
+                            }
+                    ImGui::EndCombo();
+                }
+                return ch;
+            }))
+            L.markDirty();
+        bool slide = false;
+        if (info)
+            for (const RobotJoint& j : info->joints)
+                if (j.name == m.joint) slide = j.type == 2;
+        // ranges
+        if (ui::DragFloat2("Input range", &m.inMin, 1.0f, -1e6f, 1e6f, "%.0f")) L.markDirty();
+        helpMarker("Channel values that map to the two ends of the joint range (e.g. 0 and 4095 for an ESP32 ADC).");
+        ImGui::BeginDisabled(m.learning);
+        ImGui::EndDisabled();
+        {
+            float bwid = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            ImGui::Dummy(ImVec2(ui::labelWidth() - ImGui::GetStyle().ItemSpacing.x, 0));
+            ImGui::SameLine();
+            bwid = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (m.learning) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.55f));
+            if (ImGui::Button(m.learning ? "Learning... (stop)" : "Learn range", ImVec2(bwid, 0))) {
+                m.learning = !m.learning;
+                m.started = false;
+                L.markDirty();
+            }
+            if (m.learning) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Move the input through its whole range, then stop: the input range follows.");
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Invert", &m.invert)) L.markDirty();
+        }
+        float sc = slide ? 1.0f : 57.29578f;
+        float out[2] = {m.outMin * sc, m.outMax * sc};
+        if (ui::DragFloat2(slide ? "Joint range (m)" : "Joint range (deg)", out, slide ? 0.001f : 0.5f, -1e4f, 1e4f, slide ? "%.3f" : "%.1f")) {
+            m.outMin = out[0] / sc;
+            m.outMax = out[1] / sc;
+            L.markDirty();
+        }
+        helpMarker("Joint position at the low and high end of the input range (limited to the joint's own limits).");
+        if (ui::SliderFloat("Smoothing", &m.smoothing, 0.0f, 0.5f, "%.2f s", 0)) L.markDirty();
+        helpMarker("Filters jitter from the sensor; larger is smoother but lags.");
+        if (!m.status.empty() && m.status != "off") {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.62f, 0.38f, 1.0f));
+            ImGui::TextWrapped("%s", m.status.c_str());
+            ImGui::PopStyleColor();
+        } else if (m.started) {
+            ImGui::TextDisabled("Now: %.1f %s", m.current * sc, slide ? "m" : "deg");
+        }
+        ImGui::PopID();
+    }
+    if (removeMapping >= 0) {
+        L.mappings.erase(L.mappings.begin() + removeMapping);
+        L.markDirty();
+    }
+    if (ImGui::Button((icon(0xE710) + "  Add mapping").c_str(), ImVec2(-FLT_MIN, 0))) {
+        hw::Mapping m;
+        for (const hw::Channel& c : L.channels) {  // first channel not mapped yet
+            bool used = false;
+            for (const hw::Mapping& o : L.mappings) used |= o.channel == c.key;
+            if (!used) {
+                m.channel = c.key;
+                break;
+            }
+        }
+        if (m.channel.empty() && !L.channels.empty()) m.channel = L.channels.front().key;
+        const RobotDesc* rd = w.findRobot(app.selectedRobot);
+        if (!rd)
+            for (const RobotDesc& r : w.robots())
+                if (!r.transient) rd = &r;
+        if (rd) m.robot = rd->name;
+        if (hw::Channel* c = L.findChannel(m.channel); c && c->hi > c->lo) m.inMin = c->lo, m.inMax = c->hi;
+        L.mappings.push_back(m);
+        L.markDirty();
+    }
+    helpMarker("Map a channel onto a robot joint. While editing, the joint's starting pose follows the input; while "
+               "simulating, its position motor does.");
+}
+
 void trainingPage(App& app) {
     train::Training& tr = app.training;
     static bool scanned = false;
@@ -1556,7 +1884,7 @@ void trainingPage(App& app) {
     sectionLabel(tr.taskDirty ? "Task settings (changed)" : "Task settings");
     ImGui::BeginDisabled(busy);
     bool ch = false;
-    if (ImGui::CollapsingHeader("Commands")) {
+    if (subHeader("Commands")) {
         helpMarker("What the robot is asked to do. Every few seconds each robot gets a new random target speed from these "
                    "ranges; it learns to follow any of them.");
         ch |= ui::DragFloat2("Forward speed", t.velX, 0.01f, -3.0f, 3.0f, "%.2f m/s");
@@ -1566,7 +1894,7 @@ void trainingPage(App& app) {
         helpMarker("Share of targets that ask the robot to stand still.");
         ch |= ui::SliderFloat("New target every", &t.resampleS, 1.0f, 30.0f, "%.1f s");
     }
-    if (ImGui::CollapsingHeader("Rewards")) {
+    if (subHeader("Rewards")) {
         helpMarker("Each term is scored every step and multiplied by its weight. Positive weights are goals, negative ones "
                    "are penalties. Raise a weight to make that behaviour matter more.");
         for (auto& [name, w] : t.rewardWeights) {
@@ -1574,7 +1902,7 @@ void trainingPage(App& app) {
             ch |= ui::DragFloat(name.c_str(), &w, speed, -100.0f, 100.0f, std::fabs(w) < 0.001f && w != 0.0f ? "%.2e" : "%.3f");
         }
     }
-    if (ImGui::CollapsingHeader("Control")) {
+    if (subHeader("Control")) {
         ch |= ui::DragFloat("Motor stiffness (kp)", &t.kp, 0.2f, 1.0f, 500.0f, "%.1f");
         ch |= ui::DragFloat("Motor damping (kd)", &t.kd, 0.01f, 0.0f, 20.0f, "%.2f");
         ch |= ui::DragFloat("Action scale", &t.actionScale, 0.005f, 0.01f, 2.0f, "%.3f rad");
@@ -1589,7 +1917,7 @@ void trainingPage(App& app) {
             ch = true;
         }
     }
-    if (ImGui::CollapsingHeader("Episodes and robustness")) {
+    if (subHeader("Episodes and robustness")) {
         ch |= ui::DragFloat("Episode length", &t.episodeS, 0.5f, 2.0f, 120.0f, "%.0f s");
         ch |= ui::DragFloat("Fall when tilted over", &t.maxTiltDeg, 1.0f, 10.0f, 180.0f, "%.0f°");
         ch |= ui::DragFloat2("Ground friction", t.friction, 0.01f, 0.0f, 3.0f, "%.2f");
@@ -1632,13 +1960,31 @@ void trainingPage(App& app) {
     if (tr.runs.empty()) ImGui::TextDisabled("No runs yet.");
     int shown = 0;
     for (const train::Run& r : tr.runs) {
-        if (shown++ >= 12) break;
+        if (shown >= 12) break;
         ImGui::PushID(r.dir.c_str());
-        ImGui::TextUnformatted(r.label.c_str());
-        ImGui::SameLine();
-        ImGui::TextDisabled("iteration %d", r.latestIt);
+        if (shown++) {  // one block per run, divided by a rule
+            ImGui::Dummy(ImVec2(0, 1));
+            ImGui::Separator();
+            ImGui::Dummy(ImVec2(0, 1));
+        }
+        {  // title line: task, date, then the iteration as a badge on the right
+            size_t gap = r.label.find("   ");
+            std::string task = gap == std::string::npos ? r.label : r.label.substr(0, gap);
+            std::string date = gap == std::string::npos ? "" : r.label.substr(gap + 3);
+            ImGui::TextUnformatted(task.c_str());
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", date.c_str());
+            char badge[32];
+            snprintf(badge, sizeof(badge), "it %d", r.latestIt);
+            float bw = ImGui::CalcTextSize(badge).x;
+            ImGui::SameLine(ImGui::GetContentRegionMax().x - bw);
+            ImGui::TextColored(r.policy.empty() ? ImVec4(0.55f, 0.58f, 0.66f, 1) : ImVec4(0.62f, 0.76f, 1.0f, 1.0f), "%s", badge);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(r.policy.empty() ? "Latest checkpoint (not exported for the engine yet)" : "Latest checkpoint (ready to drive)");
+        }
+        float sp = ImGui::GetStyle().ItemSpacing.x;
+        float qw = (ImGui::GetContentRegionAvail().x - sp * 3) / 4;
         ImGui::BeginDisabled(tr.exportBusy() || tr.busy());
-        if (ImGui::SmallButton("Drive in scene")) {
+        if (ImGui::Button("Drive", ImVec2(qw, 0))) {
             std::string err;
             if (!tr.driveInScene(app, r, err)) message = err;
         }
@@ -1647,17 +1993,18 @@ void trainingPage(App& app) {
             ImGui::SetTooltip("Adds the robot where you are looking, driven by this run's policy, and plays.\nW / S forward and back, A / D turn, Q / E sideways, Shift faster.");
         ImGui::SameLine();
         ImGui::BeginDisabled(tr.clipBusy());
-        if (ImGui::SmallButton("Render clip")) {
+        if (ImGui::Button("Clip", ImVec2(qw, 0))) {
             std::string err;
             if (!tr.renderClip(r.latest, err)) message = err;
         }
         ImGui::EndDisabled();
-        if (r.hasClip) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Open clip")) tr.openPath(r.clip);
-        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Render a labelled clip of six robots (play.py)");
         ImGui::SameLine();
-        if (ImGui::SmallButton("Folder")) tr.openPath(r.dir);
+        ImGui::BeginDisabled(!r.hasClip);
+        if (ImGui::Button("Open clip", ImVec2(qw, 0))) tr.openPath(r.clip);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Folder", ImVec2(qw, 0))) tr.openPath(r.dir);
         ImGui::PopID();
     }
 }
@@ -1811,8 +2158,10 @@ void propertiesPanel(App& app) {
         case CAT_PHYSICS: physicsPage(app); break;
         case CAT_ROBOT: robotPage(app); break;
         case CAT_TRAIN: trainingPage(app); break;
+        case CAT_HW: hardwarePage(app); break;
         default: break;
     }
+    endCard();  // (the page's last card)
     ImGui::Dummy(ImVec2(0, 12));
     ImGui::EndChild();
     ImGui::PopStyleVar();

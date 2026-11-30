@@ -138,6 +138,7 @@ add_executable(blender_rt
   src/training.cpp
   src/policy.cpp
   src/urdf_fix.cpp
+  src/hardware.cpp
   src/vma_impl.cpp)
 target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo
   ${nlohmann_json_SOURCE_DIR}/single_include)
