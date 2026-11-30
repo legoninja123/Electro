@@ -616,11 +616,14 @@ scene bounds.
   ImGui storage); the page frame calls `endCard()` after the page. A collapsed card's widgets still run, clipped
   (zero clip rect, `DC.CursorMaxPos` restored), so page code never needs to know. Collapsible parts inside a card:
   `subHeader()` (quiet tint, not the accent). Rows: `ui::row` label column (40%) + control.
-- Tones: panel `WindowBg` 0.066 < card 0.102 (header 0.118) < fields 0.150, accent blue only for active state.
-- Icons: Lucide (assets/fonts/lucide: lucide.ttf 1.72.0 from the lucide-static npm package, ISC LICENSE,
-  codepoints.json = name -> code point), merged into the text fonts for 0xE000-0xE7FF. Named in `ic::` (gui.cpp).
-  `drawIcon()` centres a glyph on its real bounds (FindGlyph X0..X1 / Y0..Y1); `iconButton()` for icon-only
-  buttons. Text + icon labels use `icon(ic::X) + "  Label"` (GlyphOffset 2.5 aligns them with the text).
+- Theme (UE5-like): neutral greys only. Panel 0.082 (#151515) < card 0.118 (#1E1E1E, header #262626) with dark
+  outlines; input fields darker (#0F0F0F) with a dark border; buttons #333; text 0.86; one accent #0070E0 for
+  selection, toggles and sliders. Radii 2-4 px.
+- Icons: Phosphor, Fill weight (assets/fonts/phosphor: Phosphor-Fill.ttf from @phosphor-icons/web 2.1.2, MIT
+  LICENSE, style.css = name -> code point), merged into the text fonts for 0xE000-0xEFFF, chosen to resemble UE5's
+  solid editor icons (Epic's own icons are licensed for Unreal only). Named in `ic::` (gui.cpp). `drawIcon()`
+  centres a glyph on its real bounds (FindGlyph X0..X1 / Y0..Y1) and draws Close / Add as strokes (the Fill weight
+  boxes them); `iconButton()` for icon-only buttons. Text + icon labels: `icon(ic::X) + "  Label"`.
 
 ## 8. Conventions and pitfalls
 

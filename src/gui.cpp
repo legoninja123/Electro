@@ -31,26 +31,28 @@
 namespace {
 
 VkFormat g_swapFormat = VK_FORMAT_UNDEFINED;
-const ImVec4 kAccent(0.34f, 0.55f, 1.00f, 1.00f);
-const ImVec4 kSection(0.50f, 0.56f, 0.68f, 1.00f);
-const ImVec4 kCardBg(0.102f, 0.108f, 0.128f, 1.00f);      // section cards, a step above the panel
-const ImVec4 kCardHeader(0.118f, 0.125f, 0.148f, 1.00f);  // their header strip
+const ImVec4 kAccent(0.00f, 0.44f, 0.88f, 1.00f);      // UE5-like blue (#0070E0)
+const ImVec4 kSection(0.56f, 0.56f, 0.56f, 1.00f);
+const ImVec4 kCardBg(0.118f, 0.118f, 0.118f, 1.00f);      // section cards (#1E1E1E), a step above the panel
+const ImVec4 kCardHeader(0.150f, 0.150f, 0.150f, 1.00f);  // their header strip (#262626)
 
+// Unreal Engine 5-like editor look: neutral greys (no tint), dark inputs set into lighter panels, small radii,
+// light grey text, one blue accent (selection, toggles, sliders) used sparingly.
 void applyTheme(float scale) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 10.0f;
-    s.ChildRounding = 8.0f;
-    s.FrameRounding = 5.0f;
-    s.PopupRounding = 8.0f;
-    s.GrabRounding = 4.0f;
-    s.TabRounding = 5.0f;
-    s.ScrollbarRounding = 8.0f;
+    s.WindowRounding = 4.0f;
+    s.ChildRounding = 4.0f;
+    s.FrameRounding = 3.0f;
+    s.PopupRounding = 4.0f;
+    s.GrabRounding = 2.0f;
+    s.TabRounding = 3.0f;
+    s.ScrollbarRounding = 4.0f;
     s.WindowBorderSize = 1.0f;
     s.ChildBorderSize = 0.0f;
-    s.FrameBorderSize = 0.0f;
+    s.FrameBorderSize = 1.0f;
     s.PopupBorderSize = 1.0f;
-    s.WindowPadding = ImVec2(16, 14);
-    s.FramePadding = ImVec2(9, 5);
+    s.WindowPadding = ImVec2(14, 12);
+    s.FramePadding = ImVec2(8, 5);
     s.ItemSpacing = ImVec2(8, 6);
     s.ItemInnerSpacing = ImVec2(6, 5);
     s.IndentSpacing = 14.0f;
@@ -58,54 +60,55 @@ void applyTheme(float scale) {
     s.GrabMinSize = 10.0f;
     s.WindowTitleAlign = ImVec2(0.0f, 0.5f);
     s.SeparatorTextBorderSize = 1.0f;
-    s.DisabledAlpha = 0.38f;
+    s.DisabledAlpha = 0.40f;
     s.WindowMenuButtonPosition = ImGuiDir_None;
     s.DockingSeparatorSize = 1.0f;
 
+    auto g = [](float v, float a = 1.0f) { return ImVec4(v, v, v, a); };
     ImVec4* c = s.Colors;
-    c[ImGuiCol_Text] = ImVec4(0.93f, 0.94f, 0.96f, 1.00f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.53f, 0.60f, 1.00f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.066f, 0.070f, 0.084f, 0.97f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.095f, 0.10f, 0.12f, 0.98f);
-    c[ImGuiCol_Border] = ImVec4(1.0f, 1.0f, 1.0f, 0.075f);
-    c[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.150f, 0.160f, 0.190f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.180f, 0.192f, 0.228f, 1.00f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.205f, 0.220f, 0.262f, 1.00f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
-    c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.065f, 0.070f, 0.084f, 1.00f);
-    c[ImGuiCol_MenuBarBg] = ImVec4(0.060f, 0.064f, 0.078f, 1.00f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.18f);
-    c[ImGuiCol_ScrollbarGrabActive] = ImVec4(1.0f, 1.0f, 1.0f, 0.26f);
-    c[ImGuiCol_CheckMark] = kAccent;
+    c[ImGuiCol_Text] = g(0.86f);
+    c[ImGuiCol_TextDisabled] = g(0.50f);
+    c[ImGuiCol_WindowBg] = g(0.082f, 0.985f);  // #151515
+    c[ImGuiCol_ChildBg] = g(0.0f, 0.0f);
+    c[ImGuiCol_PopupBg] = g(0.105f, 0.99f);
+    c[ImGuiCol_Border] = g(0.0f, 0.55f);       // dark outlines around fields and panels
+    c[ImGuiCol_BorderShadow] = g(0.0f, 0.0f);
+    c[ImGuiCol_FrameBg] = g(0.059f);           // #0F0F0F inputs, darker than the card
+    c[ImGuiCol_FrameBgHovered] = g(0.082f);
+    c[ImGuiCol_FrameBgActive] = g(0.10f);
+    c[ImGuiCol_TitleBg] = g(0.06f);
+    c[ImGuiCol_TitleBgActive] = g(0.06f);
+    c[ImGuiCol_TitleBgCollapsed] = g(0.06f);
+    c[ImGuiCol_MenuBarBg] = g(0.075f);
+    c[ImGuiCol_ScrollbarBg] = g(0.0f, 0.0f);
+    c[ImGuiCol_ScrollbarGrab] = g(1.0f, 0.12f);
+    c[ImGuiCol_ScrollbarGrabHovered] = g(1.0f, 0.20f);
+    c[ImGuiCol_ScrollbarGrabActive] = g(1.0f, 0.28f);
+    c[ImGuiCol_CheckMark] = ImVec4(0.92f, 0.92f, 0.92f, 1.0f);
     c[ImGuiCol_SliderGrab] = kAccent;
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.50f, 0.68f, 1.00f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.165f, 0.177f, 0.210f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.215f, 0.231f, 0.272f, 1.00f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.26f, 0.42f, 0.82f, 1.00f);
-    c[ImGuiCol_Header] = ImVec4(0.34f, 0.55f, 1.00f, 0.20f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.06f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.34f, 0.55f, 1.00f, 0.30f);
-    c[ImGuiCol_Separator] = ImVec4(1.0f, 1.0f, 1.0f, 0.07f);
-    c[ImGuiCol_SeparatorHovered] = ImVec4(0.34f, 0.55f, 1.00f, 0.6f);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(0.20f, 0.56f, 0.98f, 1.00f);
+    c[ImGuiCol_Button] = g(0.20f);             // #333
+    c[ImGuiCol_ButtonHovered] = g(0.26f);
+    c[ImGuiCol_ButtonActive] = g(0.15f);
+    c[ImGuiCol_Header] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.38f);  // selected rows
+    c[ImGuiCol_HeaderHovered] = g(1.0f, 0.06f);
+    c[ImGuiCol_HeaderActive] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.50f);
+    c[ImGuiCol_Separator] = g(0.0f, 0.6f);
+    c[ImGuiCol_SeparatorHovered] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.6f);
     c[ImGuiCol_SeparatorActive] = kAccent;
-    c[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ResizeGripHovered] = ImVec4(0.34f, 0.55f, 1.00f, 0.5f);
+    c[ImGuiCol_ResizeGrip] = g(0.0f, 0.0f);
+    c[ImGuiCol_ResizeGripHovered] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.5f);
     c[ImGuiCol_ResizeGripActive] = kAccent;
-    c[ImGuiCol_Tab] = ImVec4(0.10f, 0.11f, 0.13f, 1.00f);
-    c[ImGuiCol_TabHovered] = ImVec4(0.20f, 0.22f, 0.26f, 1.00f);
-    c[ImGuiCol_TabSelected] = ImVec4(0.15f, 0.16f, 0.19f, 1.00f);
+    c[ImGuiCol_Tab] = g(0.10f);
+    c[ImGuiCol_TabHovered] = g(0.20f);
+    c[ImGuiCol_TabSelected] = g(0.15f);
     c[ImGuiCol_PlotLines] = kAccent;
     c[ImGuiCol_PlotHistogram] = kAccent;
-    c[ImGuiCol_TextSelectedBg] = ImVec4(0.34f, 0.55f, 1.00f, 0.35f);
-    c[ImGuiCol_DockingPreview] = ImVec4(0.34f, 0.55f, 1.00f, 0.4f);
-    c[ImGuiCol_DockingEmptyBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TextSelectedBg] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.40f);
+    c[ImGuiCol_DockingPreview] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.4f);
+    c[ImGuiCol_DockingEmptyBg] = g(0.0f, 0.0f);
     c[ImGuiCol_NavCursor] = kAccent;
-    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
+    c[ImGuiCol_ModalWindowDimBg] = g(0.0f, 0.5f);
     s.ScaleAllSizes(scale);
 }
 
@@ -181,8 +184,8 @@ void sectionLabel(const char* text) {
     bool collapsed = storage->GetBool(id, false);
     float pad = ImGui::GetFontSize() * 0.8f;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kCardBg);
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.065f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.6f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, 0.0f));
     ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders,
@@ -205,33 +208,33 @@ void sectionLabel(const char* text) {
         collapsed = !collapsed;
         storage->SetBool(id, collapsed);
     }
-    dl->AddRectFilled(wp, ImVec2(wp.x + ww, wp.y + hh), col32(hov ? ImVec4(0.135f, 0.143f, 0.170f, 1.0f) : kCardHeader), 8.0f,
+    dl->AddRectFilled(wp, ImVec2(wp.x + ww, wp.y + hh), col32(hov ? ImVec4(0.175f, 0.175f, 0.175f, 1.0f) : kCardHeader), 4.0f,
                       collapsed ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersTop);
     float fs = ImGui::GetFontSize();
     // chevron
     float cx = wp.x + pad + fs * 0.3f, cy = wp.y + hh * 0.5f, r = fs * 0.22f;
-    ImU32 chev = col32(ImVec4(0.55f, 0.59f, 0.68f, 1.0f));
+    ImU32 chev = col32(ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
     if (collapsed) dl->AddTriangleFilled(ImVec2(cx - r * 0.6f, cy - r), ImVec2(cx - r * 0.6f, cy + r), ImVec2(cx + r * 0.8f, cy), chev);
     else dl->AddTriangleFilled(ImVec2(cx - r, cy - r * 0.6f), ImVec2(cx + r, cy - r * 0.6f), ImVec2(cx, cy + r * 0.8f), chev);
     // title + count
     ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 0.95f);
     ImVec2 ts = ImGui::CalcTextSize(title.c_str());
     float tx = wp.x + pad + fs * 1.1f, ty = wp.y + (hh - ts.y) * 0.5f;
-    dl->AddText(ImVec2(tx, ty), col32(ImVec4(0.90f, 0.92f, 0.96f, 1.0f)), title.c_str());
+    dl->AddText(ImVec2(tx, ty), col32(ImVec4(0.92f, 0.92f, 0.92f, 1.0f)), title.c_str());
     ImGui::PopFont();
     if (!count.empty()) {
         ImVec2 cs = ImGui::CalcTextSize(count.c_str());
         float bx = tx + ts.x + fs * 0.55f, by = wp.y + (hh - cs.y) * 0.5f;
         dl->AddRectFilled(ImVec2(bx - fs * 0.35f, by - 1), ImVec2(bx + cs.x + fs * 0.35f, by + cs.y + 1), col32(ImVec4(1, 1, 1, 0.06f)),
                           cs.y);
-        dl->AddText(ImVec2(bx, by), col32(ImVec4(0.62f, 0.66f, 0.75f, 1.0f)), count.c_str());
+        dl->AddText(ImVec2(bx, by), col32(ImVec4(0.66f, 0.66f, 0.66f, 1.0f)), count.c_str());
     }
     ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, wp.y + hh));
     if (collapsed) {
         g_card.savedMax = ImVec2(wp.x + pad, wp.y + hh);
         ImGui::PushClipRect(ImVec2(0, 0), ImVec2(0, 0), false);  // the content still runs, invisibly
     } else {
-        dl->AddLine(ImVec2(wp.x, wp.y + hh), ImVec2(wp.x + ww, wp.y + hh), col32(ImVec4(1, 1, 1, 0.07f)));
+        dl->AddLine(ImVec2(wp.x, wp.y + hh), ImVec2(wp.x + ww, wp.y + hh), col32(ImVec4(0, 0, 0, 0.55f)));
         ImGui::Dummy(ImVec2(0, fs * 0.35f));
     }
 }
@@ -485,19 +488,24 @@ void drawGizmo(App& app, ImVec2 center, float radius) {
 }
 
 // ------------------------------------------------------------------ panels
-std::string icon(uint32_t cp) {  // UTF-8 for an icon font code point (Lucide, see ic::)
+std::string icon(uint32_t cp) {  // UTF-8 for an icon font code point (Phosphor, see ic::)
     char b[4] = {(char)(0xE0 | (cp >> 12)), (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F)), 0};
     return b;
 }
 
-// Lucide icons (assets/fonts/lucide, ISC license; names as on lucide.dev, code points from codepoints.json).
+// Phosphor icons, Fill weight (assets/fonts/phosphor, MIT license; names as on phosphoricons.com, code points from
+// style.css). Solid glyphs, in the spirit of Unreal Engine 5's editor icons.
 namespace ic {
-constexpr uint32_t Render = 0xe11d, Camera = 0xe064, Light = 0xe178, GI = 0xe1c2, Shadows = 0xe09d, Fog = 0xe214,
-                   Effects = 0xe357, Color = 0xe1dd, Geometry = 0xe4b3, Scene = 0xe529, Performance = 0xe1bf,
-                   Physics = 0xe3d7, Robots = 0xe1bb, Training = 0xe3c7, Hardware = 0xe0a9;
-constexpr uint32_t Play = 0xe13c, Pause = 0xe12e, Step = 0xe3ea, Stop = 0xe167, Ultra = 0xe1b4, Close = 0xe1b2,
-                   Add = 0xe13d, Delete = 0xe18e, Refresh = 0xe145, Arrow = 0xe049, Import = 0xe22f, Connect = 0xe37f,
-                   Disconnect = 0xe45d, Pointer = 0xe1c3, Move = 0xe121, Rotate = 0xe149, World = 0xe0e8, Local = 0xe061;
+constexpr uint32_t Render = 0xe32e /*monitor*/, Camera = 0xe10e, Light = 0xe472 /*sun*/, GI = 0xe2dc /*lightbulb*/,
+                   Shadows = 0xe18c /*circle-half*/, Fog = 0xe53c /*cloud-fog*/, Effects = 0xe6b6 /*magic-wand*/,
+                   Color = 0xe6c8 /*palette*/, Geometry = 0xec5e /*shapes*/, Scene = 0xe466 /*stack*/,
+                   Performance = 0xe628 /*gauge*/, Physics = 0xe5e4 /*atom*/, Robots = 0xe762 /*robot*/,
+                   Training = 0xe74e /*brain*/, Hardware = 0xe610 /*cpu*/;
+constexpr uint32_t Play = 0xe3d0, Pause = 0xe39e, Step = 0xe5a6 /*skip-forward*/, Stop = 0xe46c, Ultra = 0xe2de /*lightning*/,
+                   Close = 0xe4f6 /*x*/, Add = 0xe3d4 /*plus*/, Delete = 0xe4a6 /*trash*/, Refresh = 0xe094 /*arrows-clockwise*/,
+                   Arrow = 0xe06c /*arrow-right*/, Import = 0xe20c /*download-simple*/, Connect = 0xeb5a /*plugs-connected*/,
+                   Disconnect = 0xeb56 /*plugs*/, Pointer = 0xe1dc /*cursor*/, Move = 0xe0a4 /*arrows-out-cardinal*/,
+                   Rotate = 0xe036 /*arrow-clockwise*/, World = 0xe288 /*globe*/, Local = 0xe1da /*cube*/;
 }  // namespace ic
 
 // Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
@@ -505,6 +513,17 @@ constexpr uint32_t Play = 0xe13c, Pause = 0xe12e, Step = 0xe3ea, Stop = 0xe167, 
 void drawIcon(ImDrawList* dl, ImVec2 center, uint32_t cp, ImU32 col, float size = 0.0f) {
     ImFont* f = ImGui::GetFont();
     if (size <= 0.0f) size = ImGui::GetFontSize() * 1.06f;
+    if (cp == ic::Close || cp == ic::Add) {  // (Phosphor's Fill weight boxes these two: plain strokes read better)
+        float r = size * 0.30f, t = std::max(1.5f, size * 0.10f);
+        if (cp == ic::Close) {
+            dl->AddLine(ImVec2(center.x - r, center.y - r), ImVec2(center.x + r, center.y + r), col, t);
+            dl->AddLine(ImVec2(center.x - r, center.y + r), ImVec2(center.x + r, center.y - r), col, t);
+        } else {
+            dl->AddLine(ImVec2(center.x - r * 1.15f, center.y), ImVec2(center.x + r * 1.15f, center.y), col, t);
+            dl->AddLine(ImVec2(center.x, center.y - r * 1.15f), ImVec2(center.x, center.y + r * 1.15f), col, t);
+        }
+        return;
+    }
     ImFontBaked* baked = f->GetFontBaked(size);
     const ImFontGlyph* g = baked ? baked->FindGlyph((ImWchar)cp) : nullptr;
     std::string t = icon(cp);
@@ -529,7 +548,7 @@ bool iconButton(const char* id, uint32_t cp, ImVec2 size = ImVec2(0, 0), const c
     ImGuiCol bg = held ? ImGuiCol_ButtonActive : hov ? ImGuiCol_ButtonHovered : ImGuiCol_Button;
     if (!flat || hov || held) dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), ImGui::GetColorU32(bg), ImGui::GetStyle().FrameRounding);
     ImVec4 tc = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-    if (flat && !hov) tc = ImVec4(0.62f, 0.66f, 0.74f, 1.0f);
+    if (flat && !hov) tc = ImVec4(0.64f, 0.64f, 0.64f, 1.0f);
     if (disabled) tc.w *= ImGui::GetStyle().DisabledAlpha;
     drawIcon(dl, ImVec2(p.x + size.x * 0.5f, p.y + size.y * 0.5f), cp, ImGui::GetColorU32(tc));
     if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tip);
@@ -915,7 +934,7 @@ void toolButtons(App& app) {
         bool on = i < 3 ? (int)st.mode == i : st.local;
         if (on) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), col32(kAccent, 0.28f), bh);
         else if (hov) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), IM_COL32(255, 255, 255, 18), bh);
-        ImU32 c = !editing ? IM_COL32(120, 124, 135, 255) : on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(184, 191, 209, 255);
+        ImU32 c = !editing ? IM_COL32(122, 122, 122, 255) : on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(190, 190, 190, 255);
         const uint32_t glyphs[kToolButtons] = {ic::Pointer, ic::Move, ic::Rotate, st.local ? ic::Local : ic::World};
         drawIcon(dl, ImVec2(a.x + bw * 0.5f, a.y + bh * 0.5f), glyphs[i], c);
         if (hov) ImGui::SetTooltip("%s", tips[i]);
@@ -952,7 +971,7 @@ void simButtons(App& app, bool compact) {
             bool hov = ImGui::IsItemHovered();
             if (bs[i].on) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw2 - 2, a.y + bh - 5), col32(bs[i].col, 0.18f), bh);
             else if (hov) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw2 - 2, a.y + bh - 5), IM_COL32(255, 255, 255, 18), bh);
-            ImVec4 tc = bs[i].on ? bs[i].col : hov ? ImVec4(1, 1, 1, 1) : ImVec4(0.72f, 0.75f, 0.82f, 1);
+            ImVec4 tc = bs[i].on ? bs[i].col : hov ? ImVec4(1, 1, 1, 1) : ImVec4(0.76f, 0.76f, 0.76f, 1);
             drawIcon(dl, ImVec2(a.x + bw2 * 0.5f, a.y + bh * 0.5f), bs[i].ic, col32(tc));
             if (hov) ImGui::SetTooltip("%s", bs[i].tip);
             if (pressed) {
@@ -1612,7 +1631,7 @@ void hardwarePage(App& app) {
         if (L.connected()) {
             ImGui::TextDisabled("%.0f lines / s", L.linesPerSecond());
             for (const std::string& line : L.recentLines()) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.66f, 0.74f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.64f, 0.64f, 0.64f, 1.0f));
                 ImGui::TextUnformatted(line.size() > 70 ? (line.substr(0, 70) + "...").c_str() : line.c_str());
                 ImGui::PopStyleColor();
             }
@@ -1624,7 +1643,7 @@ void hardwarePage(App& app) {
     sectionLabel(title);
     if (L.channels.empty()) {
         ImGui::TextWrapped("No data yet. Print one line per reading from your board, for example:");
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.66f, 0.74f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.64f, 0.64f, 0.64f, 1.0f));
         ImGui::TextUnformatted("  Serial.printf(\"pot1:%d,pot2:%d\\n\", a, b);");
         ImGui::TextUnformatted("  Serial.println(String(a) + \" \" + b);");
         ImGui::PopStyleColor();
@@ -1648,7 +1667,7 @@ void hardwarePage(App& app) {
         char ov[48];
         if (c.seen) snprintf(ov, sizeof(ov), "%g", c.value);
         else snprintf(ov, sizeof(ov), "no data");
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, c.seen ? kAccent : ImVec4(0.3f, 0.32f, 0.36f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, c.seen ? kAccent : ImVec4(0.32f, 0.32f, 0.32f, 1.0f));
         ImGui::ProgressBar(c.seen ? frac : 0.0f, ImVec2(avail * 0.62f - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x * 2, 0), ov);
         ImGui::PopStyleColor();
         if (ImGui::IsItemHovered() && c.seen) ImGui::SetTooltip("Seen since connecting: %g .. %g", c.lo, c.hi);
@@ -1773,7 +1792,7 @@ void hardwarePage(App& app) {
         L.mappings.erase(L.mappings.begin() + removeMapping);
         L.markDirty();
     }
-    if (ImGui::Button((icon(ic::Add) + "  Add mapping").c_str(), ImVec2(-FLT_MIN, 0))) {
+    if (ImGui::Button(std::string("+  Add mapping").c_str(), ImVec2(-FLT_MIN, 0))) {
         hw::Mapping m;
         for (const hw::Channel& c : L.channels) {  // first channel not mapped yet
             bool used = false;
@@ -1864,7 +1883,7 @@ void trainingPage(App& app) {
     if (!tr.statusText().empty()) {
         ImVec4 col = tr.state() == train::State::Failed ? ImVec4(1, 0.45f, 0.4f, 1)
                      : busy                           ? ImVec4(0.4f, 0.9f, 0.55f, 1)
-                                                      : ImVec4(0.75f, 0.78f, 0.85f, 1);
+                                                      : ImVec4(0.78f, 0.78f, 0.78f, 1);
         ImGui::PushStyleColor(ImGuiCol_Text, col);
         ImGui::TextWrapped("%s", tr.statusText().c_str());
         ImGui::PopStyleColor();
@@ -1994,7 +2013,7 @@ void trainingPage(App& app) {
             snprintf(badge, sizeof(badge), "it %d", r.latestIt);
             float bw = ImGui::CalcTextSize(badge).x;
             ImGui::SameLine(ImGui::GetContentRegionMax().x - bw);
-            ImGui::TextColored(r.policy.empty() ? ImVec4(0.55f, 0.58f, 0.66f, 1) : ImVec4(0.62f, 0.76f, 1.0f, 1.0f), "%s", badge);
+            ImGui::TextColored(r.policy.empty() ? ImVec4(0.58f, 0.58f, 0.58f, 1) : ImVec4(0.95f, 0.95f, 0.95f, 1.0f), "%s", badge);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip(r.policy.empty() ? "Latest checkpoint (not exported for the engine yet)" : "Latest checkpoint (ready to drive)");
         }
         float sp = ImGui::GetStyle().ItemSpacing.x;
@@ -2103,7 +2122,7 @@ void propertiesPanel(App& app) {
     // ---- vertical icon rail
     float tabW = ImGui::GetFontSize() * 2.9f;
     float rounding = ImGui::GetStyle().WindowRounding;
-    wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + ws.y), ImGui::GetColorU32(ImVec4(0.050f, 0.054f, 0.066f, 1.0f)), rounding,
+    wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + ws.y), ImGui::GetColorU32(ImVec4(0.060f, 0.060f, 0.060f, 1.0f)), rounding,
                        ImDrawFlags_RoundCornersLeft);
     ImGui::BeginChild("##tabs", ImVec2(tabW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
     ImGui::Dummy(ImVec2(0, 8));
@@ -2127,7 +2146,7 @@ void propertiesPanel(App& app) {
         } else if (hov) {
             dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 14), 9.0f);
         }
-        ImVec4 tc = active ? ImVec4(0.62f, 0.76f, 1.0f, 1.0f) : hov ? ImVec4(0.9f, 0.92f, 0.96f, 1) : ImVec4(0.55f, 0.58f, 0.66f, 1);
+        ImVec4 tc = active ? ImVec4(0.95f, 0.95f, 0.95f, 1.0f) : hov ? ImVec4(0.93f, 0.93f, 0.93f, 1) : ImVec4(0.58f, 0.58f, 0.58f, 1);
         drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), kCategories[i].icon, col32(tc), ImGui::GetFontSize() * 1.15f);
         if (hov) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 5));
@@ -2147,7 +2166,7 @@ void propertiesPanel(App& app) {
         float th = ImGui::GetTextLineHeight();
         ImVec2 ip = ImGui::GetCursorScreenPos();
         drawIcon(ImGui::GetWindowDrawList(), ImVec2(ip.x + th * 0.5f, ip.y + th * 0.5f), kCategories[g_category].icon,
-                 col32(ImVec4(0.62f, 0.76f, 1.0f, 1.0f)), th * 0.95f);
+                 col32(ImVec4(0.95f, 0.95f, 0.95f, 1.0f)), th * 0.95f);
         ImGui::Dummy(ImVec2(th, th));
         ImGui::SameLine(0, 10);
         ImGui::TextUnformatted(kCategories[g_category].name);
@@ -2280,13 +2299,13 @@ void init(App& app) {
     float xs = 1.0f, ys = 1.0f;
     glfwGetWindowContentScale(app.window, &xs, &ys);
     float scale = std::max(1.0f, xs);
-    auto addIcons = [&]() {  // Lucide icons (project assets), merged into the previous font
-        static const ImWchar range[] = {0xE000, 0xE7FF, 0};
+    auto addIcons = [&]() {  // Phosphor Fill icons (project assets), merged into the previous font
+        static const ImWchar range[] = {0xE000, 0xEFFF, 0};
         ImFontConfig iconCfg;
         iconCfg.MergeMode = true;
         iconCfg.GlyphOffset = ImVec2(0, 2.5f);  // (icons next to text: their middle on the text's middle)
         iconCfg.GlyphRanges = range;
-        std::string paths[] = {std::string(BRT_PROJECT_ROOT) + "/assets/fonts/lucide/lucide.ttf", "assets/fonts/lucide/lucide.ttf"};
+        std::string paths[] = {std::string(BRT_PROJECT_ROOT) + "/assets/fonts/phosphor/Phosphor-Fill.ttf", "assets/fonts/phosphor/Phosphor-Fill.ttf"};
         for (const std::string& f : paths)
             if (std::filesystem::exists(f) && io.Fonts->AddFontFromFileTTF(f.c_str(), 17.0f, &iconCfg)) break;
     };
