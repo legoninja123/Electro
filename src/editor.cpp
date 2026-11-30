@@ -152,6 +152,7 @@ void tick(App& a) {
     if (e.undo.size() > e.maxSteps) e.undo.erase(e.undo.begin());
     e.redo.clear();
     e.last = std::move(cur);
+    e.version++;
 }
 
 bool undo(App& a) {
@@ -169,6 +170,7 @@ bool undo(App& a) {
     e.redo.push_back(std::move(cur));
     restore(a, target);
     a.toast("Undo: " + label);
+    e.version++;
     return true;
 }
 
@@ -187,6 +189,7 @@ bool redo(App& a) {
     e.undo.push_back(std::move(cur));
     restore(a, target);
     a.toast("Redo: " + label);
+    e.version++;
     return true;
 }
 

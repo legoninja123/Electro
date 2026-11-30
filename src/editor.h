@@ -31,6 +31,7 @@ struct State {
     bool haveLast = false;
     int settle = 0;  // frames to adopt the scene as it is (after undo / redo, after the simulation)
     size_t maxSteps = 200;
+    uint64_t version = 0;  // counts recorded edits, undos and redos (unsaved-changes check)
 
     // ---- selection: App::selectedBody / selectedRobot is the primary (active) item; these hold every selected one
     // (the primary included). Code that sets the primary directly selects just that.

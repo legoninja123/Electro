@@ -683,9 +683,23 @@ scene bounds.
   ImGui storage); the page frame calls `endCard()` after the page. A collapsed card's widgets still run, clipped
   (zero clip rect, `DC.CursorMaxPos` restored), so page code never needs to know. Collapsible parts inside a card:
   `subHeader()` (quiet tint, not the accent). Rows: `ui::row` label column (40%) + control.
-- Theme (UE5-like): neutral greys only. Panel 0.082 (#151515) < card 0.118 (#1E1E1E, header #262626) with dark
-  outlines; input fields darker (#0F0F0F) with a dark border; buttons #333; text 0.86; one accent #0070E0 for
-  selection, toggles and sliders. Radii 2-4 px.
+- Theme (Blender's default dark theme, 2026-11-29): editors #303030 with panels #3D3D3D (header the same grey),
+  widgets / buttons #545454 (hover #656565), top bar and menus #181818, Outliner #282828 with selected rows
+  #334D80, text #E6E6E6, one accent #4772B3 (slider fills, check boxes, menu highlight, the active tool), dark
+  3 px gaps between docked panels, radii 4 px. Property labels are right-aligned against their field;
+  `ui::Checkbox` is Blender's square check box with the label after it.
+- Frame layout (`build()`): `topBar` (logo, File / Edit / Add / Simulation / Render / View / Help menus, workspace
+  tabs Layout / Rendering / Robots / Training / Hardware that open the matching page, scene name with an
+  unsaved-changes star, Blender link), dock space, `statusBar` (hints, object / robot / selection counts),
+  panels, then over the viewport `viewportHeader` (View / Select / Add menus, Global / Local orientation,
+  snapping magnet + options, playback, fps) and `viewportToolbar` (Select / Move / Rotate, Blender's tool shelf).
+- Scene files (`.electro`, the `PhysicsWorld::save` text format): File > New / Open / Open Recent / Revert / Save /
+  Save As, Import (robot, merge another scene), Export (MuJoCo model XML, screenshots). Ctrl+N / Ctrl+O / Ctrl+S /
+  Ctrl+Shift+S arrive as `App::fileRequest` (the key callback) and run in the frame (`fileRequests`). Unsaved =
+  `editor.version != App::sceneSavedVersion`; New / Open ask "Save changes?" (`unsavedModal`) and clear the undo
+  history. Recent files and the open scene's path: `%APPDATA%\Electroecent.txt`; the window title shows the
+  scene name. Test: `--robot <go2> --phys-script scenefile` (`SCENEFILE PASSED`); `--phys-script menu` opens a
+  top-bar menu for UI captures (`BRT_MENU_X`).
 - Icons: Phosphor, Fill weight (assets/fonts/phosphor: Phosphor-Fill.ttf from @phosphor-icons/web 2.1.2, MIT
   LICENSE, style.css = name -> code point), merged into the text fonts for 0xE000-0xEFFF, chosen to resemble UE5's
   solid editor icons (Epic's own icons are licensed for Unreal only). Named in `ic::` (gui.cpp). `drawIcon()`

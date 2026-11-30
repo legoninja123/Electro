@@ -396,6 +396,7 @@ static void keyCallback(GLFWwindow* w, int key, int, int action, int mods) {
     }
     if (key == GLFW_KEY_SPACE && ctrl) { a.showUi = !a.showUi; return; }
     if (key == GLFW_KEY_F11) { toggleFullscreen(a); return; }
+    if (a.fullscreenRequest) a.fullscreenRequest = false;
     if (key == GLFW_KEY_F12) { a.screenshotRequest = shift ? 2 : 1; return; }
     if (gui::wantKeyboard()) return;
     if (physapp::handleKey(a, key, mods)) return;
@@ -648,6 +649,10 @@ int main(int argc, char** argv) {
                 app.hardware.clearDirty();
                 hwSaveAt = 0.0;
             }
+        }
+        if (app.fullscreenRequest) {  // (View > Fullscreen)
+            app.fullscreenRequest = false;
+            toggleFullscreen(app);
         }
         physapp::update(app, dt);
         gui::build(app);
@@ -1086,6 +1091,56 @@ int main(int argc, char** argv) {
                     fflush(stdout);
                     gui::setTestInput(nullptr);
                 }
+            }
+            // "menu": opens a top-bar menu for a UI capture (BRT_MENU_X / BRT_MENU_Y: where to click, default File).
+            // "scenefile": a scene saved and opened again keeps names, groups, hidden flags, robots and their poses.
+            if (app.opt.physScript == "scenefile") {
+                static bool done = false;
+                PhysicsWorld& w = app.physics;
+                if (!done && !w.robots().empty() && w.robotInfo(w.robots().front().id)) {
+                    done = true;
+                    uint32_t a = w.add(ShapeType::Sphere, glm::vec3(1, 2, 0.5f)), b = w.add(ShapeType::Box, glm::vec3(-1, 0, 0.5f));
+                    w.find(a)->name = "Ball";
+                    w.find(a)->folder = "Props";
+                    w.find(b)->hidden = true;
+                    RobotDesc* r = w.findRobot(w.robots().front().id);
+                    r->name = "Dog";
+                    r->folder = "Props";
+                    r->initPose["FL_thigh_joint"] = 1.1f;
+                    std::string path = (std::filesystem::temp_directory_path() / "electro_test.electro").string();
+                    std::vector<PhysicsObject> o0;
+                    std::vector<RobotDesc> r0;
+                    w.editorState(o0, r0);
+                    bool saved = w.save(path);
+                    w.restoreEditorState({}, {});
+                    bool loaded = w.load(path);
+                    std::vector<PhysicsObject> o1;
+                    std::vector<RobotDesc> r1;
+                    w.editorState(o1, r1);
+                    bool ok = saved && loaded && o1.size() == 2 && r1.size() == 1;
+                    if (ok) {
+                        ok &= o1[0].name == "Ball" && o1[0].folder == "Props" && !o1[0].hidden && o1[1].hidden;
+                        ok &= r1[0].name == "Dog" && r1[0].folder == "Props" && std::fabs(r1[0].initPose["FL_thigh_joint"] - 1.1f) < 1e-5f;
+                        ok &= glm::length(o1[0].position - o0[0].position) < 1e-5f;
+                    }
+                    printf("SCENEFILE %s (%zu objects, %zu robots)%c", ok ? "PASSED" : "FAILED", o1.size(), r1.size(), 10);
+                    fflush(stdout);
+                    std::filesystem::remove(path);
+                }
+            }
+            static bool menuArmed = false;
+            if (app.opt.physScript == "menu" && frameIndex >= 30 && !menuArmed) {
+                menuArmed = true;
+                float mx = std::getenv("BRT_MENU_X") ? (float)atof(std::getenv("BRT_MENU_X")) : 57.0f;
+                float my = std::getenv("BRT_MENU_Y") ? (float)atof(std::getenv("BRT_MENU_Y")) : 14.0f;
+                static int step = 0;
+                gui::setTestInput([mx, my] {
+                    ImGuiIO& io = ImGui::GetIO();
+                    io.AddMousePosEvent(mx, my);
+                    if (step == 1) io.AddMouseButtonEvent(0, true);
+                    if (step == 2) io.AddMouseButtonEvent(0, false);
+                    step++;
+                });
             }
             // "editor": undo / redo, multi-selection group moves, snapping, copy / paste, hide (stages a few frames
             // apart, so the history records each edit like it would after a mouse release).

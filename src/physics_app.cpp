@@ -618,6 +618,9 @@ bool handleKey(App& a, int key, int mods) {
                 return true;
             case GLFW_KEY_Y: editor::redo(a); return true;
             case GLFW_KEY_C: editor::copySelection(a); return true;
+            case GLFW_KEY_N: a.fileRequest = 1; return true;
+            case GLFW_KEY_O: a.fileRequest = 2; return true;
+            case GLFW_KEY_S: a.fileRequest = shift ? 4 : 3; return true;
             case GLFW_KEY_G:
                 if (shift) editor::moveToFolder(a, "");
                 else if (editor::selectionCount(a)) a.toast("Grouped into " + editor::groupSelection(a));

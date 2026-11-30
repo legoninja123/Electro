@@ -35,7 +35,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up) with tint and lens dirt, histogram auto exposure (eye adaptation), depth of field (half-res bokeh gather, Blender camera DOF sync or auto focus), camera motion blur, halo-free sharpening, dither |
 | Color | AgX (+ Blender looks), Filmic, Standard, Khronos PBR Neutral; synced from Blender's color management; white balance, contrast, saturation, lift/gamma/gain, vignette, chromatic aberration, film grain |
 | Viewport | Blender navigation (MMB orbit, Shift pan, Ctrl/wheel zoom, numpad views, auto perspective, smooth view, walk mode), clickable axis gizmo |
-| UI | UE5-style dark editor: dockable panels (Outliner, Properties with icon tabs, any page popped out into its own panel, Training Curves), undo / redo, multi-selection, copy / paste, hide, grid snapping; Low/Medium/High/Epic presets, settings saved in `%APPDATA%\Electro`, PNG screenshots, toasts, frame-time graph, per-pass GPU timings, debug views |
+| UI | Blender-style dark editor (Blender's default theme, top bar with File / Edit / Add / Simulation / Render / View / Help and workspace tabs, viewport header and tool shelf), scene files (.electro: new, open, recent, save, import, export MuJoCo XML), dockable panels (Outliner, Properties with icon tabs, any page popped out into its own panel, Training Curves), undo / redo, multi-selection, copy / paste, hide, grid snapping; Low/Medium/High/Epic presets, settings saved in `%APPDATA%\Electro`, PNG screenshots, toasts, frame-time graph, per-pass GPU timings, debug views |
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
 Roadmap: cluster hierarchy (BVH) traversal,
@@ -88,6 +88,7 @@ Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--n
 | Home, Numpad . | Frame all |
 | Shift + ` | Walk mode (WASD, Q/E, Shift, wheel = speed; LMB confirm, RMB/Esc cancel) |
 | N | Properties panel |
+| Ctrl + N / O / S, Ctrl + Shift + S | New / open / save scene, save as |
 | Ctrl + Z / Ctrl + Y | Undo / redo (edits, moves, imports, deletions) |
 | Ctrl + C / X / V, Ctrl + D | Copy / cut / paste, duplicate |
 | Shift + click, Ctrl + A, Esc | Add to the selection, select all, select nothing |

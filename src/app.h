@@ -146,6 +146,11 @@ struct App {
     bool showProperties = true;
     bool showOutliner = true;
     bool resetLayout = false;  // View > Reset layout: dock the panels back where they start
+    // Scene files (.electro: objects, robots, world settings). Dirty = edits since the last save / open.
+    std::string scenePath;
+    uint64_t sceneSavedVersion = 0;
+    int fileRequest = 0;            // shortcuts -> the GUI: 1 new, 2 open, 3 save, 4 save as
+    bool fullscreenRequest = false;
     bool showStats = true;
     bool showGizmo = true;
     bool showHelp = false;
