@@ -514,8 +514,20 @@ Caches that depend on scene changes:
     - Tools: **Training**, **Hardware**.
   - Removed as duplicates: play buttons (viewport header, timeline), the Add card (Add menu), object / robot lists
     (Outliner), robot import buttons and examples (File > Import, Add > Robot from file / Robot examples), the
-    settings save / reset card (Edit > Preferences), camera view buttons (View menu), the test-scene card, and the
+    settings save / reset card (Preferences > System), camera view buttons (View menu), the test-scene card, and the
     top bar's Blender status while Blender is not connected.
+  - **Preferences** (Edit > Preferences..., Ctrl+,; `preferencesWindow`, like Blender's Preferences window): a section
+    list on the left, cards on the right. Interface (resolution scale on top of Windows' display scale, viewport
+    overlays), Themes (Blender Dark / Midnight / Graphite: `applyTheme` rebuilds the style from scratch from the
+    preset's greys; accent presets and a custom colour: `kAccent` and the theme colours are mutable globals,
+    `accentHover()` derives the hover tint), Navigation (orbit and zoom speed, invert wheel, auto perspective,
+    3-button mouse and numpad emulation: these were never saved before), Robots (ROS package folders; the robot
+    cache: size, open, clear), File Paths (screenshots folder, user data, cache, examples, app and Python folders;
+    Browse / Open), System (GPU, Vulkan, driver, physics engine, threads; reset render settings / preferences).
+    Saved by themselves to `%APPDATA%\Electro\preferences.ini` when a value changes (not mid-drag); automated runs
+    (`--capture`) neither read nor write it. Screenshots now go to Preferences' folder (default
+    `<Pictures>\Electro`, `Electro_<date>.png`) instead of the working folder. Captures: `BRT_PREFS=<section 0-5>`
+    opens it, `BRT_THEME=<0-2>` picks a theme.
   - **Outliner** (`outlinerWindow`): groups (folders) first, then loose objects and robots (robots open to
     their joints; clicking a joint plots it on the Robots page). Search, group button (Ctrl+G), add menu, eye
     (hide), inline rename (double-click or F2), click / Ctrl+click / Shift+click range selection, drag rows onto
@@ -781,6 +793,21 @@ Caches that depend on scene changes:
   - Left: xacro files whose arguments have no usable default (UR's `ur_type` = ur5x, which has no config; Kortex's
     `dof` = "") need the import to ask for arguments (roadmap step 6); TurtleBot3's URDF carries literal
     `${namespace}` in its link names (a template its ROS launch file fills in).
+- **Robots load in the background (2026-11-30):** the UI's imports (`physapp::importRobotAsync`) and File > Open /
+  Revert (`openSceneFileAsync`) run `urdf::prepare` for the robot files (xacro, COLLADA, collision split: the slow
+  part, cached) on a worker thread first (`afterRobotFilesReady`, batches one at a time in order, polled in
+  `physapp::update`), then add the robot / open the scene on the main thread from the cache. Before, the first
+  load of a URDF froze the window for its whole preparation. `urdf::progress()` (robot, stage, done / total, set by
+  `prepare`) feeds a card at the top of the viewport (`loadingCard`: stage, count, bar, seconds, queued batches).
+  Tests keep the synchronous `importRobot` / `gui::openSceneFile`.
+- **Robot cache cleanup:** `urdf::cleanCache(30 days, 2 GB)` runs at start on a worker thread (not in automated runs):
+  entries are touched when reused (collision pieces, expanded xacro, converted COLLADA), so it removes what was not
+  used for 30 days, then the oldest while over 2 GB. A cached collision entry whose piece files are not all there is
+  recomputed. `prepare` deletes older prepared copies of the same robot right away (hour-old `<stem>_<tag>.urdf`).
+  Preferences > Robots shows the size and clears it. `BRT_ROBOT_CACHE=<folder>` points the cache elsewhere (tests).
+  Test: `BRT_ROBOT_CACHE=<empty temp> BRT_TEST_ROBOT=<urdf> --no-test-scene --phys-script asyncload` (`ASYNCLOAD
+  PASSED`: Braccio at "Detailed", 58 frames drawn while it prepared, slowest 58 ms; the progress showed the split;
+  a 40-day-old entry removed, the rest kept; a deleted piece recomputed; Clear empties the cache).
 - **Optimized collision shapes for imported robots (2026-11-29, `convex_decomp.*`):** `urdf::prepare` splits every
   STL / OBJ collision mesh (the file's own, or the copies made from visuals) into convex pieces that follow the part's
   shape, then writes one `<collision>` per piece (same origin and scale). Algorithm (V-HACD-like, our own code): solid

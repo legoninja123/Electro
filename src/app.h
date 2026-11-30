@@ -141,6 +141,9 @@ struct App {
     float flyRamp = 0.0f;  // arrow-key flight: 0..1 while the keys are held (smooth start)
     bool emulate3Button = false;
     bool emulateNumpad = false;
+    float zoomSpeed = 1.0f;          // Preferences > Navigation
+    bool invertZoom = false;
+    std::string screenshotDir;       // Preferences > File Paths ("" = Pictures\Electro)
 
     // UI
     bool showUi = true;

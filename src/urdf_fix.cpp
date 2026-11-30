@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <future>
 #include <thread>
@@ -58,9 +59,25 @@ std::string quote(const std::string& s) { return "\"" + s + "\""; }
 
 fs::path cacheDir() {
     std::error_code ec;
-    fs::path c = fs::temp_directory_path(ec) / "blender_rt_urdf";
+    const char* env = std::getenv("BRT_ROBOT_CACHE");  // (tests: a throwaway cache)
+    fs::path c = env && env[0] ? fs::path(env) : fs::temp_directory_path(ec) / "blender_rt_urdf";
     fs::create_directories(c, ec);
     return c;
+}
+
+// Marks a cache file as used now (cleanCache removes what was not used for a while).
+void touch(const fs::path& p) {
+    std::error_code ec;
+    fs::last_write_time(p, fs::file_time_type::clock::now(), ec);
+}
+
+// ---- progress of prepare()
+std::mutex g_progMx;
+Progress g_prog;
+void setProgress(const std::string& robot, const std::string& stage, int done = 0, int total = 0) {
+    std::lock_guard<std::mutex> lk(g_progMx);
+    if (!robot.empty()) g_prog.robot = robot;
+    g_prog.stage = stage, g_prog.done = done, g_prog.total = total;
 }
 
 // A tag for cached results: the file's path, size and time stamp.
@@ -326,6 +343,8 @@ std::map<std::string, Converted> convertDae(const std::vector<std::string>& file
             c.parts.emplace_back(o.first, rgba);
             p = re == std::string::npos ? o.second : re;
         }
+        if (!c.all.empty()) touch(c.all);
+        for (const auto& part : c.parts) touch(part.first);
         res[fs::path(dae.first).lexically_normal().generic_string()] = c;
     }
     return res;
@@ -334,6 +353,51 @@ std::map<std::string, Converted> convertDae(const std::vector<std::string>& file
 }  // namespace
 
 bool isUrdf(const std::string& path) { return endsWith(lower(path), ".urdf"); }
+
+Progress progress() {
+    std::lock_guard<std::mutex> lk(g_progMx);
+    return g_prog;
+}
+
+std::string cacheFolder() { return cacheDir().string(); }
+
+uint64_t cacheBytes(int* files) {
+    std::error_code ec;
+    uint64_t total = 0;
+    int n = 0;
+    for (auto it = fs::recursive_directory_iterator(cacheDir(), ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec)) total += it->file_size(ec), n++;
+    if (files) *files = n;
+    return total;
+}
+
+uint64_t cleanCache(int maxAgeDays, uint64_t maxBytes) {
+    std::error_code ec;
+    struct Entry {
+        fs::path p;
+        fs::file_time_type t;
+        uint64_t size;
+    };
+    std::vector<Entry> all;
+    for (auto it = fs::recursive_directory_iterator(cacheDir(), ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec)) all.push_back({it->path(), it->last_write_time(ec), it->file_size(ec)});
+    std::sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) { return a.t < b.t; });  // oldest first
+    uint64_t total = 0, freed = 0;
+    for (const Entry& e : all) total += e.size;
+    auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24 * std::max(maxAgeDays, 1));
+    for (const Entry& e : all) {
+        if (e.t >= cutoff && total <= maxBytes) break;
+        if (fs::remove(e.p, ec)) total -= e.size, freed += e.size;
+    }
+    return freed;
+}
+
+uint64_t clearCache() {
+    uint64_t before = cacheBytes();
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(cacheDir(), ec)) fs::remove_all(e.path(), ec);
+    return before - std::min(before, cacheBytes());
+}
 bool isXacro(const std::string& path) { return endsWith(lower(path), ".xacro"); }
 
 std::atomic<int> g_collisionDetail{2};
@@ -486,7 +550,9 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
         char argTag[16];
         snprintf(argTag, sizeof(argTag), "%08zx", std::hash<std::string>{}(xargs) & 0xffffffffu);
         fs::path expanded = cacheDir() / (stem + "_" + fileTag(path) + "_" + argTag + "_xacro.urdf");
-        if (!fs::exists(expanded)) {
+        if (fs::exists(expanded)) touch(expanded);
+        else {
+            setProgress(fs::path(path).filename().string(), "Expanding xacro");
             // $(find <pkg>): the script looks above the file itself; packages it cannot find there are looked up here
             // (the full search) and passed to it, then it runs again
             fs::path log = cacheDir() / "xacro.log";
@@ -591,6 +657,7 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
         p = b;
     }
     std::string daeErr;
+    if (!daes.empty()) setProgress(fs::path(path).filename().string(), "Converting COLLADA meshes", 0, (int)daes.size());
     std::map<std::string, Converted> conv = convertDae(daes, daeErr);
     auto convOf = [&](const std::string& file) -> const Converted* {
         auto it = conv.find(fs::path(file).lexically_normal().generic_string());
@@ -696,12 +763,17 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
         cdecomp::Params prm = cdecomp::preset(detail);
         std::string dir = (cacheDir() / "collision").string();
         size_t threads = std::max(1u, std::thread::hardware_concurrency());
+        std::atomic<int> doneMeshes{0};
+        std::string robotName = fs::path(path).filename().string();
+        if (!files.empty()) setProgress(robotName, "Splitting collision meshes", 0, (int)files.size());
         for (size_t i = 0; i < files.size(); i += threads) {
             std::vector<std::future<std::vector<std::string>>> jobs;
             for (size_t k = i; k < std::min(files.size(), i + threads); k++)
                 jobs.push_back(std::async(std::launch::async, [&, k] {
                     std::string e;
-                    return cdecomp::decomposeFile(files[k], prm, dir, e);
+                    auto r = cdecomp::decomposeFile(files[k], prm, dir, e);
+                    setProgress("", "Splitting collision meshes", ++doneMeshes, (int)files.size());
+                    return r;
                 }));
             for (size_t k = i; k < std::min(files.size(), i + threads); k++) pieces[files[k]] = jobs[k - i].get();
         }
@@ -752,6 +824,17 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
     if (addedCollisions) warnings += std::to_string(addedCollisions) + " collision shape(s) made from the visuals. ";
 
     fs::path outPath = cacheDir() / (stem + "_" + fileTag(path) + ".urdf");
+    {  // earlier prepared copies of a file of this name (an older version of it): stale (an hour old: not in use)
+        std::error_code ec;
+        auto hourAgo = fs::file_time_type::clock::now() - std::chrono::hours(1);
+        for (const auto& e : fs::directory_iterator(cacheDir(), ec)) {
+            std::string n = e.path().filename().string();
+            bool same = n.size() == stem.size() + 14 && n.rfind(stem + "_", 0) == 0 && endsWith(n, ".urdf") &&
+                        n.find("_xacro") == std::string::npos;
+            if (same && e.path() != outPath && e.last_write_time(ec) < hourAgo) fs::remove(e.path(), ec);
+        }
+    }
+    setProgress("", "", 0, 0);
     std::ofstream o(outPath, std::ios::binary);
     if (!o) {
         err = "cannot write " + outPath.string();

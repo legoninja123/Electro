@@ -15,6 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <deque>
+#include <future>
 #include <unordered_set>
 
 namespace physapp {
@@ -430,7 +433,8 @@ void addStack(App& a, int rows) {
     a.selectedBody = last;
 }
 
-uint32_t importRobot(App& a, const std::string& path) {
+// Where a new robot goes, and the ROS packages it needs that cannot be found (asked for once, remembered).
+static glm::vec3 robotPlacement(App& a, const std::string& path) {
     PhysicsWorld& w = a.physics;
     // On the floor where the view centre points (the file's own origin height is kept above it).
     glm::vec3 pos = a.camera.pivot;
@@ -448,7 +452,7 @@ uint32_t importRobot(App& a, const std::string& path) {
     if (w.raycast(o, d, 500.0f, h) && h.distance < 80.0f && !h.robotId) pos = h.point;
     if (useCursor) pos = a.cursor3d;
     // ROS robots: packages the file names that cannot be found are asked for once (remembered); cancelled, the robot
-    // loads without those parts (the Robots page lists them, with Locate)
+    // loads without those parts (the Object tab lists them, with Locate)
     if ((urdf::isUrdf(path) || urdf::isXacro(path)) && a.opt.capture.empty() && a.opt.physScript.empty()) {
         for (const std::string& pkg : urdf::missingPackages(path)) {
             std::string folder = gui::pickFolder(a, "Where is the ROS package \"" + pkg + "\"? " +
@@ -460,6 +464,11 @@ uint32_t importRobot(App& a, const std::string& path) {
             a.toast(msg);
         }
     }
+    return pos;
+}
+
+static uint32_t addRobotAt(App& a, const std::string& path, const glm::vec3& pos) {
+    PhysicsWorld& w = a.physics;
     std::string err, warn;
     uint32_t id = w.addRobot(path, pos, &err, &warn);
     if (!id) {
@@ -472,6 +481,80 @@ uint32_t importRobot(App& a, const std::string& path) {
     a.toast("Loaded " + w.findRobot(id)->name + (warn.empty() ? "" : ". " + warn));
     if (!warn.empty()) printf("Robot %s: %s\n", path.c_str(), warn.c_str());
     return id;
+}
+
+uint32_t importRobot(App& a, const std::string& path) { return addRobotAt(a, path, robotPlacement(a, path)); }
+
+// ---- robot files prepared on a worker thread
+namespace {
+struct LoadJob {
+    std::vector<std::string> files;
+    std::string label;
+    std::function<void(App&)> then;
+    std::future<void> work;
+    std::chrono::steady_clock::time_point start;
+};
+std::deque<LoadJob> g_loads;
+
+bool needsPreparing(const std::string& f) { return urdf::isUrdf(f) || urdf::isXacro(f); }
+
+void pollLoads(App& a) {
+    while (!g_loads.empty()) {
+        LoadJob& j = g_loads.front();
+        if (!j.work.valid()) {  // start it (the collision detail of now)
+            urdf::setCollisionDetail(a.physics.settings.collisionDetail);
+            j.start = std::chrono::steady_clock::now();
+            std::vector<std::string> files = j.files;
+            j.work = std::async(std::launch::async, [files] {
+                for (const std::string& f : files) {
+                    std::string warn, err;
+                    urdf::prepare(f, warn, err);  // (errors are reported by the real load, from the cache)
+                }
+            });
+        }
+        if (j.work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        j.work.get();
+        std::function<void(App&)> then = std::move(j.then);
+        g_loads.pop_front();
+        then(a);
+    }
+}
+}  // namespace
+
+void afterRobotFilesReady(App& a, const std::vector<std::string>& files, const std::string& label, std::function<void(App&)> then) {
+    std::vector<std::string> todo;
+    for (const std::string& f : files)
+        if (needsPreparing(f)) todo.push_back(f);
+    if (todo.empty() && g_loads.empty()) {  // nothing slow to do (MJCF): now
+        then(a);
+        return;
+    }
+    LoadJob j;
+    j.files = todo;
+    j.label = label;
+    j.then = std::move(then);
+    g_loads.push_back(std::move(j));
+    pollLoads(a);
+}
+
+void importRobotAsync(App& a, const std::string& path) {
+    glm::vec3 pos = robotPlacement(a, path);  // (now: where you are looking, and the package questions)
+    afterRobotFilesReady(a, {path}, std::filesystem::path(path).filename().string(),
+                         [path, pos](App& app) { addRobotAt(app, path, pos); });
+}
+
+LoadStatus loadStatus() {
+    LoadStatus s;
+    if (g_loads.empty()) return s;
+    const LoadJob& j = g_loads.front();
+    s.active = true;
+    s.label = j.label;
+    s.queued = (int)g_loads.size() - 1;
+    if (j.work.valid()) s.seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - j.start).count();
+    urdf::Progress p = urdf::progress();
+    s.stage = p.stage.empty() ? "Reading the robot file" : p.stage;
+    s.done = p.done, s.total = p.total;
+    return s;
 }
 
 void deleteSelected(App& a) { editor::deleteSelection(a); }
@@ -491,6 +574,7 @@ void stepEnd(App& a) {
 }
 
 void update(App& a, float dt) {
+    pollLoads(a);     // (robots whose files are ready appear)
     editor::tick(a);  // (records an undo step when an edit has finished)
     PhysicsWorld& w = a.physics;
 

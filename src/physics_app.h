@@ -4,7 +4,9 @@
 
 #include <glm/glm.hpp>
 
+#include <functional>
 #include <string>
+#include <vector>
 
 struct App;
 
@@ -41,7 +43,21 @@ void addStack(App& app, int rows);  // demo: a pyramid of boxes in front of the 
 uint32_t addMeshingGear(App& app, int teeth);  // a gear in mesh with the selected one (selects it)
 void deleteSelected(App& app);
 // Loads an MJCF / URDF robot file onto the floor in front of the camera; returns its id (0 + toast on failure).
+// Prepares the file on this thread (a first load can take seconds): tests. The UI uses importRobotAsync.
 uint32_t importRobot(App& app, const std::string& path);
+// The same, with the slow part (xacro, COLLADA meshes, splitting collision meshes; cached) on a worker thread: the
+// robot appears when its file is ready, a progress card shows meanwhile (loadStatus).
+void importRobotAsync(App& app, const std::string& path);
+// Prepares robot files on a worker thread, then runs `then` on the main thread. Batches run one at a time, in order.
+void afterRobotFilesReady(App& app, const std::vector<std::string>& files, const std::string& label, std::function<void(App&)> then);
+struct LoadStatus {
+    bool active = false;
+    std::string label, stage;  // what is loading, what it does now
+    int done = 0, total = 0;   // items of the stage (total 0: no count)
+    float seconds = 0.0f;
+    int queued = 0;            // batches waiting after this one
+};
+LoadStatus loadStatus();
 void duplicateSelected(App& app);
 
 // Mouse ray through window coordinates (pixels). False when the window has no size.

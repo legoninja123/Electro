@@ -20,6 +20,22 @@ bool isUrdf(const std::string& path);   // .urdf (any case)
 bool isXacro(const std::string& path);  // a ROS xacro template: expanded with tools/xacro_expand.py (project .venv)
 // Returns the path of the fixed copy, or "" (err set). warnings: things dropped or guessed, for the user.
 std::string prepare(const std::string& path, std::string& warnings, std::string& err);
+// What prepare() is doing now, for a progress bar (any thread): the robot file's name, a stage ("Expanding xacro",
+// "Converting COLLADA meshes", "Splitting collision meshes") and done / total of its items (total 0: one step).
+struct Progress {
+    std::string robot, stage;
+    int done = 0, total = 0;
+};
+Progress progress();
+
+// ---- the robot cache (expanded xacro files, converted COLLADA meshes, collision pieces, prepared URDFs)
+std::string cacheFolder();
+uint64_t cacheBytes(int* files = nullptr);
+// Removes what was not used for maxAgeDays (entries are touched when reused), then the oldest entries while the
+// cache is over maxBytes. Returns the bytes freed. Electro runs it at start on a worker thread.
+uint64_t cleanCache(int maxAgeDays = 30, uint64_t maxBytes = 2ull << 30);
+uint64_t clearCache();  // everything (recomputed on the next robot load)
+
 // Collision meshes are split into optimized convex pieces (convex_decomp.h) at this detail: 0 off (MuJoCo takes one
 // hull of each mesh), 1 fast, 2 balanced (default), 3 detailed. Set by the physics world from its settings.
 void setCollisionDetail(int detail);

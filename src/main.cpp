@@ -493,7 +493,7 @@ static void updateInput(App& a, float dt) {
         float step = 40.0f * scroll;
         if (ctrl) a.camera.pan(step, 0.0f, vh);
         else if (shift) a.camera.pan(0.0f, step, vh);
-        else a.camera.zoom(scroll);
+        else a.camera.zoom(scroll * a.zoomSpeed * (a.invertZoom ? -1.0f : 1.0f));
     }
     a.camera.update(dt);
 }
@@ -609,6 +609,8 @@ int main(int argc, char** argv) {
     app.scene.init(&app.ctx, &app.textures);
     app.renderer.init(&app.ctx, &app.textures);
     gui::init(app);
+    // the robot cache: entries not used for 30 days go (on a worker thread; never in automated runs)
+    if (app.opt.capture.empty()) std::thread([] { urdf::cleanCache(); }).detach();
     app.bridge.start(app.opt.port);
 
     bool framedTestScene = false;
@@ -1191,6 +1193,80 @@ int main(int argc, char** argv) {
                 }
             }
             // "select": selects the first object (or else the first robot) for UI captures (with BRT_PAGE).
+            // "asyncload" (BRT_ROBOT_CACHE=<empty temp folder>, BRT_TEST_ROBOT=<urdf>): a robot imported from the UI is
+            // prepared on a worker thread (frames keep coming, the progress shows the collision split), then appears;
+            // the cache cleaner removes old entries and keeps fresh ones; a cached entry missing a piece file is
+            // recomputed; Clear empties the cache.
+            if (app.opt.physScript == "asyncload") {
+                static int stage = 0, fails = 0;
+                static uint64_t f0 = 0;
+                static double worstMs = 0.0, last = 0.0;
+                static bool sawSplit = false;
+                static std::string file;
+                PhysicsWorld& w = app.physics;
+                auto check = [&](const char* what, bool ok, const std::string& more = "") {
+                    printf("ASYNCLOAD %-48s %s %s%c", what, ok ? "ok" : "FAIL", more.c_str(), 10);
+                    fails += !ok;
+                };
+                namespace fs = std::filesystem;
+                double now = glfwGetTime();
+                if (stage == 0 && frameIndex > 30) {
+                    const char* t = std::getenv("BRT_TEST_ROBOT");
+                    file = t ? t : "";
+                    w.settings.collisionDetail = 3;
+                    physapp::importRobotAsync(app, file);
+                    check("import returns at once", w.robots().empty() && physapp::loadStatus().active);
+                    f0 = frameIndex, last = now, stage = 1;
+                } else if (stage == 1) {
+                    worstMs = std::max(worstMs, (now - last) * 1000.0);
+                    last = now;
+                    physapp::LoadStatus st = physapp::loadStatus();
+                    if (st.active && st.stage == "Splitting collision meshes" && st.total > 0) sawSplit = true;
+                    if (st.active && (frameIndex - f0) % 15 == 0)
+                        printf("ASYNCLOAD   %s: %s %d/%d (%.1f s)%c", st.label.c_str(), st.stage.c_str(), st.done, st.total, st.seconds, 10);
+                    if (!st.active && !w.robots().empty()) {
+                        char b[96];
+                        snprintf(b, sizeof(b), "(%llu frames while loading, slowest %.0f ms)", (unsigned long long)(frameIndex - f0), worstMs);
+                        check("robot appears when ready, frames keep coming", frameIndex - f0 > 3 && worstMs < 250.0, b);
+                        check("progress showed the collision split", sawSplit);
+                        stage = 2;
+                    } else if (frameIndex - f0 > 6000) {
+                        check("robot appears when ready", false, "(timeout)");
+                        stage = 9;
+                    }
+                } else if (stage == 2 && w.robotInfo(w.robots().front().id) && !w.compiling()) {
+                    int n = 0;
+                    uint64_t bytes = urdf::cacheBytes(&n);
+                    check("cache filled", n > 3, std::to_string(n) + " files");
+                    // an old, unused entry goes; fresh ones stay
+                    fs::path stale = fs::path(urdf::cacheFolder()) / "collision" / "old_part_0123456789abcdef.txt";
+                    { std::ofstream(stale) << 1; }
+                    std::error_code ec;
+                    fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(24 * 40), ec);
+                    uint64_t freed = urdf::cleanCache(30);
+                    int n2 = 0;
+                    urdf::cacheBytes(&n2);
+                    check("clean: 40-day-old entry removed, the rest kept", !fs::exists(stale) && n2 == n && freed > 0,
+                          std::to_string(n2) + " files");
+                    // a piece file lost: the entry is recomputed, the robot loads whole
+                    fs::path piece;
+                    for (const auto& e : fs::directory_iterator(fs::path(urdf::cacheFolder()) / "collision", ec))
+                        if (e.path().extension() == ".obj") piece = e.path();
+                    if (!piece.empty()) fs::remove(piece, ec);
+                    std::string warn, err;
+                    std::string out = urdf::prepare(file, warn, err);
+                    check("missing piece recomputed", !piece.empty() && fs::exists(piece) && !out.empty(), piece.filename().string());
+                    urdf::clearCache();
+                    int n3 = 0;
+                    check("clear empties the cache", urdf::cacheBytes(&n3) == 0 && n3 == 0, std::to_string(bytes) + " bytes before");
+                    stage = 9;
+                }
+                if (stage == 9) {
+                    printf("ASYNCLOAD %s (%d failed)%c", fails ? "FAILED" : "PASSED", fails, 10);
+                    fflush(stdout);
+                    stage = 10;
+                }
+            }
             if (app.opt.physScript == "select" && frameIndex == 20) {
                 PhysicsWorld& w = app.physics;
                 if (!w.objects().empty()) editor::select(app, w.objects().front().id, 0);
@@ -2071,11 +2147,13 @@ int main(int argc, char** argv) {
         }
         app.renderer.frameDt = dt;
         if (app.screenshotRequest) {
-            std::filesystem::create_directories("screenshots");
-            char name[128];
+            std::string dir = screenshotFolder(app);
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            char name[64];
             time_t now = time(nullptr);
-            strftime(name, sizeof(name), "screenshots/BlenderRT_%Y%m%d_%H%M%S.png", localtime(&now));
-            app.renderer.requestScreenshot(name, app.screenshotRequest == 2);
+            strftime(name, sizeof(name), "Electro_%Y%m%d_%H%M%S.png", localtime(&now));
+            app.renderer.requestScreenshot((std::filesystem::path(dir) / name).string(), app.screenshotRequest == 2);
             app.screenshotRequest = 0;
         }
         CameraInput cam = app.currentCamera();

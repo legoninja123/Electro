@@ -612,7 +612,18 @@ std::vector<std::string> decomposeFile(const std::string& meshPath, const Params
         std::lock_guard<std::mutex> g(lock);
         std::ifstream done(stem.string() + ".txt");
         int n = -1;
-        if (done >> n) return n > 1 ? listing(n) : std::vector<std::string>{};
+        if (done >> n) {
+            done.close();
+            std::vector<std::string> files = n > 1 ? listing(n) : std::vector<std::string>{};
+            bool complete = true;  // (the cache cleaner removes old files one by one: all pieces must be there)
+            for (const std::string& f : files) complete &= fs::exists(f, ec);
+            if (complete) {
+                auto now = fs::file_time_type::clock::now();  // used now: kept by the cache cleaner
+                fs::last_write_time(stem.string() + ".txt", now, ec);
+                for (const std::string& f : files) fs::last_write_time(f, now, ec);
+                return files;
+            }
+        }
     }
     // (computed outside the lock: parts decompose in parallel; two threads on the same file write the same result)
     std::vector<glm::vec3> V;

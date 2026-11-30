@@ -35,7 +35,8 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up) with tint and lens dirt, histogram auto exposure (eye adaptation), depth of field (half-res bokeh gather, Blender camera DOF sync or auto focus), camera motion blur, halo-free sharpening, dither |
 | Color | AgX (+ Blender looks), Filmic, Standard, Khronos PBR Neutral; synced from Blender's color management; white balance, contrast, saturation, lift/gamma/gain, vignette, chromatic aberration, film grain |
 | Viewport | Blender navigation (MMB orbit, Shift pan, Ctrl/wheel zoom, numpad views, auto perspective, smooth view, walk mode), clickable axis gizmo |
-| Collision shapes | Imported robots' parts are split into optimized convex pieces that follow their shape (built-in voxel-based convex decomposition, exact hulls, parallel, cached): accurate grasps and contacts, ~0.2 s for a whole arm |
+| Collision shapes | Imported robots' parts are split into optimized convex pieces that follow their shape (built-in voxel-based convex decomposition, exact hulls, parallel, cached): accurate grasps and contacts, ~0.2 s for a whole arm; prepared in the background with a progress card, cached, old cache entries cleaned |
+| Preferences | Interface scale, themes (Blender Dark, Midnight, Graphite) and accent colour, navigation, ROS package folders, robot cache, file paths, system info; saved automatically |
 | Collision settings | Per object, like Blender's rigid body panel: 20 collision collections (things collide only when they share one), friction, bounciness, contact stiffness, spin friction and rolling resistance; per robot: collections, stiffness and friction for all its parts |
 | Physics insight | Contact points and force arrows (newtons on robot contacts), plain-words physics warnings (overlaps, slipping grips, joints forced on limits, servos that can't reach, motors at full force, instability), per-joint load bars |
 | Sim-to-real | URDF effort / velocity limits, servo presets (SG90, MG996R, Braccio SR311 / SR431, Dynamixel...) with torque-speed curve, deadband, backlash and delay, your own presets in a library, sensor noise and delay for policies, one shared model for Electro and the trainer |
@@ -114,7 +115,8 @@ Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--n
 | Q / W / E | Select / Move / Rotate gizmo (toolbar magnet = grid snapping, Ctrl inverts) |
 | Ctrl + Space | Hide/show UI |
 | F11 | Fullscreen |
-| F12 / Shift + F12 | Screenshot to `screenshots/` (PNG) / including the UI |
+| F12 / Shift + F12 | Screenshot (PNG, to Pictures\Electro; Preferences > File Paths) / including the UI |
+| Ctrl + , | Preferences |
 
 Laptop options in the Camera tab: Emulate 3 button mouse (Alt + LMB), Emulate numpad (top-row digits).
 

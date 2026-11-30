@@ -76,6 +76,14 @@ std::string userFile(const char* name) {
     return p.string();
 }
 
+std::string screenshotFolder(const App& app) {
+    namespace fs = std::filesystem;
+    if (!app.screenshotDir.empty()) return app.screenshotDir;
+    const char* home = std::getenv("USERPROFILE");
+    fs::path p = home && home[0] ? fs::path(home) / "Pictures" / "Electro" : fs::absolute("screenshots");
+    return p.string();
+}
+
 std::string formatSetting(const SettingRef& s) {
     char buf[128];
     const float* p = (const float*)s.ptr;

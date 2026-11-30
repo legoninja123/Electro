@@ -20,6 +20,8 @@ void resetSettings(App& app);
 // Where Electro keeps a per-user file (settings.ini, ui.ini, physics.txt, hardware.json): %APPDATA%\Electro\<name>.
 // The first time, a file left by older builds in the working folder (blender_rt_<name>) is copied there.
 std::string userFile(const char* name);
+// Where F12 screenshots go: Preferences > File Paths, else <Pictures>\Electro (created on demand).
+std::string screenshotFolder(const App& app);
 
 enum QualityPreset { PRESET_LOW = 0, PRESET_MEDIUM = 1, PRESET_HIGH = 2, PRESET_EPIC = 3 };
 void applyQualityPreset(App& app, int preset);

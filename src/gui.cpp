@@ -26,6 +26,7 @@
 #include <map>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
 #include <cmath>
 #include <cstdio>
@@ -38,18 +39,47 @@
 namespace {
 
 VkFormat g_swapFormat = VK_FORMAT_UNDEFINED;
-const ImVec4 kAccent(0.278f, 0.447f, 0.702f, 1.00f);   // Blender's selection blue (#4772B3)
+// Theme colours (Preferences > Themes sets them; applyTheme pushes them into the ImGui style).
+ImVec4 kAccent(0.278f, 0.447f, 0.702f, 1.00f);   // Blender's selection blue (#4772B3)
 const ImVec4 kSection(0.56f, 0.56f, 0.56f, 1.00f);
-const ImVec4 kCardBg(0.239f, 0.239f, 0.239f, 1.00f);      // panels (#3D3D3D) on the editor background (#303030)
-const ImVec4 kCardHeader(0.239f, 0.239f, 0.239f, 1.00f);  // their header: the same grey, like Blender
-const ImVec4 kTopBar(0.094f, 0.094f, 0.094f, 1.00f);      // top bar (#181818)
-const ImVec4 kHeaderBg(0.188f, 0.188f, 0.188f, 1.00f);    // editor headers (#303030)
-const ImVec4 kOutlinerBg(0.157f, 0.157f, 0.157f, 1.00f);  // Outliner (#282828)
+ImVec4 kCardBg(0.239f, 0.239f, 0.239f, 1.00f);      // panels (#3D3D3D) on the editor background (#303030)
+ImVec4 kCardHeader(0.239f, 0.239f, 0.239f, 1.00f);  // their header: the same grey, like Blender
+ImVec4 kTopBar(0.094f, 0.094f, 0.094f, 1.00f);      // top bar (#181818)
+ImVec4 kHeaderBg(0.188f, 0.188f, 0.188f, 1.00f);    // editor headers (#303030)
+ImVec4 kOutlinerBg(0.157f, 0.157f, 0.157f, 1.00f);  // Outliner (#282828)
+int g_theme = 0;                 // 0 Blender Dark, 1 Midnight, 2 Graphite
+constexpr int kThemeCount = 3;
+float g_dpiScale = 1.0f;         // Windows' display scale (the interface scale multiplies it)
+ImVec4 accentHover() {           // the accent, a little lighter (hovered sliders, check boxes)
+    return ImVec4(std::min(kAccent.x * 1.12f + 0.04f, 1.0f), std::min(kAccent.y * 1.12f + 0.04f, 1.0f),
+                  std::min(kAccent.z * 1.12f + 0.04f, 1.0f), 1.0f);
+}
 
 // Blender's default dark theme (4.x): neutral greys, editors #303030 with lighter panels #3D3D3D, widgets #545454,
 // a dark top bar and menus, the selection blue #4772B3, light grey text, rounded widgets.
 void applyTheme(float scale) {
     ImGuiStyle& s = ImGui::GetStyle();
+    {  // (from scratch: it is applied again when the theme or the interface scale changes)
+        float fsb = s.FontSizeBase, fsd = s.FontScaleDpi;
+        s = ImGuiStyle();
+        s.FontSizeBase = fsb, s.FontScaleDpi = fsd;
+    }
+    struct Greys {
+        ImVec4 editor, panel, widget, widgetHover, top, outliner, tab;
+    };
+    auto grey = [](float v) { return ImVec4(v, v, v, 1.0f); };
+    const Greys themes[kThemeCount] = {
+        {grey(0.188f), grey(0.239f), grey(0.329f), grey(0.396f), grey(0.094f), grey(0.157f), grey(0.137f)},  // Blender Dark
+        {ImVec4(0.105f, 0.112f, 0.130f, 1), ImVec4(0.145f, 0.155f, 0.180f, 1), ImVec4(0.215f, 0.230f, 0.265f, 1),
+         ImVec4(0.270f, 0.290f, 0.330f, 1), ImVec4(0.060f, 0.064f, 0.078f, 1), ImVec4(0.085f, 0.090f, 0.105f, 1),
+         ImVec4(0.075f, 0.080f, 0.095f, 1)},                                                                  // Midnight
+        {grey(0.255f), grey(0.305f), grey(0.400f), grey(0.470f), grey(0.160f), grey(0.225f), grey(0.200f)},  // Graphite
+    };
+    const Greys& T = themes[std::clamp(g_theme, 0, kThemeCount - 1)];
+    kCardBg = kCardHeader = T.panel;
+    kTopBar = T.top;
+    kHeaderBg = T.editor;
+    kOutlinerBg = T.outliner;
     s.WindowRounding = 4.0f;
     s.ChildRounding = 4.0f;
     s.FrameRounding = 4.0f;
@@ -80,17 +110,17 @@ void applyTheme(float scale) {
     ImVec4* c = s.Colors;
     c[ImGuiCol_Text] = g(0.902f);              // #E6E6E6
     c[ImGuiCol_TextDisabled] = g(0.55f);
-    c[ImGuiCol_WindowBg] = g(0.188f);          // #303030 editor background
+    c[ImGuiCol_WindowBg] = T.editor;           // #303030 editor background
     c[ImGuiCol_ChildBg] = g(0.0f, 0.0f);
-    c[ImGuiCol_PopupBg] = g(0.094f, 0.98f);    // #181818 menus
+    c[ImGuiCol_PopupBg] = ImVec4(T.top.x, T.top.y, T.top.z, 0.98f);  // #181818 menus
     c[ImGuiCol_Border] = g(0.09f, 0.75f);      // widget / panel outlines
     c[ImGuiCol_BorderShadow] = g(0.0f, 0.0f);
-    c[ImGuiCol_FrameBg] = g(0.329f);           // #545454 widgets
-    c[ImGuiCol_FrameBgHovered] = g(0.396f);    // #656565
+    c[ImGuiCol_FrameBg] = T.widget;            // #545454 widgets
+    c[ImGuiCol_FrameBgHovered] = T.widgetHover;  // #656565
     c[ImGuiCol_FrameBgActive] = g(0.29f);
-    c[ImGuiCol_TitleBg] = g(0.114f);           // #1D1D1D
-    c[ImGuiCol_TitleBgActive] = g(0.114f);
-    c[ImGuiCol_TitleBgCollapsed] = g(0.114f);
+    c[ImGuiCol_TitleBg] = T.tab;               // #1D1D1D
+    c[ImGuiCol_TitleBgActive] = T.tab;
+    c[ImGuiCol_TitleBgCollapsed] = T.tab;
     c[ImGuiCol_MenuBarBg] = kTopBar;
     c[ImGuiCol_ScrollbarBg] = g(0.0f, 0.0f);
     c[ImGuiCol_ScrollbarGrab] = g(1.0f, 0.16f);
@@ -98,25 +128,25 @@ void applyTheme(float scale) {
     c[ImGuiCol_ScrollbarGrabActive] = g(1.0f, 0.34f);
     c[ImGuiCol_CheckMark] = g(1.0f);
     c[ImGuiCol_SliderGrab] = kAccent;
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.34f, 0.51f, 0.76f, 1.00f);
-    c[ImGuiCol_Button] = g(0.329f);            // #545454
-    c[ImGuiCol_ButtonHovered] = g(0.396f);
+    c[ImGuiCol_SliderGrabActive] = accentHover();
+    c[ImGuiCol_Button] = T.widget;             // #545454
+    c[ImGuiCol_ButtonHovered] = T.widgetHover;
     c[ImGuiCol_ButtonActive] = kAccent;
-    c[ImGuiCol_Header] = ImVec4(0.200f, 0.302f, 0.502f, 1.0f);         // #334D80 selected rows (Outliner)
+    c[ImGuiCol_Header] = ImVec4(kAccent.x * 0.72f, kAccent.y * 0.68f, kAccent.z * 0.72f, 1.0f);  // #334D80 selected rows
     c[ImGuiCol_HeaderHovered] = g(1.0f, 0.07f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.231f, 0.337f, 0.537f, 1.0f);   // #3B5689
+    c[ImGuiCol_HeaderActive] = ImVec4(kAccent.x * 0.83f, kAccent.y * 0.75f, kAccent.z * 0.77f, 1.0f);  // #3B5689
     c[ImGuiCol_Separator] = g(0.086f);         // #161616
     c[ImGuiCol_SeparatorHovered] = blue(0.8f);
     c[ImGuiCol_SeparatorActive] = kAccent;
     c[ImGuiCol_ResizeGrip] = g(0.0f, 0.0f);
     c[ImGuiCol_ResizeGripHovered] = blue(0.5f);
     c[ImGuiCol_ResizeGripActive] = kAccent;
-    c[ImGuiCol_Tab] = g(0.137f);               // editor tabs: dark, the open one the editor's grey
-    c[ImGuiCol_TabHovered] = g(0.24f);
-    c[ImGuiCol_TabSelected] = g(0.188f);
+    c[ImGuiCol_Tab] = T.tab;                   // editor tabs: dark, the open one the editor's grey
+    c[ImGuiCol_TabHovered] = T.panel;
+    c[ImGuiCol_TabSelected] = T.editor;
     c[ImGuiCol_TabSelectedOverline] = g(0.0f, 0.0f);
-    c[ImGuiCol_TabDimmed] = g(0.137f);
-    c[ImGuiCol_TabDimmedSelected] = g(0.188f);
+    c[ImGuiCol_TabDimmed] = T.tab;
+    c[ImGuiCol_TabDimmedSelected] = T.editor;
     c[ImGuiCol_TableHeaderBg] = g(0.16f);
     c[ImGuiCol_TableRowBgAlt] = g(1.0f, 0.02f);
     c[ImGuiCol_PlotLines] = kAccent;
@@ -344,7 +374,7 @@ bool filledSlider(const char* id, ImGuiDataType type, T* v, T lo, T hi, const ch
     float t = sliderFraction((float)*v, (float)lo, (float)hi, flags);
     if (t > 0.0f) {
         float x = a.x + (b.x - a.x) * t;
-        ImVec4 fill = act || hov ? ImVec4(0.34f, 0.51f, 0.76f, 1.0f) : kAccent;
+        ImVec4 fill = act || hov ? accentHover() : kAccent;
         dl->AddRectFilled(a, ImVec2(std::max(x, a.x + rr * 2.0f), b.y), col32(fill), rr);
     }
     dl->ChannelsMerge();
@@ -411,7 +441,7 @@ bool Checkbox(const char* label, bool* v) {
     // (in the field column, like Blender; a label too long for it starts the row at the left instead of being cut)
     if (lw + bs + 7 + ImGui::CalcTextSize(label, end).x > w) lw = 0.0f;
     ImVec2 a(p.x + lw, p.y + std::floor((h - bs) * 0.5f)), b(a.x + bs, a.y + bs);
-    ImVec4 fill = *v ? (hov ? ImVec4(0.34f, 0.51f, 0.76f, 1.0f) : kAccent) : ImGui::GetStyleColorVec4(hov ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
+    ImVec4 fill = *v ? (hov ? accentHover() : kAccent) : ImGui::GetStyleColorVec4(hov ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
     dl->AddRectFilled(a, b, col32(fill), 3.0f);
     dl->AddRect(a, b, IM_COL32(0, 0, 0, 90), 3.0f);
     if (*v) {
@@ -528,7 +558,7 @@ constexpr uint32_t Play = 0xe3d0, Pause = 0xe39e, Step = 0xe5a6 /*skip-forward*/
 constexpr uint32_t Magnet = 0xe680, Eye = 0xe220, EyeSlash = 0xe224, PopOut = 0xe5de /*arrow-square-out*/,
                    Outliner = 0xe67c /*tree-structure*/, Undo = 0xe038 /*arrow-counter-clockwise*/,
                    Search = 0xe30c /*magnifying-glass*/, WorldTab = 0xe28c /*globe-hemisphere-west*/,
-                   RigidBody = 0xe724 /*basketball*/;
+                   RigidBody = 0xe724 /*basketball*/, Folder = 0xe24a /*folder*/;
 }  // namespace ic
 
 // Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
@@ -743,13 +773,6 @@ void viewPage(App& app) {
     helpMarker("0.5 = 180 degree shutter (film look).");
     ImGui::EndDisabled();
 
-    sectionLabel("Navigation", false);
-    ui::Checkbox("Auto perspective", &app.camera.autoPerspective);
-    helpMarker("Like Blender: axis views switch to orthographic, orbiting switches back.");
-    ui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
-    helpMarker("Alt + Left mouse = orbit (Shift = pan, Ctrl = zoom). For laptops / trackpads.");
-    ui::Checkbox("Emulate numpad", &app.emulateNumpad);
-    helpMarker("Top-row number keys act as the numpad (1/3/7 views, 5 ortho, 0 camera...).");
 }
 
 void worldPage(App& app) {
@@ -1687,32 +1710,7 @@ void simulationPage(App& app) {
     changed |= ui::Checkbox("Honour URDF limits", &ps.urdfLimits);
     helpMarker("A URDF's <limit effort velocity>: the servos Electro adds give at most that torque / force and move at most "
                "that speed. Servo presets (Robot tab) override them per motor.");
-    {  // where ROS packages are looked for
-        std::vector<std::string> folders = urdf::robotFolders();
-        char label[64];
-        snprintf(label, sizeof(label), "ROS package folders (%zu)###rosfolders", folders.size());
-        if (ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_SpanAvailWidth)) {
-            for (size_t i = 0; i < folders.size(); i++) {
-                ImGui::PushID((int)i);
-                if (iconButton("##rm", ic::Delete, ImVec2(0, 0), "Remove this folder", true)) urdf::removeRobotFolder(folders[i]);
-                ImGui::SameLine();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(folders[i].c_str());
-                ImGui::PopID();
-            }
-            if (ImGui::Button("Add folder...")) {
-                std::string f = folderDialog(app.window, "A folder with ROS robot packages (searched a few levels down)");
-                if (!f.empty()) {
-                    urdf::addRobotFolder(f);
-                    app.physics.reloadRobotFiles();
-                }
-            }
-            ImGui::TreePop();
-        }
-        helpMarker("ROS robots name their parts by package (package://ur_description/meshes/...). Electro finds a package "
-                   "above the robot file, near it, in these folders and in ROS_PACKAGE_PATH; when it cannot, it asks you "
-                   "once and remembers the answer.");
-    }
+    note("ROS package folders and the robot cache: Edit > Preferences > Robots.");
 
     sectionLabel("Sim-to-real");
     ui::SliderFloat("Sensor noise", &ps.sensorNoise, 0.0f, 3.0f, ps.sensorNoise > 0.0f ? "%.2fx training" : "off");
@@ -3017,7 +3015,7 @@ void outlinerWindow(App& app) {
         ImGui::Separator();
         if (ImGui::MenuItem("Robot file...")) {
             std::string path = openRobotFileDialog(app.window);
-            if (!path.empty()) physapp::importRobot(app, path);
+            if (!path.empty()) physapp::importRobotAsync(app, path);
         }
         ImGui::EndPopup();
     }
@@ -3647,6 +3645,46 @@ void toasts(App& app) {
     while (!app.toasts.empty() && now - app.toasts.front().second > 3.0f) app.toasts.erase(app.toasts.begin());
 }
 
+// While robot files are prepared in the background: a card at the top of the viewport with what it is doing.
+void loadingCard(App& app) {
+    physapp::LoadStatus st = physapp::loadStatus();
+    if (!st.active) return;
+    (void)app;
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    float cx = g_viewMax.x > g_viewMin.x ? (g_viewMin.x + g_viewMax.x) * 0.5f : vp->WorkPos.x + vp->WorkSize.x * 0.5f;
+    float top = (g_viewMax.y > g_viewMin.y ? g_viewMin.y : vp->WorkPos.y) + ImGui::GetFrameHeight() * 2.6f;  // (under the header)
+    float fs = ImGui::GetFontSize(), w = fs * 22.0f, pad = fs * 0.8f;
+    char title[160], detail[160];
+    snprintf(title, sizeof(title), "Loading %s", st.label.c_str());
+    if (st.total > 0) snprintf(detail, sizeof(detail), "%s  %d / %d", st.stage.c_str(), st.done, st.total);
+    else snprintf(detail, sizeof(detail), "%s...", st.stage.c_str());
+    char right[64];
+    snprintf(right, sizeof(right), st.queued ? "%.0f s  (+%d waiting)" : "%.0f s", st.seconds, st.queued);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    float lh = ImGui::GetTextLineHeight(), h = pad * 2 + lh * 2 + fs * 0.9f;
+    ImVec2 a(cx - w * 0.5f, top), b(cx + w * 0.5f, top + h);
+    dl->AddRectFilled(a, b, IM_COL32(32, 32, 32, 240), 6.0f);
+    dl->AddRect(a, b, IM_COL32(0, 0, 0, 120), 6.0f);
+    ImGui::PushFont(g_headingFont, 0.0f);
+    dl->AddText(ImVec2(a.x + pad, a.y + pad), IM_COL32(235, 235, 235, 255), title);
+    ImGui::PopFont();
+    ImVec2 rs = ImGui::CalcTextSize(right);
+    dl->AddText(ImVec2(b.x - pad - rs.x, a.y + pad), IM_COL32(150, 150, 150, 255), right);
+    dl->AddText(ImVec2(a.x + pad, a.y + pad + lh + 2), IM_COL32(170, 170, 170, 255), detail);
+    // the bar: the stage's share done, or a sliding segment when it has no count
+    ImVec2 ba(a.x + pad, b.y - pad - fs * 0.35f), bb(b.x - pad, b.y - pad);
+    dl->AddRectFilled(ba, bb, IM_COL32(70, 70, 70, 255), 3.0f);
+    float bw = bb.x - ba.x;
+    if (st.total > 0) {
+        float t = std::clamp((float)st.done / (float)st.total, 0.0f, 1.0f);
+        if (t > 0.0f) dl->AddRectFilled(ba, ImVec2(ba.x + std::max(bw * t, 6.0f), bb.y), col32(kAccent), 3.0f);
+    } else {
+        float t = std::fmod((float)ImGui::GetTime() * 0.6f, 1.0f), seg = bw * 0.3f;
+        float x0 = ba.x + (bw + seg) * t - seg;
+        dl->AddRectFilled(ImVec2(std::max(x0, ba.x), ba.y), ImVec2(std::min(x0 + seg, bb.x), bb.y), col32(kAccent), 3.0f);
+    }
+}
+
 void statsOverlay(App& app, ImVec2 pos) {
     ImGui::SetNextWindowPos(pos);
     ImGui::SetNextWindowBgAlpha(0.72f);
@@ -3859,6 +3897,24 @@ void openSceneFile(App& app, const std::string& path) {
     addRecent(app, path);
     app.toast("Opened " + baseName(path));
 }
+// The UI's Open: the scene's robot files are prepared on a worker thread first (a first load can take seconds), then
+// it opens (physapp::afterRobotFilesReady; the progress card shows meanwhile).
+void openSceneFileAsync(App& app, const std::string& path) {
+    std::vector<std::string> robots;
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("robot ", 0) != 0) continue;
+        std::istringstream ls(line.substr(6));
+        float v;
+        for (int k = 0; k < 4; k++) ls >> v;
+        std::string f;
+        std::getline(ls >> std::ws, f);
+        if (!f.empty() && f.back() == 13) f.pop_back();  // (CR)
+        if (!f.empty()) robots.push_back(f);
+    }
+    physapp::afterRobotFilesReady(app, robots, baseName(path), [path](App& a) { openSceneFile(a, path); });
+}
 std::string openSceneDialog(App& app) {
     return fileDialog(app.window, false, L"Electro scene (*.electro)\0*.electro\0Physics scene (*.txt)\0*.txt\0All files\0*.*\0", L"Open scene");
 }
@@ -3866,10 +3922,10 @@ std::string openSceneDialog(App& app) {
 // New / Open replace the scene: with unsaved changes, ask first (Save / Don't Save / Cancel).
 void doFileOp(App& app, FileOp op, const std::string& path) {
     if (op == FileOp::New) newScene(app);
-    else if (op == FileOp::OpenPath) openSceneFile(app, path);
+    else if (op == FileOp::OpenPath) openSceneFileAsync(app, path);
     else if (op == FileOp::OpenDialog) {
         std::string p = openSceneDialog(app);
-        if (!p.empty()) openSceneFile(app, p);
+        if (!p.empty()) openSceneFileAsync(app, p);
     }
 }
 void requestFileOp(App& app, FileOp op, const std::string& path = "") {
@@ -3967,11 +4023,11 @@ void addMenuItems(App& app) {
     ImGui::Separator();
     if (ImGui::MenuItem("Robot from file...")) {
         std::string path = openRobotFileDialog(app.window);
-        if (!path.empty()) physapp::importRobot(app, path);
+        if (!path.empty()) physapp::importRobotAsync(app, path);
     }
     if (ImGui::BeginMenu("Robot examples")) {
         for (const RobotExample& e : robotExamples())
-            if (ImGui::MenuItem(e.label)) physapp::importRobot(app, e.path);
+            if (ImGui::MenuItem(e.label)) physapp::importRobotAsync(app, e.path);
         ImGui::EndMenu();
     }
 }
@@ -3991,6 +4047,342 @@ void viewMenuItems(App& app) {
     }
     if (ImGui::MenuItem("Perspective / Orthographic", "Numpad 5")) app.camera.toggleOrtho();
     ImGui::MenuItem("Follow Blender camera", "Numpad 0", &app.followBlender);
+}
+
+// ------------------------------------------------------------------ preferences (Blender's Preferences window)
+// Per user, not per scene: saved by themselves to %APPDATA%\Electro\preferences.ini whenever one changes (like
+// Blender's auto-save preferences). Automated runs (captures, tests) neither read nor write them.
+bool g_showPrefs = false;
+int g_prefsSection = 0;
+float g_uiScale = 1.0f;
+std::string g_prefsSaved;  // the file's text as last written (saved again when the values differ)
+
+const ImVec4 kAccentPresets[] = {{0.278f, 0.447f, 0.702f, 1}, {0.902f, 0.475f, 0.188f, 1}, {0.302f, 0.639f, 0.373f, 1},
+                                 {0.533f, 0.388f, 0.776f, 1}, {0.180f, 0.588f, 0.627f, 1}, {0.769f, 0.282f, 0.302f, 1}};
+const char* kAccentNames[] = {"Blender blue", "Orange", "Green", "Purple", "Teal", "Red"};
+
+std::string prefsText(App& app) {
+    char b[2048];
+    snprintf(b, sizeof(b),
+             "# Electro preferences\nuiscale = %.3g\ntheme = %d\naccent = %.4g,%.4g,%.4g\norbitspeed = %.4g\nzoomspeed = %.4g\n"
+             "invertzoom = %d\nautoperspective = %d\nemulate3button = %d\nemulatenumpad = %d\nstats = %d\ngizmo = %d\n"
+             "health = %d\nscreenshots = %s\n",
+             g_uiScale, g_theme, kAccent.x, kAccent.y, kAccent.z, app.camera.orbitSensitivity / 0.006f, app.zoomSpeed,
+             (int)app.invertZoom, (int)app.camera.autoPerspective, (int)app.emulate3Button, (int)app.emulateNumpad,
+             (int)app.showStats, (int)app.showGizmo, (int)app.showHealth, app.screenshotDir.c_str());
+    return b;
+}
+
+// The interface scale and the theme, applied to the ImGui style (fonts scale with it).
+void applyInterface() {
+    ImGui::GetStyle().FontScaleDpi = g_dpiScale * g_uiScale;
+    applyTheme(g_dpiScale * g_uiScale);
+}
+
+void loadPrefs(App& app) {
+    std::ifstream in(userFile("preferences.ini"));
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t eq = line.find('=');
+        if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
+        std::string k = line.substr(0, line.find_last_not_of(" \t", eq - 1) + 1), v = line.substr(eq + 1);
+        v.erase(0, v.find_first_not_of(" \t"));
+        while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
+        float f = (float)atof(v.c_str());
+        if (k == "uiscale") g_uiScale = std::clamp(f, 0.75f, 2.0f);
+        else if (k == "theme") g_theme = std::clamp((int)f, 0, kThemeCount - 1);
+        else if (k == "accent") sscanf(v.c_str(), "%f,%f,%f", &kAccent.x, &kAccent.y, &kAccent.z);
+        else if (k == "orbitspeed") app.camera.orbitSensitivity = 0.006f * std::clamp(f, 0.2f, 4.0f);
+        else if (k == "zoomspeed") app.zoomSpeed = std::clamp(f, 0.2f, 4.0f);
+        else if (k == "invertzoom") app.invertZoom = f != 0.0f;
+        else if (k == "autoperspective") app.camera.autoPerspective = f != 0.0f;
+        else if (k == "emulate3button") app.emulate3Button = f != 0.0f;
+        else if (k == "emulatenumpad") app.emulateNumpad = f != 0.0f;
+        else if (k == "stats") app.showStats = f != 0.0f;
+        else if (k == "gizmo") app.showGizmo = f != 0.0f;
+        else if (k == "health") app.showHealth = f != 0.0f;
+        else if (k == "screenshots") app.screenshotDir = v;
+    }
+    applyInterface();
+    g_prefsSaved = prefsText(app);
+}
+
+void savePrefsIfChanged(App& app) {
+    if (!app.opt.capture.empty() || ImGui::IsMouseDown(ImGuiMouseButton_Left)) return;  // (not while dragging a slider)
+    std::string t = prefsText(app);
+    if (t == g_prefsSaved) return;
+    std::ofstream(userFile("preferences.ini")) << t;
+    g_prefsSaved = t;
+}
+
+// A folder row: the path (shortened from the left when long), then Browse / Open buttons as asked.
+void pathRow(App& app, const char* label, std::string& path, const std::string& shown, bool browse, const char* tip) {
+    ui::row(label, [&](const char*) {
+        float bw = ImGui::GetFrameHeight();
+        int buttons = browse ? 2 : 1;
+        float tw = ImGui::GetContentRegionAvail().x - (bw + ImGui::GetStyle().ItemSpacing.x) * buttons;
+        std::string s = shown;
+        while (s.size() > 4 && ImGui::CalcTextSize(s.c_str()).x > tw - 12) s = "..." + s.substr(4);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + tw, p.y + ImGui::GetFrameHeight()),
+                                                  ImGui::GetColorU32(ImGuiCol_FrameBg, 0.55f), ImGui::GetStyle().FrameRounding);
+        ImGui::SetCursorScreenPos(ImVec2(p.x + 8, p.y));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(s.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", shown.c_str(), tip);
+        ImGui::SameLine(0, 0);
+        ImGui::SetCursorScreenPos(ImVec2(p.x + tw + ImGui::GetStyle().ItemSpacing.x, p.y));
+        if (browse) {
+            if (iconButton("##browse", ic::Folder, ImVec2(bw, bw), "Choose a folder")) {
+                std::string f = folderDialog(app.window, std::string("Choose: ") + label);
+                if (!f.empty()) path = f;
+            }
+            ImGui::SameLine();
+        }
+        if (iconButton("##open", ic::PopOut, ImVec2(bw, bw), "Open in Explorer")) {
+            std::error_code ec;
+            std::filesystem::create_directories(shown, ec);
+            openPath(shown);
+        }
+        return false;
+    });
+}
+
+void prefsInterface(App& app) {
+    sectionLabel("Display");
+    float s = g_uiScale;
+    if (ui::SliderFloat("Resolution scale", &s, 0.75f, 2.0f, "%.2fx")) g_uiScale = s;
+    helpMarker("Size of all text and controls (on top of Windows' display scaling). Applied when you let go.");
+    if (!ImGui::IsItemActive() && g_uiScale != ImGui::GetStyle().FontScaleDpi / g_dpiScale) applyInterface();
+    sectionLabel("Viewport overlays");
+    ui::Checkbox("Statistics", &app.showStats);
+    helpMarker("Frame rate, GPU and CPU time in the viewport's corner.");
+    ui::Checkbox("Navigation gizmo", &app.showGizmo);
+    ui::Checkbox("Physics warnings", &app.showHealth);
+    helpMarker("Plain-words warnings while simulating: overlaps, slipping grips, joints forced on limits, servos that cannot reach.");
+}
+
+void prefsThemes(App& app) {
+    (void)app;
+    sectionLabel("Theme");
+    const char* names[kThemeCount] = {"Blender Dark", "Midnight", "Graphite"};
+    int t = g_theme;
+    ui::row("Preset", [&](const char*) {
+        segmented(names, kThemeCount, &t);
+        return false;
+    });
+    helpMarker("Blender Dark: Blender's default greys. Midnight: darker, slightly blue. Graphite: lighter greys.");
+    if (t != g_theme) {
+        g_theme = t;
+        applyInterface();
+    }
+    sectionLabel("Accent color");
+    ui::row("Presets", [&](const char*) {
+        float sz = ImGui::GetFrameHeight();
+        for (int i = 0; i < IM_ARRAYSIZE(kAccentPresets); i++) {
+            if (i) ImGui::SameLine();
+            ImGui::PushID(i);
+            ImVec4 c = kAccentPresets[i];
+            bool on = std::fabs(c.x - kAccent.x) + std::fabs(c.y - kAccent.y) + std::fabs(c.z - kAccent.z) < 0.01f;
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##ac", ImVec2(sz, sz))) {
+                kAccent = c;
+                applyInterface();
+            }
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + sz, p.y + sz), col32(c), 4.0f);
+            if (on || ImGui::IsItemHovered()) dl->AddRect(ImVec2(p.x - 2, p.y - 2), ImVec2(p.x + sz + 2, p.y + sz + 2), IM_COL32(255, 255, 255, on ? 230 : 110), 5.0f, 0, 2.0f);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kAccentNames[i]);
+            ImGui::PopID();
+        }
+        return false;
+    });
+    float c[3] = {kAccent.x, kAccent.y, kAccent.z};
+    if (ui::ColorEdit3("Custom", c)) {
+        kAccent = ImVec4(c[0], c[1], c[2], 1.0f);
+        applyInterface();
+    }
+    note("Selections, sliders, check boxes and active buttons use the accent color.");
+}
+
+void prefsNavigation(App& app) {
+    sectionLabel("Orbit & pan");
+    float orbit = app.camera.orbitSensitivity / 0.006f;
+    if (ui::SliderFloat("Orbit speed", &orbit, 0.2f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic))
+        app.camera.orbitSensitivity = 0.006f * orbit;
+    ui::Checkbox("Auto perspective", &app.camera.autoPerspective);
+    helpMarker("Like Blender: axis views (numpad 1 / 3 / 7) switch to orthographic, orbiting switches back.");
+    sectionLabel("Zoom");
+    ui::SliderFloat("Zoom speed", &app.zoomSpeed, 0.2f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+    ui::Checkbox("Invert wheel direction", &app.invertZoom);
+    sectionLabel("Mouse & keyboard");
+    ui::Checkbox("Emulate 3 button mouse", &app.emulate3Button);
+    helpMarker("Alt + left mouse orbits (Shift: pan, Ctrl: zoom). For laptops and trackpads.");
+    ui::Checkbox("Emulate numpad", &app.emulateNumpad);
+    helpMarker("The number keys above the letters act as the numpad (1 / 3 / 7 views, 5 ortho, 0 camera...).");
+}
+
+void prefsRobots(App& app) {
+    sectionLabel("ROS package folders");
+    note("ROS robots name their meshes by package (package://ur_description/...). Electro looks above and near the "
+         "robot file, in these folders (a few levels down) and in ROS_PACKAGE_PATH; when it cannot find one it asks "
+         "once and remembers your answer here.");
+    std::vector<std::string> folders = urdf::robotFolders();
+    if (folders.empty()) infoRow("", "None yet");
+    for (size_t i = 0; i < folders.size(); i++) {
+        ImGui::PushID((int)i);
+        std::string shown = folders[i];
+        ui::row(std::filesystem::path(shown).filename().string().c_str(), [&](const char*) {
+            float bw = ImGui::GetFrameHeight();
+            float tw = ImGui::GetContentRegionAvail().x - bw - ImGui::GetStyle().ItemSpacing.x;
+            std::string s = shown;
+            while (s.size() > 4 && ImGui::CalcTextSize(s.c_str()).x > tw - 8) s = "..." + s.substr(4);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(s.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", shown.c_str());
+            ImGui::SameLine(ImGui::GetContentRegionMax().x - bw);
+            if (iconButton("##rm", ic::Delete, ImVec2(bw, bw), "Remove this folder", true)) urdf::removeRobotFolder(folders[i]);
+            return false;
+        });
+        ImGui::PopID();
+    }
+    if (ImGui::Button("Add folder...", ImVec2(-FLT_MIN, 0))) {
+        std::string f = folderDialog(app.window, "A folder with ROS robot packages (searched a few levels down)");
+        if (!f.empty()) {
+            urdf::addRobotFolder(f);
+            app.physics.reloadRobotFiles();
+        }
+    }
+
+    sectionLabel("Robot cache");
+    static uint64_t bytes = 0;
+    static int files = 0;
+    static double when = -10.0;
+    if (ImGui::GetTime() - when > 2.0) bytes = urdf::cacheBytes(&files), when = ImGui::GetTime();  // (every 2 s)
+    infoRow("Size", "%.1f MB in %d files", bytes / 1048576.0, files);
+    note("Prepared robot files: expanded xacro, converted COLLADA meshes and the convex pieces of collision meshes, "
+         "computed on a robot's first load. Entries not used for 30 days are removed when Electro starts.");
+    float hb = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    if (ImGui::Button("Open folder", ImVec2(hb, 0))) openPath(urdf::cacheFolder());
+    ImGui::SameLine();
+    if (ImGui::Button("Clear cache", ImVec2(hb, 0))) {
+        uint64_t freed = urdf::clearCache();
+        when = -10.0;
+        char b[96];
+        snprintf(b, sizeof(b), "Robot cache cleared (%.1f MB)", freed / 1048576.0);
+        app.toast(b);
+    }
+    helpMarker("Frees the space now; robots are prepared again the next time they load (a few seconds each).");
+}
+
+void prefsPaths(App& app) {
+    sectionLabel("Output");
+    std::string shot = screenshotFolder(app);
+    pathRow(app, "Screenshots", app.screenshotDir, shot, true, "F12 / Shift+F12 save here.");
+    if (!app.screenshotDir.empty() && ImGui::SmallButton("Use the default (Pictures\\Electro)")) app.screenshotDir.clear();
+    sectionLabel("Data");
+    std::string none;
+    pathRow(app, "User data", none, std::filesystem::path(userFile("settings.ini")).parent_path().string(), false,
+            "Render settings, preferences, recent files, ROS package folders, the servo library.");
+    pathRow(app, "Robot cache", none, urdf::cacheFolder(), false, "Prepared robot files (Preferences > Robots).");
+    pathRow(app, "Robot examples", none, paths::mujocoModels(), false, "MuJoCo's bundled models (Add > Robot examples).");
+    sectionLabel("Programs");
+    pathRow(app, "Electro", none, paths::appRoot(), false, "The app folder (shaders, assets, tools, docs).");
+    std::string py = paths::python();
+    if (!py.empty()) pathRow(app, "Python", none, std::filesystem::path(py).parent_path().string(), false,
+                             "Runs training, xacro and COLLADA conversion (portable Python or the project's .venv).");
+    else infoRow("Python", "not found (training and xacro need it)");
+}
+
+void prefsSystem(App& app) {
+    sectionLabel("Graphics");
+    const VkPhysicalDeviceProperties& p = app.ctx.props;
+    infoRow("GPU", "%s", p.deviceName);
+    infoRow("Vulkan", "%u.%u.%u", VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion));
+    infoRow("Driver", "%u.%u", p.driverVersion >> 22, (p.driverVersion >> 14) & 0xFF);
+    sectionLabel("Physics");
+    infoRow("Engine", "%s", app.physics.backendName().c_str());
+    infoRow("Worker threads", "%u", std::max(1u, std::thread::hardware_concurrency()));
+    sectionLabel("Defaults");
+    if (ImGui::Button("Reset render settings", ImVec2(-FLT_MIN, 0))) {
+        resetSettings(app);
+        app.toast("Render settings reset to defaults");
+    }
+    helpMarker("Every setting of the Render, View, World, Lighting and Color tabs back to its default.");
+    if (ImGui::Button("Reset preferences", ImVec2(-FLT_MIN, 0))) {
+        g_uiScale = 1.0f, g_theme = 0, kAccent = kAccentPresets[0];
+        app.camera.orbitSensitivity = 0.006f, app.zoomSpeed = 1.0f, app.invertZoom = false;
+        app.camera.autoPerspective = true, app.emulate3Button = false, app.emulateNumpad = false;
+        app.showStats = app.showGizmo = app.showHealth = true;
+        app.screenshotDir.clear();
+        applyInterface();
+        app.toast("Preferences reset");
+    }
+}
+
+void preferencesWindow(App& app) {
+    savePrefsIfChanged(app);
+    if (!g_showPrefs) return;
+    float fs = ImGui::GetFontSize();
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowSize(ImVec2(fs * 46, fs * 34), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_FirstUseEver,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    bool open = ImGui::Begin("Preferences", &g_showPrefs, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking);
+    ImGui::PopStyleVar();
+    if (!open) {
+        ImGui::End();
+        return;
+    }
+    struct Sec {
+        uint32_t icon;
+        const char* name;
+        void (*draw)(App&);
+    };
+    static const Sec secs[] = {{ic::Render, "Interface", prefsInterface},  {ic::Color, "Themes", prefsThemes},
+                               {ic::Camera, "Navigation", prefsNavigation}, {ic::Robots, "Robots", prefsRobots},
+                               {ic::Folder, "File Paths", prefsPaths},      {ic::Hardware, "System", prefsSystem}};
+    // ---- section list (left)
+    float lw = fs * 10.5f;
+    ImVec2 wp = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddRectFilled(wp, ImVec2(wp.x + lw, wp.y + ImGui::GetContentRegionAvail().y), col32(kTopBar, 0.6f));
+    ImGui::BeginChild("##prefnav", ImVec2(lw, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImGui::Dummy(ImVec2(0, fs * 0.6f));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int i = 0; i < IM_ARRAYSIZE(secs); i++) {
+        ImGui::SetCursorPosX(fs * 0.5f);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float w = lw - fs, h = ImGui::GetFrameHeight() * 1.15f;
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("##sec", ImVec2(w, h))) g_prefsSection = i;
+        bool hov = ImGui::IsItemHovered(), on = g_prefsSection == i;
+        ImGui::PopID();
+        if (on) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), col32(kAccent), 4.0f);
+        else if (hov) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 16), 4.0f);
+        ImU32 tc = on ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(hov ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+        drawIcon(dl, ImVec2(p.x + fs * 0.9f, p.y + h * 0.5f), secs[i].icon, tc, fs);
+        dl->AddText(ImVec2(p.x + fs * 1.9f, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), tc, secs[i].name);
+        ImGui::Dummy(ImVec2(0, 1));
+    }
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetTextLineHeight() * 2.2f);
+    ImGui::SetCursorPosX(fs * 0.8f);
+    ImGui::TextDisabled("Saved automatically");
+    ImGui::EndChild();
+    ImGui::SameLine(0, 0);
+    // ---- the section (right)
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 14));
+    ImGui::BeginChild("##prefpage", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 1.3f);
+    ImGui::TextUnformatted(secs[g_prefsSection].name);
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 2));
+    secs[g_prefsSection].draw(app);
+    endCard();
+    ImGui::Dummy(ImVec2(0, 8));
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::End();
 }
 
 // Shows a Properties tab (or brings its own panel forward when it was popped out).
@@ -4049,7 +4441,7 @@ void topBar(App& app) {
             }
             ImGui::EndMenu();
         }
-        if (ImGui::MenuItem("Revert", nullptr, false, !app.scenePath.empty() && sceneDirty(app))) openSceneFile(app, app.scenePath);
+        if (ImGui::MenuItem("Revert", nullptr, false, !app.scenePath.empty() && sceneDirty(app))) openSceneFileAsync(app, app.scenePath);
         ImGui::Separator();
         if (ImGui::MenuItem("Save", "Ctrl+S")) saveScene(app);
         if (ImGui::MenuItem("Save As...", "Ctrl+Shift+S")) saveSceneAs(app);
@@ -4057,7 +4449,7 @@ void topBar(App& app) {
         if (ImGui::BeginMenu("Import")) {
             if (ImGui::MenuItem("Robot (URDF, MJCF, xacro)...")) {
                 std::string path = openRobotFileDialog(app.window);
-                if (!path.empty()) physapp::importRobot(app, path);
+                if (!path.empty()) physapp::importRobotAsync(app, path);
             }
             if (ImGui::MenuItem("Scene objects from a file (merge)...")) {
                 std::string path = openSceneDialog(app);
@@ -4082,8 +4474,9 @@ void topBar(App& app) {
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Open screenshots folder")) {
-            std::filesystem::create_directories("screenshots");
-            openPath(std::filesystem::absolute("screenshots").string());
+            std::error_code ec;
+            std::filesystem::create_directories(screenshotFolder(app), ec);
+            openPath(screenshotFolder(app));
         }
         if (ImGui::MenuItem("Open user data folder")) openPath(std::filesystem::path(userFile("settings.ini")).parent_path().string());
         ImGui::Separator();
@@ -4133,17 +4526,8 @@ void topBar(App& app) {
             snapMenuItems(app);
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Preferences")) {
-            if (ImGui::MenuItem("Save preferences")) {
-                saveSettings(app, userFile("settings.ini"));
-                app.toast("Preferences saved");
-            }
-            if (ImGui::MenuItem("Load factory settings")) {
-                resetSettings(app);
-                app.toast("Settings reset");
-            }
-            ImGui::EndMenu();
-        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Preferences...", "Ctrl+,")) g_showPrefs = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Add")) {
@@ -5216,7 +5600,9 @@ void init(App& app) {
     ImGuiStyle& style = ImGui::GetStyle();
     style.FontSizeBase = 16.0f;
     style.FontScaleDpi = scale;
+    g_dpiScale = scale;
     applyTheme(scale);
+    if (app.opt.capture.empty()) loadPrefs(app);  // (automated runs: the defaults)
     if (const char* pg = getenv("BLENDER_RT_PAGE")) g_category = std::clamp(atoi(pg), 0, (int)CAT_COUNT - 1);  // for UI captures
     if (getenv("BRT_SERVOLIB")) g_showServoLib = true;  // (UI captures)
     servolib::setReadOnly(!app.opt.capture.empty());  // (tests never write the user's library)
@@ -5265,6 +5651,11 @@ void newFrame() {
 
 void build(App& app) {
     if (!g_recentLoaded) loadRecent(app);
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Comma)) g_showPrefs = !g_showPrefs;
+    if (ImGui::GetFrameCount() == 3) {  // (UI captures: BRT_PREFS=<section> opens Preferences, BRT_THEME=<n> a theme)
+        if (const char* ps = std::getenv("BRT_PREFS")) g_showPrefs = true, g_prefsSection = std::clamp(atoi(ps), 0, 5);
+        if (const char* th = std::getenv("BRT_THEME")) g_theme = std::clamp(atoi(th), 0, kThemeCount - 1), applyInterface();
+    }
     if (const char* pg = std::getenv("BRT_PAGE"); pg && ImGui::GetFrameCount() < 5)  // (UI captures: open a Properties page)
         g_category = std::clamp(atoi(pg), 0, (int)CAT_COUNT - 1);
     {  // (the physics world resolves preset names: give it the library whenever it changes)
@@ -5296,7 +5687,9 @@ void build(App& app) {
         servoLibraryWindow(app);
         if (app.showHelp) helpWindow(app);
         aboutWindow();
+        preferencesWindow(app);
         toasts(app);
+        loadingCard(app);
         if (app.showStats) statsOverlay(app, ImVec2(g_viewMin.x + g_toolbarW + 14, g_viewMin.y + g_vpHeaderH + 8));
         if (app.showGizmo) {  // (top right of the free viewport area, under its header)
             float radius = 46.0f * ImGui::GetStyle().FontScaleDpi;
