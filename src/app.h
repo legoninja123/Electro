@@ -138,6 +138,7 @@ struct App {
     NavMode nav = NavMode::None;
     double lastX = 0.0, lastY = 0.0;
     float scrollAccum = 0.0f;
+    float flyRamp = 0.0f;  // arrow-key flight: 0..1 while the keys are held (smooth start)
     bool emulate3Button = false;
     bool emulateNumpad = false;
 

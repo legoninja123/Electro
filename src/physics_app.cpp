@@ -237,13 +237,14 @@ bool project(const App& a, const glm::vec3& p, glm::vec2& out) {
 }
 
 // ------------------------------------------------------------------ simulation control
-void play(App& a) {
+void play(App& a, bool firstPerson) {
     PhysicsWorld& w = a.physics;
     if (w.state() == SimState::Edit) {
-        a.physSavedCamera = a.camera;
-        a.physSavedFollow = a.followBlender;
-        a.physCameraSaved = true;
-        if (w.settings.walker) {
+        if (firstPerson) {
+            a.physSavedCamera = a.camera;
+            a.physSavedFollow = a.followBlender;
+            a.physCameraSaved = true;
+            w.settings.walker = true;
             // Find a place to stand: a walkable floor under the point with head room above it. Tried in order:
             // under the camera (when it is not high up), in front of the orbit pivot, at the pivot, scene centre.
             w.waitIdle();  // ray casts below need the current scene colliders
@@ -664,7 +665,7 @@ bool handleKey(App& a, int key, int mods) {
         case GLFW_KEY_P:
             if (ctrl) return false;
             if (w.state() == SimState::Playing) pause(a);
-            else play(a);
+            else play(a, shift && w.state() == SimState::Edit);  // (Shift+P: first person)
             return true;
         case GLFW_KEY_ESCAPE:
             if (!w.simulating()) {
@@ -757,6 +758,8 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
         if (a.opt.physScript.empty()) w.walkerInput(fwd * move.y + right * move.x, shift, jump);  // (tests drive it)
     } else if (!uiKeys) {
         // ---- editor camera: arrows fly (Shift faster), Page Up / Down rise and sink
+        // Level with the ground (looking down does not dive into the floor), Page Up / Down rise and sink; the speed
+        // follows the zoom (close up: slow) and builds up over a quarter of a second; Shift is 3x.
         glm::vec3 m(0.0f);
         if (keyDown(win, GLFW_KEY_UP)) m.y += 1;
         if (keyDown(win, GLFW_KEY_DOWN)) m.y -= 1;
@@ -765,13 +768,16 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
         if (keyDown(win, GLFW_KEY_PAGE_UP)) m.z += 1;
         if (keyDown(win, GLFW_KEY_PAGE_DOWN)) m.z -= 1;
         if (m != glm::vec3(0.0f)) {
-            if (a.followBlender) {
-                a.followBlender = false;
-            }
-            float saved = a.camera.walkSpeed;
-            a.camera.walkSpeed = std::clamp(a.camera.distance * 0.6f, 1.5f, 40.0f);
-            a.camera.walkMove(m, dt, shift);
-            a.camera.walkSpeed = saved;
+            a.followBlender = false;
+            a.flyRamp = std::min(1.0f, a.flyRamp + dt / 0.25f);
+            glm::vec2 f, r;
+            flatAxes(a, f, r);
+            glm::vec3 d = glm::vec3(f * m.y + r * m.x, m.z);
+            float speed = std::clamp(a.camera.distance * 0.4f, 0.4f, 25.0f) * (shift ? 3.0f : 1.0f);
+            float ramp = a.flyRamp * a.flyRamp * (3.0f - 2.0f * a.flyRamp);
+            a.camera.pivot += glm::normalize(d) * speed * ramp * std::min(dt, 0.05f);
+        } else {
+            a.flyRamp = 0.0f;
         }
     }
 

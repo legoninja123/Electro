@@ -24,7 +24,9 @@ void stepEnd(App& app);  // steps the simulation, uploads meshes and transforms
 bool handleInput(App& app, float dt, float dx, float dy, float scroll);
 bool handleKey(App& app, int key, int mods);  // true if consumed
 
-void play(App& app);
+// Starts (or resumes) the simulation from the current view. firstPerson: you join the scene as a walking body
+// (the camera goes to its eyes; Stop brings the editor view back).
+void play(App& app, bool firstPerson = false);
 void pause(App& app);
 void stop(App& app);  // back to the editor poses (and the editor camera)
 void stepFrame(App& app);

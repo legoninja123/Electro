@@ -228,8 +228,11 @@ made from electro.png). Desktop shortcut: `Desktop\Electro.lnk` -> build\Electro
   Q / W / E pick the Select / Move / Rotate gizmo (also in the toolbar, with a World / Local axes toggle and the
   snapping magnet: right-click it for the grid 0.05-1 m and rotation 5-90° steps). Ctrl while dragging turns
   snapping on or off; right mouse or Esc cancels a gizmo drag.
-- **Play (P), Pause (P), Stop (Esc):** toolbar buttons in the middle of the menu bar, plus a lightning button for
-  Ultra performance mode.
+- **Play (P), Pause (P), Stop (Esc):** buttons in the viewport header, plus a lightning button for Ultra
+  performance mode. Play keeps the current view (`physapp::play(app)`); **Shift+P** (Simulation > Play in first
+  person, Physics page) plays as the walker body (`play(app, true)`), and Stop brings the editor view back.
+  Arrow keys fly the camera level with the ground (Page Up / Down: up / down), speed from the zoom
+  (0.4 x distance, 0.4-25 m/s, Shift 3x) with a 0.25 s ramp. Test: `--phys-script playview`.
   - **With the walker:** arrows/WASD walk, Shift runs, Space jumps, right mouse looks around.
   - **Grabbing:** left mouse grabs objects or robot parts on a spring; the wheel pushes and pulls them.
 

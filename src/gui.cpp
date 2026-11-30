@@ -961,7 +961,7 @@ void simButtons(App& app, bool compact) {
         dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw2 * 5, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
         bool ultra = app.perfMode && w.settings.maxSpeed;
         struct B { uint32_t ic; const char* tip; bool on; ImVec4 col; int action; } bs[5] = {
-            {ic::Play, "Play (P)", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
+            {ic::Play, "Play from this view (P)   ·   Shift+P: play in first person", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
             {ic::Pause, "Pause (P)", st == SimState::Paused, ImVec4(1.0f, 0.78f, 0.30f, 1), 1},
             {ic::Step, "Step one frame", false, ImVec4(), 2},
             {ic::Stop, "Stop and reset (Esc)", false, ImVec4(), 3},
@@ -1004,7 +1004,7 @@ void simButtons(App& app, bool compact) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
         return r;
     };
-    if (button(ic::Play, "Play", "Play the physics simulation (P)", st == SimState::Playing, ImVec4(0.18f, 0.55f, 0.30f, 1)))
+    if (button(ic::Play, "Play", "Play the physics simulation from this view (P)", st == SimState::Playing, ImVec4(0.18f, 0.55f, 0.30f, 1)))
         physapp::play(app);
     ImGui::SameLine();
     if (button(ic::Pause, "Pause", "Pause (P)", st == SimState::Paused, ImVec4(0.65f, 0.50f, 0.15f, 1))) physapp::pause(app);
@@ -1255,11 +1255,14 @@ void physicsPage(App& app) {
         changed |= ui::SliderFloat("Ground friction", &ps.groundFriction, 0.0f, 2.0f, "%.2f");
     }
 
-    sectionLabel("Player");
-    ui::Checkbox("Walk during Play", &ps.walker);
-    helpMarker("Play puts you in the scene as a capsule body: arrows / WASD walk, Shift runs, Space jumps, right or "
-               "middle mouse drag looks around, left mouse grabs objects, the wheel pushes / pulls them. Esc stops.");
-    if (ps.walker) {
+    sectionLabel("First person");
+    ImGui::BeginDisabled(w.simulating());
+    if (ImGui::Button("Play in first person  (Shift+P)", ImVec2(-FLT_MIN, 0))) physapp::play(app, true);
+    ImGui::EndDisabled();
+    helpMarker("Play keeps your view. This plays with you in the scene as a capsule body instead: arrows / WASD walk, "
+               "Shift runs, Space jumps, right or middle mouse drag looks around, left mouse grabs objects, the wheel "
+               "pushes / pulls them. Esc stops and brings your view back.");
+    {
         changed |= ui::SliderFloat("Height", &ps.walkerHeight, 0.5f, 3.0f, "%.2f m");
         changed |= ui::SliderFloat("Radius", &ps.walkerRadius, 0.1f, 0.8f, "%.2f m");
         changed |= ui::SliderFloat("Body mass", &ps.walkerMass, 10.0f, 300.0f, "%.0f kg");
@@ -3312,8 +3315,8 @@ void topBar(App& app) {
             app.perfMode = w.settings.maxSpeed = !ultra;
             app.renderer.resetHistory();
         }
-        bool changed = ImGui::MenuItem("Walk in the scene during Play", nullptr, &w.settings.walker);
-        changed |= ImGui::MenuItem("Ground plane", nullptr, &w.settings.ground);
+        if (ImGui::MenuItem("Play in first person", "Shift+P", false, !sim)) physapp::play(app, true);
+        bool changed = ImGui::MenuItem("Ground plane", nullptr, &w.settings.ground);
         changed |= ImGui::MenuItem("Scene meshes collide", nullptr, &w.settings.sceneCollision);
         if (changed) w.changed();
         ImGui::Separator();

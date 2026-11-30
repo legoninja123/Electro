@@ -1131,6 +1131,33 @@ int main(int argc, char** argv) {
             // "simjoint": joints held from the Robots page while simulating reach their targets (Go2: torque motors).
             // "collision": collision shapes shown (UI capture).
             if (app.opt.physScript == "collision") app.showCollision = true;
+            // "playview": Play keeps the view; Shift+P (first person) moves it and Stop brings it back.
+            if (app.opt.physScript == "playview") {
+                static int stage = 0;
+                static uint64_t f1 = 0;
+                static OrbitCamera before;
+                auto same = [](const OrbitCamera& x, const OrbitCamera& y) {
+                    return glm::length(x.pivot - y.pivot) < 1e-4f && std::fabs(x.yaw - y.yaw) < 1e-5f &&
+                           std::fabs(x.pitch - y.pitch) < 1e-5f && std::fabs(x.distance - y.distance) < 1e-4f;
+                };
+                if (stage == 0 && frameIndex > 40) {
+                    before = app.camera;
+                    physapp::play(app);
+                    f1 = frameIndex, stage = 1;
+                } else if (stage == 1 && frameIndex == f1 + 30) {
+                    printf("PLAYVIEW play keeps the view: %s, walker=%d%c", same(before, app.camera) ? "ok" : "FAIL",
+                           (int)app.physics.walkerActive(), 10);
+                    physapp::stop(app);
+                    physapp::play(app, true);
+                    f1 = frameIndex, stage = 2;
+                } else if (stage == 2 && frameIndex == f1 + 30) {
+                    printf("PLAYVIEW first person: walker=%d moved=%d%c", (int)app.physics.walkerActive(), (int)!same(before, app.camera), 10);
+                    physapp::stop(app);
+                    printf("PLAYVIEW stop restores the view: %s%c", same(before, app.camera) ? "ok" : "FAIL", 10);
+                    fflush(stdout);
+                    stage = 3;
+                }
+            }
             if (app.opt.physScript == "simjoint" && !app.physics.robots().empty()) {
                 static uint64_t f0 = 0;
                 PhysicsWorld& w = app.physics;
@@ -1246,7 +1273,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (app.opt.physPlay > 0 && frameIndex >= physStartFrame + (uint64_t)app.opt.physPlay) {
-                physapp::play(app);
+                physapp::play(app, app.physics.settings.walker && app.opt.physScript.rfind("walk", 0) == 0);
                 app.opt.physPlay = 0;
                 physPlayFrame = frameIndex;
             }
