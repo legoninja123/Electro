@@ -14,7 +14,8 @@ namespace {
 bool sameRobot(const RobotDesc& a, const RobotDesc& b, bool ignorePose) {
     return a.id == b.id && a.name == b.name && a.path == b.path && a.position == b.position && a.yaw == b.yaw &&
            (ignorePose || (a.initPose == b.initPose && a.ctrl == b.ctrl)) && a.gains == b.gains && a.policy == b.policy &&
-           a.hidden == b.hidden && a.folder == b.folder && a.servoPreset == b.servoPreset && a.jointServo == b.jointServo;
+           a.hidden == b.hidden && a.folder == b.folder && a.servoPreset == b.servoPreset && a.jointServo == b.jointServo &&
+           a.collisionGroups == b.collisionGroups && a.contactStiffness == b.contactStiffness && a.frictionScale == b.frictionScale;
 }
 
 // 0: same scene, 1: only differences that are not edits (joint poses streamed from the hardware), 2: an edit.

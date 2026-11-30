@@ -166,11 +166,11 @@ ImFont* g_headingFont = nullptr;  // semibold, for page titles
 ImU32 col32(const ImVec4& c, float alphaMul = 1.0f);
 
 // A sub-section inside a card (collapsible): a quiet tinted bar, not the accent colour.
-bool subHeader(const char* label) {
+bool subHeader(const char* label, ImGuiTreeNodeFlags flags = 0) {
     ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(1.0f, 1.0f, 1.0f, 0.045f));
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(1.0f, 1.0f, 1.0f, 0.11f));
-    bool open = ImGui::CollapsingHeader(label);
+    bool open = ImGui::CollapsingHeader(label, flags);
     ImGui::PopStyleColor(3);
     return open;
 }
@@ -1117,6 +1117,93 @@ bool gearSection(App& app, PhysicsObject& o) {
     return changed;
 }
 
+// Collision collections: 20 toggles in two rows of ten (blocks of five), like Blender's rigid body Collisions panel.
+// Click: only this collection. Shift+click: add or remove it (one always stays on).
+bool collectionsGrid(const char* label, uint32_t& bits) {
+    return ui::row(label, [&](const char* id) {
+        ImGui::PushID(id);
+        bool changed = false;
+        float w = ImGui::GetContentRegionAvail().x, gap = 2.0f, block = 5.0f;
+        float cell = std::floor((w - 9 * gap - block) / 10.0f), h = ImGui::GetFrameHeight() * 0.8f;
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int i = 0; i < 20; i++) {
+            int r = i / 10, c = i % 10;
+            ImVec2 a(p0.x + c * (cell + gap) + (c >= 5 ? block : 0.0f), p0.y + r * (h + gap));
+            ImGui::SetCursorScreenPos(a);
+            ImGui::PushID(i);
+            bool on = bits & (1u << i);
+            if (ImGui::InvisibleButton("##c", ImVec2(cell, h))) {
+                uint32_t nb = ImGui::GetIO().KeyShift ? bits ^ (1u << i) : (1u << i);
+                if (nb & kAllCollisionGroups) changed |= nb != bits, bits = nb;
+            }
+            bool hov = ImGui::IsItemHovered();
+            if (hov)
+                ImGui::SetTooltip("Collection %d%s\nClick: only this one. Shift+click: add / remove it.\nThings collide when they "
+                                  "share a collection; the floor and the scene collide with all of them.",
+                                  i + 1, on ? " (on)" : "");
+            ImVec4 bg = on ? kAccent : ImGui::GetStyleColorVec4(ImGuiCol_FrameBg);
+            if (hov) bg = ImVec4(bg.x + 0.06f, bg.y + 0.06f, bg.z + 0.06f, bg.w);
+            dl->AddRectFilled(a, ImVec2(a.x + cell, a.y + h), ImGui::GetColorU32(bg), 2.0f);
+            char n[4];
+            snprintf(n, sizeof(n), "%d", i + 1);
+            ImVec2 ts = ImGui::CalcTextSize(n);
+            if (ts.x < cell - 2)
+                dl->AddText(ImVec2(a.x + (cell - ts.x) * 0.5f, a.y + (h - ts.y) * 0.5f),
+                            ImGui::GetColorU32(on ? ImGuiCol_Text : ImGuiCol_TextDisabled), n);
+            ImGui::PopID();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 2 * h + gap));
+        ImGui::Dummy(ImVec2(w, 0));
+        ImGui::PopID();
+        return changed;
+    });
+}
+
+// An object's Collisions sub-panel (Physics page): on/off, collections, surface response, contact stiffness.
+bool collisionSettings(PhysicsObject& o) {
+    bool changed = ui::Checkbox("Collisions", &o.collide);
+    if (!o.collide) {
+        ImGui::TextDisabled("Passes through everything (the floor too).");
+        return changed;
+    }
+    changed |= collectionsGrid("Collections", o.collisionGroups);
+    helpMarker("Things collide only when they share a collection (blue). Everything starts in collection 1, robots too; "
+               "the floor and the scene collide with all of them. Put a tool and its holder in different collections "
+               "to let one pass through the other.");
+    changed |= ui::SliderFloat("Friction", &o.friction, 0.0f, 2.0f, "%.2f");
+    if (o.shape == ShapeType::Gear) {  // (gear teeth use a stiff, non-bouncy contact)
+        return changed;
+    }
+    changed |= ui::SliderFloat("Bounciness", &o.bounciness, 0.0f, 1.0f, "%.2f");
+    changed |= ui::SliderFloat("Stiffness", &o.contactStiffness, 0.05f, 20.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+    helpMarker("How hard its contacts are (1x: Electro's default). Higher: it sinks less into what it touches (heavy "
+               "objects, hard plastic and metal). Lower: soft, cushioned contacts (rubber, foam).");
+    changed |= ui::SliderFloat("Spin friction", &o.spinFriction, 0.0f, 0.05f, o.spinFriction > 0.0f ? "%.4f m" : "none");
+    helpMarker("Resists turning in place on a contact (a coin or a top spinning down; grip on a twisted object). About "
+               "the size of the contact patch.");
+    changed |= ui::SliderFloat("Rolling resistance", &o.rollingFriction, 0.0f, 0.02f,
+                               o.rollingFriction > 0.0f ? "%.4f m" : "none");
+    helpMarker("Slows rolling (balls, wheels, cylinders): without it a ball rolls forever on a flat floor. Rubber on "
+               "concrete: about 0.001-0.005 m.");
+    return changed;
+}
+
+// A robot's Collisions section (Robots page): collections, contact stiffness and friction for all its parts.
+bool robotCollisionSection(RobotDesc& rd) {
+    sectionLabel("Collisions");
+    bool changed = collectionsGrid("Collections", rd.collisionGroups);
+    helpMarker("Which collision collections its parts are in (blue): it collides with objects that share one. "
+               "Collection 1 alone keeps the file's own collision rules.");
+    changed |= ui::SliderFloat("Stiffness", &rd.contactStiffness, 0.05f, 20.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+    helpMarker("How hard its parts' contacts are, x what the file says. Raise it when a heavy robot sinks into the floor "
+               "(its feet look buried); lower it for soft pads or tyres.");
+    changed |= ui::SliderFloat("Friction", &rd.frictionScale, 0.0f, 4.0f, "%.2fx");
+    helpMarker("Friction of all its parts, x what the file says (grip assist may raise it on grippers): raise it when feet "
+               "slip or grasped objects slide out.");
+    return changed;
+}
+
 // Robot grasping options (Physics and Robots pages).
 void graspSettings(App& app) {
     PhysicsSettings& ps = app.physics.settings;
@@ -1184,6 +1271,10 @@ bool propagateEdits(App& app, const PhysicsObject& was, const PhysicsObject& now
         if (now.bounciness != was.bounciness) t->bounciness = now.bounciness;
         if (now.damping != was.damping) t->damping = now.damping;
         if (now.collide != was.collide) t->collide = now.collide;
+        if (now.collisionGroups != was.collisionGroups) t->collisionGroups = now.collisionGroups;
+        if (now.contactStiffness != was.contactStiffness) t->contactStiffness = now.contactStiffness;
+        if (now.spinFriction != was.spinFriction) t->spinFriction = now.spinFriction;
+        if (now.rollingFriction != was.rollingFriction) t->rollingFriction = now.rollingFriction;
         if (now.color != was.color) copy3(t->color, was.color, now.color);
         if (now.roughness != was.roughness) t->roughness = now.roughness;
         if (now.metallic != was.metallic) t->metallic = now.metallic;
@@ -1307,13 +1398,12 @@ void physicsPage(App& app) {
                 changed |= ui::DragFloat3("Start velocity", &o->initialVelocity.x, 0.05f, -100.0f, 100.0f, "%.2f");
             changed |= ui::SliderFloat("Damping", &o->damping, 0.0f, 2.0f, "%.3f");
         }
-        changed |= ui::SliderFloat("Friction", &o->friction, 0.0f, 2.0f, "%.2f");
-        if (o->shape != ShapeType::Gear)  // (gear teeth use a stiff, non-bouncy contact)
-            changed |= ui::SliderFloat("Bounciness", &o->bounciness, 0.0f, 1.0f, "%.2f");
-        changed |= ui::Checkbox("Collisions", &o->collide);
-        ui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
-        ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
-        ui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
+        if (subHeader("Collisions", ImGuiTreeNodeFlags_DefaultOpen)) changed |= collisionSettings(*o);
+        if (subHeader("Look", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
+            ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
+            ui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
+        }
         {
             PhysicsObject now = *o;
             now.name = objWas.name;  // (the name is never copied)
@@ -1829,6 +1919,18 @@ void robotPage(App& app) {
         if (rd->servoPreset != presetWas && editor::selectionCount(app) > 1) {  // multi-edit
             for (uint32_t id : app.editor.robots)
                 if (RobotDesc* o = id != rd->id ? w.findRobot(id) : nullptr) o->servoPreset = rd->servoPreset;
+            w.changed();
+        }
+    }
+    {
+        const RobotDesc was = *rd;
+        if (robotCollisionSection(*rd)) {
+            for (uint32_t id : app.editor.robots)  // multi-edit: the changed setting
+                if (RobotDesc* o = id != rd->id && editor::selectionCount(app) > 1 ? w.findRobot(id) : nullptr) {
+                    if (rd->collisionGroups != was.collisionGroups) o->collisionGroups = rd->collisionGroups;
+                    if (rd->contactStiffness != was.contactStiffness) o->contactStiffness = rd->contactStiffness;
+                    if (rd->frictionScale != was.frictionScale) o->frictionScale = rd->frictionScale;
+                }
             w.changed();
         }
     }
@@ -3227,6 +3329,8 @@ bool g_popped[CAT_COUNT] = {};  // pages open in their own panel
 std::string pageTitle(int cat) { return std::string(kCategories[cat].name) + "###page" + std::to_string(cat); }
 
 void drawPage(App& app, int cat) {
+    static const char* scroll = std::getenv("BRT_SCROLL");  // (UI captures: scroll the page down this far, px)
+    if (scroll) ImGui::SetScrollY((float)atof(scroll));
     switch (cat) {
         case CAT_RENDER: renderPage(app); break;
         case CAT_CAMERA: cameraPage(app); break;

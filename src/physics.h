@@ -66,6 +66,14 @@ struct PhysicsObject {
     float bounciness = 0.1f;    // 0 = dead, 1 = very bouncy
     float damping = 0.02f;      // velocity damping (air drag)
     bool collide = true;
+    // Collisions (like Blender's rigid body Collisions panel). collisionGroups: the collision collections it is in
+    // (bit i = collection i + 1); two things collide only when they share a collection, the floor and the scene
+    // collide with all of them. contactStiffness: x Electro's default (higher sinks less into what it touches,
+    // lower is cushioned). spinFriction / rollingFriction (m): resist turning in place and rolling (0 = none).
+    uint32_t collisionGroups = 1;
+    float contactStiffness = 1.0f;
+    float spinFriction = 0.0f;
+    float rollingFriction = 0.0f;
 
     GearParams gear;  // shape == Gear (size is then derived: outer radius, outer radius, half thickness)
 
@@ -161,7 +169,13 @@ struct RobotDesc {
     // While simulating: joints the Robots page holds at a value (rad / m). Joints with a position servo use its
     // command instead (ctrl); torque motors get a PD torque; joints without a motor are set directly. Not saved.
     std::unordered_map<std::string, float> jointTarget;
+    // Collisions of all its parts: collision collections (as PhysicsObject; 1 = as the file says), contact stiffness
+    // and friction (x the file's).
+    uint32_t collisionGroups = 1;
+    float contactStiffness = 1.0f;
+    float frictionScale = 1.0f;
 };
+constexpr uint32_t kAllCollisionGroups = (1u << 20) - 1;  // (20 collections, as Blender)
 enum class ActuatorKind { Motor, Position, Velocity, Other };
 const char* actuatorKindName(ActuatorKind k);
 struct RobotJoint {

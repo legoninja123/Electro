@@ -1190,6 +1190,118 @@ int main(int argc, char** argv) {
                     std::filesystem::remove(path);
                 }
             }
+            // "select": selects the first object (or else the first robot) for UI captures (with BRT_PAGE).
+            if (app.opt.physScript == "select" && frameIndex == 20) {
+                PhysicsWorld& w = app.physics;
+                if (!w.objects().empty()) editor::select(app, w.objects().front().id, 0);
+                else if (!w.robots().empty()) editor::select(app, 0, w.robots().front().id);
+            }
+            // "collision": the Collisions settings act. Collections (a box in another collection falls through the
+            // block under it, onto the floor), rolling resistance (a ball stops), contact stiffness (a heavy box sinks
+            // more when softer), save + open keeps them; with --robot, the robot's stiffness makes its feet sink less.
+            if (app.opt.physScript == "collision") {
+                static int stage = 0, fails = 0;
+                static uint32_t B = 0, D = 0, E = 0, F = 0, G = 0, H = 0;
+                static float robotDepth1 = 0.0f;
+                PhysicsWorld& w = app.physics;
+                auto check = [&](const char* what, bool ok, float a, float b) {
+                    printf("COLLISION %-46s %s (%.4g, %.4g)%c", what, ok ? "ok" : "FAIL", a, b, 10);
+                    fails += !ok;
+                };
+                auto depthOf = [&](uint32_t obj, uint32_t robot) {
+                    std::vector<ContactInfo> cs;
+                    w.contacts(cs);
+                    float d = 0.0f;
+                    for (const ContactInfo& c : cs)
+                        if ((obj && (c.objectA == obj || c.objectB == obj)) || (robot && (c.robotA == robot || c.robotB == robot)))
+                            d = std::max(d, c.depth);
+                    return d;
+                };
+                bool robotReady = w.robots().empty() || (w.robotInfo(w.robots().front().id) && !w.compiling());
+                if (stage == 0 && robotReady) {
+                    auto box = [&](glm::vec3 p, float half, BodyType t) {
+                        uint32_t id = w.add(ShapeType::Box, p);
+                        PhysicsObject* o = w.find(id);
+                        o->size = glm::vec3(half), o->type = t, o->position = p;
+                        return id;
+                    };
+                    box(glm::vec3(0, -3, 0.25f), 0.25f, BodyType::Static);
+                    B = box(glm::vec3(0, -3, 1.0f), 0.1f, BodyType::Dynamic);
+                    box(glm::vec3(2, -3, 0.25f), 0.25f, BodyType::Static);
+                    D = box(glm::vec3(2, -3, 1.0f), 0.1f, BodyType::Dynamic);
+                    w.find(D)->collisionGroups = 2;
+                    for (int i = 0; i < 2; i++) {
+                        uint32_t id = w.add(ShapeType::Sphere, glm::vec3(-4, -6.0f - 2.0f * i, 0.1f));
+                        PhysicsObject* o = w.find(id);
+                        o->size = glm::vec3(0.1f), o->position = glm::vec3(-4, -6.0f - 2.0f * i, 0.1f);
+                        o->initialVelocity = glm::vec3(2, 0, 0), o->damping = 0.0f;
+                        o->rollingFriction = i ? 0.01f : 0.0f;
+                        (i ? F : E) = id;
+                    }
+                    G = box(glm::vec3(4, -3, 0.1f), 0.1f, BodyType::Dynamic);
+                    H = box(glm::vec3(4, -5, 0.1f), 0.1f, BodyType::Dynamic);
+                    w.find(G)->mass = w.find(H)->mass = 500.0f;
+                    w.find(H)->contactStiffness = 0.05f;
+                    physapp::play(app);
+                    stage = 1;
+                } else if (stage == 1 && w.simulating() && w.simTime() >= 3.0) {
+                    glm::vec3 p[6];
+                    glm::quat q;
+                    uint32_t ids[6] = {B, D, E, F, G, H};
+                    for (int i = 0; i < 6; i++) w.pose(ids[i], p[i], q);
+                    check("same collection: box rests on the block", std::fabs(p[0].z - 0.6f) < 0.02f, p[0].z, 0.6f);
+                    check("other collection: box falls through, onto the floor", std::fabs(p[1].z - 0.1f) < 0.02f, p[1].z, 0.1f);
+                    float rollE = p[2].x + 4.0f, rollF = p[3].x + 4.0f;
+                    check("rolling resistance: the ball rolls less far", rollF < 0.6f * rollE && rollF > 0.05f, rollF, rollE);
+                    // (resting boxes sleep: no contacts listed; how far they sank into the floor instead)
+                    float dG = 0.1f - p[4].z, dH = 0.1f - p[5].z;
+                    check("stiffness 0.05x: a box sinks deeper", dH > 4.0f * dG && dH > 1e-4f, dH * 1000.0f, dG * 1000.0f);
+                    if (!w.robots().empty()) robotDepth1 = depthOf(0, w.robots().front().id);
+                    physapp::stop(app);
+                    stage = 2;
+                } else if (stage == 2 && !w.simulating()) {
+                    // save + open keeps the settings
+                    RobotDesc* r = w.robots().empty() ? nullptr : w.findRobot(w.robots().front().id);
+                    if (r) r->contactStiffness = 5.0f, r->collisionGroups = 1 | 4, r->frictionScale = 1.5f;
+                    w.find(F)->spinFriction = 0.01f;
+                    std::string path = (std::filesystem::temp_directory_path() / "electro_coll_test.electro").string();
+                    std::vector<PhysicsObject> o0, o1;
+                    std::vector<RobotDesc> r0, r1;
+                    w.editorState(o0, r0);
+                    bool io = w.save(path) && w.load(path);
+                    w.editorState(o1, r1);
+                    std::filesystem::remove(path);
+                    bool same = io && o1.size() == o0.size();
+                    for (size_t i = 0; same && i < o0.size(); i++)
+                        same = o1[i].collisionGroups == o0[i].collisionGroups && o1[i].contactStiffness == o0[i].contactStiffness &&
+                               o1[i].spinFriction == o0[i].spinFriction && o1[i].rollingFriction == o0[i].rollingFriction;
+                    if (r)
+                        same &= r1.size() == 1 && r1[0].contactStiffness == 5.0f && r1[0].collisionGroups == 5u && r1[0].frictionScale == 1.5f;
+                    check("save + open keeps the settings", same, (float)o1.size(), (float)o0.size());
+                    stage = r ? 3 : 5;
+                } else if (stage == 3 && robotReady) {
+                    physapp::play(app);
+                    stage = 4;
+                } else if (stage == 4 && w.simulating() && w.simTime() >= 3.0) {
+                    float d5 = depthOf(0, w.robots().front().id);
+                    std::vector<ContactInfo> cs;
+                    w.contacts(cs);
+                    float held = 0.0f;  // (still standing on the floor: its contacts carry its weight)
+                    for (const ContactInfo& c : cs)
+                        if (c.robotA == w.robots().front().id || c.robotB == w.robots().front().id) held += c.force;
+                    const RobotInfo* ri = w.robotInfo(w.robots().front().id);
+                    float weight = (ri ? ri->mass : 1.0f) * 9.81f;
+                    check("robot stiffness 5x: its feet sink less", d5 < 0.7f * robotDepth1 && robotDepth1 > 0.0f && held > 0.5f * weight,
+                          d5 * 1000.0f, robotDepth1 * 1000.0f);
+                    printf("COLLISION   (robot contacts carry %.0f N of its %.0f N weight)%c", held, weight, 10);
+                    physapp::stop(app);
+                    stage = 5;
+                } else if (stage == 5) {
+                    printf("COLLISION %s (%d failed)%c", fails ? "FAILED" : "PASSED", fails, 10);
+                    fflush(stdout);
+                    stage = 6;
+                }
+            }
             // "robotcheck" (with --robot <file>): the robot test set's checks, one robot per run: it loads, every part is
             // found (urdf::report), its joints / motors / sensors, and 10 s of simulation without blowing up (no
             // "unstable" warning, nothing flies off or turns NaN). Prints ROBOTCHECK lines.

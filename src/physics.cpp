@@ -175,6 +175,22 @@ static int excludeTouchingAtRest(mjSpec* s) {
     return n;
 }
 
+// An object's contact settings in MuJoCo terms. Collision collections -> contype = conaffinity = the collection bits
+// (MuJoCo: two geoms collide when (contype1 & conaffinity2) | (contype2 & conaffinity1), i.e. when they share a bit).
+static int objectContactBits(const PhysicsObject& o) {
+    return o.collide ? (int)std::max<uint32_t>(o.collisionGroups & kAllCollisionGroups, 1u) : 0;
+}
+// Spin / rolling friction only act with more contact dimensions (4: + spin, 6: + rolling).
+static int objectCondim(const PhysicsObject& o) {
+    return o.rollingFriction > 0.0f ? 6 : o.spinFriction > 0.0f ? 4 : 3;
+}
+// Contact time constant: bounciness stiffens the contact (and lowers its damping); stiffness k = 1/tc^2, so x s
+// stiffer = tc / sqrt(s). (MuJoCo keeps tc >= 2 time steps.)
+static float objectContactTc(const PhysicsObject& o) {
+    float b = std::clamp(o.bounciness, 0.0f, 1.0f);
+    return (0.02f - 0.012f * b) / std::sqrt(std::clamp(o.contactStiffness, 0.01f, 100.0f));
+}
+
 static bool isWheelName(const char* name) {
     std::string n = name ? name : "";
     for (char& ch : n) ch = (char)std::tolower((unsigned char)ch);
@@ -547,6 +563,10 @@ struct PhysicsWorld::Impl {
     std::unordered_map<std::string, std::string> policyErrors;
     std::vector<RobotRt> robots;
     std::vector<uint32_t> geomRobot;  // geom id -> robot id (0 = none)
+    // every geom's contact values as compiled (robot collision settings scale these): friction, solref[0],
+    // solimp width, contype, conaffinity
+    std::vector<float> geomFric0, geomTc0, geomWidth0;
+    std::vector<int> geomType0, geomAff0;
 
     void release() {
         if (d) mj_deleteData(d);
@@ -802,8 +822,8 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
     x += "  <worldbody>\n";
     if (s.ground)
         x += fmt("    <geom name=\"ground\" type=\"plane\" size=\"0 0 1\" pos=\"0 0 %.9g\" friction=\"%.9g 0.005 0.0001\" "
-                 "solref=\"0.01 1\" solmix=\"0.001\"/>\n",
-                 s.groundHeight, std::max(s.groundFriction, 0.0f));
+                 "solref=\"0.01 1\" solmix=\"0.001\" contype=\"%d\" conaffinity=\"%d\"/>\n",
+                 s.groundHeight, std::max(s.groundFriction, 0.0f), (int)kAllCollisionGroups, (int)kAllCollisionGroups);
     for (const PhysicsObject& o : objects_) {
         if (o.shape == ShapeType::Gear) {
             x += gearXml(o, assets, actuators);
@@ -820,9 +840,10 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
         }
         // Bounciness -> contact damping ratio (1 = critically damped, no bounce); stiffer contacts when bouncy.
         float b = std::clamp(o.bounciness, 0.0f, 1.0f);
-        std::string geom = fmt("<geom name=\"g%u\" type=\"%s\" size=\"%s\" friction=\"%.9g 0.005 0.0001\" solref=\"%.9g %.9g\"%s",
-                               o.id, type, size.c_str(), std::max(o.friction, 0.0f), 0.02f - 0.012f * b, 1.0f - 0.96f * b,
-                               o.collide ? "" : " contype=\"0\" conaffinity=\"0\"");
+        std::string geom = fmt("<geom name=\"g%u\" type=\"%s\" size=\"%s\" friction=\"%.9g %.9g %.9g\" solref=\"%.9g %.9g\" condim=\"%d\"",
+                               o.id, type, size.c_str(), std::max(o.friction, 0.0f), std::max(o.spinFriction, 0.0f),
+                               std::max(o.rollingFriction, 0.0f), objectContactTc(o), 1.0f - 0.96f * b, objectCondim(o)) +
+                           fmt(" contype=\"%d\" conaffinity=\"%d\"", objectContactBits(o), objectContactBits(o));
         glm::quat q = glm::normalize(o.rotation);
         std::string pose = fmt("pos=\"%.9g %.9g %.9g\" quat=\"%.9g %.9g %.9g %.9g\"", o.position.x, o.position.y, o.position.z,
                                q.w, q.x, q.y, q.z);
@@ -847,8 +868,9 @@ std::string PhysicsWorld::buildXml(bool withWalker) const {
         x += fmt("    <body name=\"walker\" pos=\"%.9g %.9g %.9g\">"
                  "<joint name=\"walk_x\" type=\"slide\" axis=\"1 0 0\"/><joint name=\"walk_y\" type=\"slide\" axis=\"0 1 0\"/>"
                  "<joint name=\"walk_z\" type=\"slide\" axis=\"0 0 1\"/>"
-                 "<geom name=\"walker\" type=\"capsule\" size=\"%.9g %.9g\" mass=\"%.9g\" priority=\"1\" condim=\"1\" solref=\"0.01 1\"/></body>\n",
-                 c.x, c.y, c.z, r, half, std::max(s.walkerMass, 1.0f));
+                 "<geom name=\"walker\" type=\"capsule\" size=\"%.9g %.9g\" mass=\"%.9g\" priority=\"1\" condim=\"1\" solref=\"0.01 1\" "
+                 "contype=\"%d\" conaffinity=\"%d\"/></body>\n",
+                 c.x, c.y, c.z, r, half, std::max(s.walkerMass, 1.0f), (int)kAllCollisionGroups, (int)kAllCollisionGroups);
     }
     x += "  </worldbody>\n";
     if (!actuators.empty()) x += "  <actuator>\n" + actuators + "  </actuator>\n";
@@ -871,8 +893,8 @@ std::string PhysicsWorld::gearXml(const PhysicsObject& o, std::string& assets, s
     assets += fmt("    <mesh name=\"tooth%u\" vertex=\"", o.id) + verts + "\"/>\n";  // (fmt stops at 512 characters)
 
     float tc = gearSolref(settings.timestep);
-    std::string common = fmt("friction=\"%.9g 0.005 0.0001\" solref=\"%.9g 1\"%s", std::max(o.friction, 0.0f), tc,
-                             o.collide ? "" : " contype=\"0\" conaffinity=\"0\"");
+    std::string common = fmt("friction=\"%.9g 0.005 0.0001\" solref=\"%.9g 1\" contype=\"%d\" conaffinity=\"%d\"",
+                             std::max(o.friction, 0.0f), tc, objectContactBits(o), objectContactBits(o));
     glm::quat q = glm::normalize(o.rotation);
     std::string pose = fmt("pos=\"%.9g %.9g %.9g\" quat=\"%.9g %.9g %.9g %.9g\"", o.position.x, o.position.y, o.position.z, q.w, q.x,
                            q.y, q.z);
@@ -1168,6 +1190,8 @@ void PhysicsWorld::applyModel(void* result) {
                 break;
             }
     }
+    for (int g = I.sceneGeomBegin; g < I.sceneGeomEnd; g++)
+        if (m->geom_contype[g] || m->geom_conaffinity[g]) m->geom_contype[g] = m->geom_conaffinity[g] = (int)kAllCollisionGroups;
     I.walkerBody = mj_name2id(m, mjOBJ_BODY, "walker");
     I.walkerGeom = mj_name2id(m, mjOBJ_GEOM, "walker");
     if (I.walkerBody >= 0) {
@@ -1332,7 +1356,11 @@ bool PhysicsWorld::patchModel() {
             continue;
         }
         m->geom_friction[3 * mp.geom] = std::max(o.friction, 0.0f);
-        m->geom_solref[2 * mp.geom] = 0.02f - 0.012f * b;
+        m->geom_friction[3 * mp.geom + 1] = std::max(o.spinFriction, 0.0f);
+        m->geom_friction[3 * mp.geom + 2] = std::max(o.rollingFriction, 0.0f);
+        m->geom_condim[mp.geom] = objectCondim(o);
+        m->geom_contype[mp.geom] = m->geom_conaffinity[mp.geom] = objectContactBits(o);
+        m->geom_solref[2 * mp.geom] = objectContactTc(o);
         m->geom_solref[2 * mp.geom + 1] = 1.0f - 0.96f * b;
         if (o.type == BodyType::Dynamic) {
             int body = mp.body;
@@ -1377,6 +1405,7 @@ bool PhysicsWorld::patchGear(const PhysicsObject& o, const void* mapPtr) {
     if (body > 0)
         for (int gi = m->body_geomadr[body]; gi < m->body_geomadr[body] + m->body_geomnum[body]; gi++) {
             m->geom_friction[3 * gi] = std::max(o.friction, 0.0f);
+            m->geom_contype[gi] = m->geom_conaffinity[gi] = objectContactBits(o);
             m->geom_solref[2 * gi] = tc;
             m->geom_solref[2 * gi + 1] = 1.0f;
         }
@@ -2900,6 +2929,75 @@ bool PhysicsWorld::textureRGBA(int tex, int& w, int& h, std::vector<uint8_t>& rg
     return true;
 }
 
+// Whether a mesh file carries its own normals (an OBJ with "vn" lines): those were authored (or exported from CAD)
+// and are kept. STL and normal-less OBJ files get Electro's own (smoothMeshNormals). Cached per file.
+static bool meshFileHasNormals(const std::string& path) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, bool> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = cache.find(path); it != cache.end()) return it->second;
+    bool has = false;
+    std::string ext = std::filesystem::path(path).extension().string();
+    for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+    if (ext == ".obj") {
+        std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+        std::string line;
+        while (!has && std::getline(f, line)) has = line.size() > 3 && line[0] == 'v' && line[1] == 'n' && (line[2] == ' ' || line[2] == '\t');
+    }
+    cache[path] = has;
+    return has;
+}
+
+// Smooth normals with hard edges kept, like Blender's "Smooth by Angle": each triangle corner averages the normals
+// of the triangles around that point (corners welded by position) that are within `crease` of its own triangle, each
+// weighted by its angle at that corner. Averaging every triangle (what MuJoCo does for files without normals) bends
+// the normals of flat faces toward the faces across a hard CAD edge: dark gradients and blotches, worst on the long
+// thin triangles of CAD exports. `c` holds 3 corners per triangle; returns 3 normals per triangle.
+static std::vector<glm::vec3> smoothMeshNormals(const std::vector<glm::vec3>& c, float creaseDeg) {
+    size_t nf = c.size() / 3;
+    std::vector<glm::vec3> fnrm(nf), out(c.size());
+    std::vector<float> ang(c.size(), 0.0f);
+    glm::vec3 lo(1e30f), hi(-1e30f);
+    for (const glm::vec3& p : c) lo = glm::min(lo, p), hi = glm::max(hi, p);
+    for (size_t f = 0; f < nf; f++) {
+        const glm::vec3* t = &c[3 * f];
+        glm::vec3 n = glm::cross(t[1] - t[0], t[2] - t[0]);
+        float l = glm::length(n);
+        fnrm[f] = l > 1e-20f ? n / l : glm::vec3(0.0f);
+        if (l <= 1e-20f) continue;  // (degenerate: takes no part in the averages)
+        for (int k = 0; k < 3; k++) {
+            glm::vec3 a = t[(k + 1) % 3] - t[k], b = t[(k + 2) % 3] - t[k];
+            float la = glm::length(a), lb = glm::length(b);
+            ang[3 * f + k] = la > 0 && lb > 0 ? std::acos(std::clamp(glm::dot(a, b) / (la * lb), -1.0f, 1.0f)) : 0.0f;
+        }
+    }
+    // weld corners by position (a grid of 1e-5 of the mesh size; MuJoCo's own vertex merge already joins most)
+    float cell = std::max(glm::length(hi - lo) * 1e-5f, 1e-9f);
+    std::unordered_map<uint64_t, std::vector<uint32_t>> at;
+    at.reserve(c.size());
+    auto key = [&](const glm::vec3& p) {
+        glm::ivec3 q = glm::ivec3(glm::floor((p - lo) / cell + 0.5f));
+        return ((uint64_t)(uint32_t)q.x * 73856093ull) ^ ((uint64_t)(uint32_t)q.y * 19349663ull << 21) ^ ((uint64_t)(uint32_t)q.z * 83492791ull << 42);
+    };
+    for (uint32_t i = 0; i < (uint32_t)c.size(); i++) at[key(c[i])].push_back(i);
+    float cosCrease = std::cos(glm::radians(creaseDeg));
+    for (size_t i = 0; i < c.size(); i++) {
+        glm::vec3 own = fnrm[i / 3];
+        if (glm::dot(own, own) == 0.0f) {
+            out[i] = glm::vec3(0, 0, 1);
+            continue;
+        }
+        glm::vec3 sum(0.0f);
+        for (uint32_t j : at[key(c[i])]) {
+            const glm::vec3& o = fnrm[j / 3];
+            if (glm::dot(o, own) >= cosCrease) sum += o * ang[j];
+        }
+        float l = glm::length(sum);
+        out[i] = l > 1e-12f ? sum / l : own;
+    }
+    return out;
+}
+
 bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>& N, std::vector<float>* UV) const {
     const Impl& I = *impl_;
     const mjModel* m = I.m;
@@ -2915,22 +3013,38 @@ bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>&
     int ta = m->mesh_texcoordadr[mesh], tn = m->mesh_texcoordnum[mesh];
     bool withUV = UV && ta >= 0 && tn > 0 && m->mesh_facetexcoord;
     if (UV) UV->clear();
+    std::vector<glm::vec3> corners((size_t)fn * 3);
     for (int f = 0; f < fn; f++) {
         const int* vi = m->mesh_face + 3 * (fa + f);
-        glm::vec3 c[3];
-        for (int k = 0; k < 3; k++) c[k] = glm::vec3(m->mesh_vert[3 * (va + vi[k])], m->mesh_vert[3 * (va + vi[k]) + 1], m->mesh_vert[3 * (va + vi[k]) + 2]);
+        for (int k = 0; k < 3; k++) {
+            const float* v = m->mesh_vert + 3 * (va + vi[k]);
+            corners[3 * f + k] = glm::vec3(v[0], v[1], v[2]);
+        }
+    }
+    // the file's own normals when it has them, else smooth-by-angle ones (30 degrees, Blender's default)
+    std::string file = m->mesh_pathadr && m->mesh_pathadr[mesh] >= 0 ? std::string(m->paths + m->mesh_pathadr[mesh]) : "";
+    bool fileNormals = nn > 0 && m->mesh_facenormal && !file.empty() && meshFileHasNormals(file);
+    static const float crease = [] {
+        const char* e = std::getenv("BRT_SMOOTH_ANGLE");  // (A/B tests; negative: MuJoCo's normals as they are)
+        return e ? (float)std::atof(e) : 30.0f;
+    }();
+    if (crease < 0.0f) fileNormals = nn > 0 && m->mesh_facenormal;
+    std::vector<glm::vec3> smooth;
+    if (!fileNormals) smooth = smoothMeshNormals(corners, crease);
+    for (int f = 0; f < fn; f++) {
+        const glm::vec3* c = &corners[3 * f];
         glm::vec3 fnrm = glm::cross(c[1] - c[0], c[2] - c[0]);
         fnrm = glm::length(fnrm) > 1e-20f ? glm::normalize(fnrm) : glm::vec3(0, 0, 1);
         const int* ni = m->mesh_facenormal ? m->mesh_facenormal + 3 * (fa + f) : nullptr;
         for (int k = 0; k < 3; k++) {
             P.insert(P.end(), {c[k].x, c[k].y, c[k].z});
             glm::vec3 n = fnrm;
-            if (ni && nn > 0 && ni[k] >= 0 && ni[k] < nn) {
+            if (!fileNormals) {
+                n = smooth[3 * f + k];
+            } else if (ni[k] >= 0 && ni[k] < nn) {
                 const float* q = m->mesh_normal + 3 * (na + ni[k]);
                 glm::vec3 s(q[0], q[1], q[2]);
-                // MuJoCo smooths across hard CAD edges (STL): keep the smooth normal only near the face's own
-                // (40 degree crease), else shading turns into dark blotches on flat faces with long thin triangles
-                if (glm::dot(s, s) > 1e-12f && glm::dot(glm::normalize(s), fnrm) > 0.766f) n = glm::normalize(s);
+                if (glm::dot(s, s) > 1e-12f && glm::dot(s, fnrm) > 0.0f) n = glm::normalize(s);  // (flipped ones: flat)
             }
             N.insert(N.end(), {n.x, n.y, n.z});
             if (withUV) {
@@ -2949,6 +3063,18 @@ void PhysicsWorld::mapRobots() {
     const mjModel* m = I.m;
     I.robots.clear();
     I.geomRobot.assign(m->ngeom, 0);
+    I.geomFric0.resize(m->ngeom);
+    I.geomTc0.resize(m->ngeom);
+    I.geomWidth0.resize(m->ngeom);
+    I.geomType0.resize(m->ngeom);
+    I.geomAff0.resize(m->ngeom);
+    for (int g = 0; g < m->ngeom; g++) {
+        I.geomFric0[g] = (float)m->geom_friction[3 * g];
+        I.geomTc0[g] = (float)m->geom_solref[2 * g];
+        I.geomWidth0[g] = (float)m->geom_solimp[mjNIMP * g + 2];
+        I.geomType0[g] = m->geom_contype[g];
+        I.geomAff0[g] = m->geom_conaffinity[g];
+    }
     robotVisuals_.clear();
     std::vector<uint32_t> bodyRobot(m->nbody, 0);
     std::unordered_map<uint32_t, size_t> rtIndex;
@@ -3136,6 +3262,26 @@ void PhysicsWorld::applyRobotParams(bool poses) {
     Impl& I = *impl_;
     mjModel* m = I.m;
     mjData* d = I.d;
+    // collision settings of each robot's parts, from the values the file compiled to
+    if ((int)I.geomFric0.size() == m->ngeom && (int)I.geomRobot.size() == m->ngeom) {
+        std::unordered_map<uint32_t, const RobotDesc*> byId;
+        for (const RobotDesc& r : robots_) byId[r.id] = &r;
+        for (int g = 0; g < m->ngeom; g++) {
+            auto it = I.geomRobot[g] ? byId.find(I.geomRobot[g]) : byId.end();
+            if (it == byId.end()) continue;
+            const RobotDesc& r = *it->second;
+            m->geom_friction[3 * g] = I.geomFric0[g] * std::clamp(r.frictionScale, 0.0f, 10.0f);
+            float s = std::clamp(r.contactStiffness, 0.01f, 100.0f), tc = I.geomTc0[g];
+            // stiffer: a shorter time constant (k = 1/tc^2, negative: k itself) and a thinner soft zone (the depth over
+            // which the contact firms up: files with soft feet, e.g. Menagerie's quadrupeds, set it to a few cm)
+            m->geom_solref[2 * g] = tc > 0.0f ? tc / std::sqrt(s) : tc * s;
+            m->geom_solimp[mjNIMP * g + 2] = std::max(I.geomWidth0[g] / s, 1e-5f);
+            uint32_t bits = r.collisionGroups & kAllCollisionGroups;
+            bool custom = bits != 1 && bits != 0 && (I.geomType0[g] || I.geomAff0[g]);
+            m->geom_contype[g] = custom ? (int)bits : I.geomType0[g];
+            m->geom_conaffinity[g] = custom ? (int)bits : I.geomAff0[g];
+        }
+    }
     for (auto& rt : I.robots) {
         RobotDesc* rd = findRobot(rt.info.id);
         if (!rd) continue;

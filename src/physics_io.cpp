@@ -31,6 +31,8 @@ bool PhysicsWorld::save(const std::string& path) const {
         for (auto& [k, v] : r.jointServo) fprintf(f, "rjservo %s\t%s\n", k.c_str(), v.c_str());
         if (r.hidden) fprintf(f, "rhidden\n");
         if (!r.folder.empty()) fprintf(f, "rfolder %s\n", r.folder.c_str());
+        if (r.collisionGroups != 1 || r.contactStiffness != 1.0f || r.frictionScale != 1.0f)
+            fprintf(f, "rcoll %u %.9g %.9g\n", r.collisionGroups, r.contactStiffness, r.frictionScale);
     }
     for (const PhysicsObject& o : objects_) {
         glm::quat q = glm::normalize(o.rotation);
@@ -40,6 +42,8 @@ bool PhysicsWorld::save(const std::string& path) const {
                 o.damping, (int)o.collide, o.color.r, o.color.g, o.color.b, o.roughness, o.metallic, o.name.c_str());
         if (o.hidden) fprintf(f, "ohidden\n");
         if (!o.folder.empty()) fprintf(f, "ofolder %s\n", o.folder.c_str());
+        if (o.collisionGroups != 1 || o.contactStiffness != 1.0f || o.spinFriction != 0.0f || o.rollingFriction != 0.0f)
+            fprintf(f, "ocoll %u %.9g %.9g %.9g\n", o.collisionGroups, o.contactStiffness, o.spinFriction, o.rollingFriction);
         if (o.shape == ShapeType::Gear) {
             // (ids are renumbered on load: the partner is saved as its position in the list, 1-based)
             unsigned partner = 0;
@@ -97,6 +101,14 @@ bool PhysicsWorld::load(const std::string& path) {
             std::getline(ls >> std::ws, robs.back().folder);
         } else if (tag == "ofolder" && !objs.empty()) {
             std::getline(ls >> std::ws, objs.back().folder);
+        } else if (tag == "ocoll" && !objs.empty()) {
+            PhysicsObject& o = objs.back();
+            ls >> o.collisionGroups >> o.contactStiffness >> o.spinFriction >> o.rollingFriction;
+            if (!(o.collisionGroups & kAllCollisionGroups)) o.collisionGroups = 1;
+        } else if (tag == "rcoll" && !robs.empty()) {
+            RobotDesc& r = robs.back();
+            ls >> r.collisionGroups >> r.contactStiffness >> r.frictionScale;
+            if (!(r.collisionGroups & kAllCollisionGroups)) r.collisionGroups = 1;
         } else if (tag == "ohidden" && !objs.empty()) {
             objs.back().hidden = true;
         } else if (tag == "rpolicy" && !robs.empty()) {
@@ -176,6 +188,9 @@ bool PhysicsWorld::load(const std::string& path) {
             d->folder = r.folder;
             d->servoPreset = r.servoPreset;
             d->jointServo = r.jointServo;
+            d->collisionGroups = r.collisionGroups;
+            d->contactStiffness = r.contactStiffness;
+            d->frictionScale = r.frictionScale;
             if (!r.name.empty()) d->name = r.name;
         }
     }
