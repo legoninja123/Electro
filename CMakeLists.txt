@@ -33,7 +33,10 @@ FetchContent_Declare(glm
 FetchContent_Declare(imgui
   URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.8-docking.tar.gz
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR _header_only)
-FetchContent_MakeAvailable(glfw meshoptimizer vma glm imgui)
+FetchContent_Declare(nlohmann_json
+  URL https://github.com/nlohmann/json/archive/refs/tags/v3.11.3.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR _header_only)
+FetchContent_MakeAvailable(glfw meshoptimizer vma glm imgui nlohmann_json)
 
 add_library(imgui STATIC
   ${imgui_SOURCE_DIR}/imgui.cpp
@@ -132,14 +135,17 @@ add_executable(blender_rt
   src/physics_app.cpp
   src/physics_io.cpp
   src/transform_gizmo.cpp
+  src/training.cpp
   src/vma_impl.cpp)
-target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo)
+target_include_directories(blender_rt PRIVATE src ${vma_SOURCE_DIR}/include ${glm_SOURCE_DIR} ${meshoptimizer_SOURCE_DIR}/demo
+  ${nlohmann_json_SOURCE_DIR}/single_include)
 target_link_libraries(blender_rt PRIVATE Vulkan::Vulkan glfw meshoptimizer imgui ws2_32 comdlg32
   ${CMAKE_SOURCE_DIR}/third_party/mujoco/lib/mujoco.lib)
 target_compile_definitions(blender_rt PRIVATE
   GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL
   NOMINMAX WIN32_LEAN_AND_MEAN
-  BRT_MUJOCO_MODELS="${CMAKE_SOURCE_DIR}/third_party/mujoco/model")
+  BRT_MUJOCO_MODELS="${CMAKE_SOURCE_DIR}/third_party/mujoco/model"
+  BRT_PROJECT_ROOT="${CMAKE_SOURCE_DIR}")
 if(MINGW)
   target_link_options(blender_rt PRIVATE -static)
 endif()

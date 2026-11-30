@@ -9,10 +9,11 @@ from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
 from brt_env import BrtEnv
+from stream import Stream, fmt
 
 
 class TimeUp(Exception):
-    """Raised from step() once the wall-clock deadline has passed (time-limited training runs)."""
+    """Raised from step() once the wall-clock deadline has passed or the engine asked to stop."""
 
 
 class RslEnv(VecEnv):
@@ -27,6 +28,65 @@ class RslEnv(VecEnv):
         self.cfg = self.env.task
         self._obs = self.env.reset()
         self.deadline = None  # time.time() value after which step() raises TimeUp
+        self.stream: Stream | None = None
+        self.view = 0
+        self.steps_per_iteration = 24
+
+    # ------------------------------------------------------------------ live link to the engine
+    def attach_stream(self, stream: Stream, view: int, steps_per_iteration: int, robot: str):
+        self.stream, self.view, self.steps_per_iteration = stream, min(view, self.num_envs), steps_per_iteration
+        m = self.env.model
+        types = {0: "free", 1: "ball", 2: "slide", 3: "hinge"}
+        import mujoco
+
+        joints = []
+        for j in range(m.njnt):
+            name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, j) or ("<free>" if m.jnt_type[j] == 0 else f"joint{j}")
+            joints.append(f"{name}:{m.jnt_qposadr[j]}:{types[int(m.jnt_type[j])]}")
+        stream.send(f"HELLO task={self.cfg['name']} envs={self.num_envs} view={self.view} dt={fmt(self.env.dt)} robot={robot}")
+        stream.send("JOINTS " + " ".join(joints))
+        self._t0 = time.time()
+        self._calls = 0
+        self._reset_window()
+
+    def _reset_window(self):
+        self._w_rew = 0.0
+        self._w_n = 0
+        self._w_speed = []
+        self._w_turn = []
+        self._w_eplen = []
+        self._w_falls = []
+        self._w_terms = {}
+
+    def _stream_step(self, rew, done, info):
+        s = self.stream
+        s.poll()
+        if s.stop_requested:
+            raise TimeUp()
+        for k in range(self.view):
+            s.send(f"POSE {k} " + " ".join(fmt(v) for v in self.env.qpos[k]))
+        self._calls += 1
+        self._w_rew += float(rew.mean())
+        self._w_n += 1
+        self._w_speed.append(info["speed_error"])
+        self._w_turn.append(info["turn_error"])
+        if "episode" in info:
+            self._w_eplen.append(info["episode_length_s"])
+            ended = max(1, int(done.sum()))
+            self._w_falls.append(float((info["fell"] & ~info["time_outs"]).sum()) / ended)
+            for k, v in info["episode"].items():
+                self._w_terms.setdefault(k, []).append(v)
+        if self._calls % self.steps_per_iteration == 0:
+            el = time.time() - self._t0
+            steps = self._calls * self.num_envs
+            parts = [f"it={self._calls // self.steps_per_iteration}", f"steps={steps}", f"sps={fmt(steps / max(el, 1e-6))}",
+                     f"elapsed={fmt(el)}", f"reward={fmt(self._w_rew / max(self._w_n, 1))}",
+                     f"speed_err={fmt(np.mean(self._w_speed))}", f"turn_err={fmt(np.mean(self._w_turn))}"]
+            if self._w_eplen:
+                parts += [f"eplen={fmt(np.mean(self._w_eplen))}", f"falls={fmt(np.mean(self._w_falls))}"]
+            parts += [f"term:{k}={fmt(np.mean(v))}" for k, v in self._w_terms.items()]
+            s.send("STAT " + " ".join(parts))
+            self._reset_window()
 
     # rsl_rl reads / writes the episode clocks through this attribute
     @property
@@ -51,6 +111,8 @@ class RslEnv(VecEnv):
             raise TimeUp()
         obs, rew, done, info = self.env.step(actions.detach().cpu().numpy())
         self._obs = obs
+        if self.stream is not None:
+            self._stream_step(rew, done, info)
         extras = {"time_outs": torch.from_numpy(info["time_outs"]).to(self.device)}
         if "episode" in info:  # episodes ended this step: their per-term reward rates and length
             log = {f"/reward/{k}": v for k, v in info["episode"].items()}

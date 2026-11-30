@@ -111,6 +111,7 @@ struct RobotDesc {
     std::unordered_map<std::string, float> initPose;   // joint -> starting value (hinge: rad, slide: m)
     std::unordered_map<std::string, float> ctrl;       // actuator -> control input (target / torque / speed)
     std::unordered_map<std::string, glm::vec2> gains;  // servo actuator -> (kp, kv) overrides
+    bool transient = false;  // shown only (e.g. the training view): never saved with the physics scene
 };
 enum class ActuatorKind { Motor, Position, Velocity, Other };
 const char* actuatorKindName(ActuatorKind k);
@@ -240,6 +241,9 @@ public:
     float actuatorForce(int index) const;
     int sensorValues(const RobotSensor& s, float* out, int maxCount) const;
     void resetRobotPose(uint32_t id);  // back to the starting pose while simulating
+    // Poses a robot from outside (editor only, no simulation): its first root body's world pose and joint values
+    // (index into RobotInfo::joints -> value). False until the robot is in the compiled model.
+    bool setRobotPose(uint32_t id, const glm::vec3& rootPos, const glm::quat& rootRot, const std::vector<std::pair<int, float>>& joints);
     // Grab a robot part (body from a RayHit) during the simulation.
     void beginGrabBody(int body, const glm::vec3& worldPoint);
     // Rendering of robot parts: the list changes when the model is recompiled (modelGeneration()).

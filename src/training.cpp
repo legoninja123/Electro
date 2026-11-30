@@ -1,0 +1,671 @@
+// Robot training from inside Blender RT (see training.h).
+#include "training.h"
+
+#include "app.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#ifndef BRT_PROJECT_ROOT
+#define BRT_PROJECT_ROOT "."
+#endif
+
+namespace fs = std::filesystem;
+using json = nlohmann::ordered_json;  // (keeps the file's key order)
+
+namespace train {
+namespace {
+
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+std::string stripAnsi(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\x1b') {
+            while (i < s.size() && !isalpha((unsigned char)s[i])) i++;
+            continue;
+        }
+        if (s[i] != '\r') o += s[i];
+    }
+    return o;
+}
+
+// Starts a hidden process with stdout / stderr going to logPath. Only the log handle is inherited (not the engine's
+// sockets, which would otherwise keep its ports busy after it exits).
+HANDLE launch(const std::string& cmdline, const std::string& cwd, const std::string& logPath, std::string& err) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE log = CreateFileW(widen(logPath).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (log == INVALID_HANDLE_VALUE) {
+        err = "cannot create " + logPath;
+        return nullptr;
+    }
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> attrBuf(size);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    InitializeProcThreadAttributeList(attrs, 1, 0, &size);
+    HANDLE inherit[1] = {log};
+    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput = log;
+    si.StartupInfo.hStdError = log;
+    si.StartupInfo.hStdInput = nullptr;
+    si.lpAttributeList = attrs;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = widen(cmdline);
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                             nullptr, widen(cwd).c_str(), &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrs);
+    CloseHandle(log);
+    if (!ok) {
+        err = "could not start: " + cmdline + " (error " + std::to_string(GetLastError()) + ")";
+        return nullptr;
+    }
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+bool exited(HANDLE h, DWORD* code = nullptr) {
+    if (!h) return true;
+    if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) return false;
+    if (code) GetExitCodeProcess(h, code);
+    return true;
+}
+
+std::string quote(const std::string& s) { return "\"" + s + "\""; }
+
+// Float -> double with 6 significant digits (so 0.6f is written as 0.6, not 0.6000000238418579).
+double r6(float v) {
+    char b[32];
+    snprintf(b, sizeof(b), "%.6g", v);
+    return atof(b);
+}
+
+float jf(const json& j, const char* k, float def) { return j.contains(k) && j[k].is_number() ? j[k].get<float>() : def; }
+void jr(const json& j, const char* k, float* out) {
+    if (j.contains(k) && j[k].is_array() && j[k].size() == 2) out[0] = j[k][0].get<float>(), out[1] = j[k][1].get<float>();
+}
+
+}  // namespace
+
+struct Training::Impl {
+    json doc;  // the loaded task file (fields not edited here are kept)
+    SOCKET listenSock = INVALID_SOCKET, client = INVALID_SOCKET;
+    std::string rx;
+    HANDLE proc = nullptr, clipProc = nullptr, tbProc = nullptr;
+    double stopAskedAt = 0.0, nextLogRead = 0.0, tbOpenAt = 0.0;
+    std::string logPath, clipOut;
+    bool wsa = false;
+
+    void closeSockets() {
+        if (client != INVALID_SOCKET) closesocket(client);
+        if (listenSock != INVALID_SOCKET) closesocket(listenSock);
+        client = listenSock = INVALID_SOCKET;
+        rx.clear();
+    }
+    void send(const char* text) {
+        if (client != INVALID_SOCKET) ::send(client, text, (int)strlen(text), 0);
+    }
+};
+
+Training::Training() : impl_(new Impl) {
+    root = fs::path(BRT_PROJECT_ROOT).lexically_normal().string();
+    WSADATA wd;
+    impl_->wsa = WSAStartup(MAKEWORD(2, 2), &wd) == 0;
+}
+
+Training::~Training() {
+    shutdown(nullptr);
+    if (impl_->wsa) WSACleanup();
+    delete impl_;
+}
+
+// ------------------------------------------------------------------ tasks
+void Training::scanTasks() {
+    taskFiles.clear();
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::path(root) / "tasks", ec))
+        if (e.is_regular_file() && e.path().extension() == ".json") taskFiles.push_back(e.path().filename().string());
+    std::sort(taskFiles.begin(), taskFiles.end());
+}
+
+std::string Training::taskPath() const {
+    if (taskIndex < 0 || taskIndex >= (int)taskFiles.size()) return {};
+    return (fs::path(root) / "tasks" / taskFiles[taskIndex]).string();
+}
+
+bool Training::loadTask(int index, std::string& err) {
+    if (index < 0 || index >= (int)taskFiles.size()) return false;
+    std::ifstream f(fs::path(root) / "tasks" / taskFiles[index]);
+    if (!f) {
+        err = "cannot open " + taskFiles[index];
+        return false;
+    }
+    json d;
+    try {
+        d = json::parse(f);
+    } catch (const std::exception& e) {
+        err = taskFiles[index] + ": " + e.what();
+        return false;
+    }
+    TaskSettings t;
+    t.name = d.value("name", fs::path(taskFiles[index]).stem().string());
+    t.description = d.value("description", "");
+    t.robot = d.value("robot", "");
+    if (d.contains("physics")) t.physicsDt = jf(d["physics"], "timestep", t.physicsDt);
+    if (d.contains("control")) {
+        const json& c = d["control"];
+        t.controlDt = jf(c, "dt", t.controlDt);
+        t.kp = jf(c, "kp", t.kp);
+        t.kd = jf(c, "kd", t.kd);
+        t.actionScale = jf(c, "action_scale", t.actionScale);
+    }
+    if (d.contains("commands")) {
+        const json& c = d["commands"];
+        jr(c, "lin_vel_x", t.velX);
+        jr(c, "lin_vel_y", t.velY);
+        jr(c, "ang_vel_z", t.yawRate);
+        t.zeroProb = jf(c, "zero_prob", t.zeroProb);
+        t.resampleS = jf(c, "resample_s", t.resampleS);
+    }
+    if (d.contains("rewards"))
+        for (auto& [k, v] : d["rewards"].items())
+            if (v.is_object() && v.contains("weight")) t.rewardWeights.push_back({k, v["weight"].get<float>()});
+    if (d.contains("termination")) {
+        const json& c = d["termination"];
+        t.episodeS = jf(c, "episode_s", t.episodeS);
+        t.maxTiltDeg = jf(c, "max_tilt_deg", t.maxTiltDeg);
+        t.minBaseHeight = jf(c, "min_base_height", t.minBaseHeight);
+    }
+    if (d.contains("randomization")) {
+        const json& c = d["randomization"];
+        jr(c, "friction", t.friction);
+        jr(c, "added_base_mass", t.addedMass);
+        t.pushes = c.contains("push_interval_s");
+        jr(c, "push_interval_s", t.pushInterval);
+        t.pushSpeed = jf(c, "push_speed", t.pushSpeed);
+    }
+    impl_->doc = std::move(d);
+    task = std::move(t);
+    taskIndex = index;
+    taskDirty = false;
+    return true;
+}
+
+bool Training::saveTask(const std::string& fileName, std::string& err) {
+    json& d = impl_->doc;
+    const TaskSettings& t = task;
+    std::string stem = fs::path(fileName).stem().string();
+    d["name"] = stem;
+    d["physics"]["timestep"] = r6(t.physicsDt);
+    d["control"]["dt"] = r6(t.controlDt);
+    d["control"]["kp"] = r6(t.kp);
+    d["control"]["kd"] = r6(t.kd);
+    d["control"]["action_scale"] = r6(t.actionScale);
+    d["commands"]["lin_vel_x"] = {r6(t.velX[0]), r6(t.velX[1])};
+    d["commands"]["lin_vel_y"] = {r6(t.velY[0]), r6(t.velY[1])};
+    d["commands"]["ang_vel_z"] = {r6(t.yawRate[0]), r6(t.yawRate[1])};
+    d["commands"]["zero_prob"] = r6(t.zeroProb);
+    d["commands"]["resample_s"] = r6(t.resampleS);
+    for (const auto& [k, w] : t.rewardWeights) d["rewards"][k]["weight"] = r6(w);
+    d["termination"]["episode_s"] = r6(t.episodeS);
+    d["termination"]["max_tilt_deg"] = r6(t.maxTiltDeg);
+    d["termination"]["min_base_height"] = r6(t.minBaseHeight);
+    d["randomization"]["friction"] = {r6(t.friction[0]), r6(t.friction[1])};
+    d["randomization"]["added_base_mass"] = {r6(t.addedMass[0]), r6(t.addedMass[1])};
+    if (t.pushes) {
+        d["randomization"]["push_interval_s"] = {r6(t.pushInterval[0]), r6(t.pushInterval[1])};
+        d["randomization"]["push_speed"] = r6(t.pushSpeed);
+    } else {
+        d["randomization"].erase("push_interval_s");
+    }
+    fs::path path = fs::path(root) / "tasks" / (stem + ".json");
+    std::ofstream f(path);
+    if (!f) {
+        err = "cannot write " + path.string();
+        return false;
+    }
+    f << d.dump(2) << "\n";
+    f.close();
+    task.name = stem;
+    scanTasks();
+    for (int i = 0; i < (int)taskFiles.size(); i++)
+        if (taskFiles[i] == stem + ".json") taskIndex = i;
+    taskDirty = false;
+    return true;
+}
+
+// ------------------------------------------------------------------ training run
+bool Training::start(App& app, std::string& err) {
+    Impl& I = *impl_;
+    if (busy()) {
+        err = "a training run is already going";
+        return false;
+    }
+    if (taskIndex < 0) {
+        err = "no task selected";
+        return false;
+    }
+    if (taskDirty && !saveTask(taskFiles[taskIndex], err)) return false;
+    fs::path py = fs::path(root) / ".venv" / "Scripts" / "python.exe";
+    if (!fs::exists(py)) {
+        err = "Python environment not found: " + py.string();
+        return false;
+    }
+    // Link: the engine listens on a free local port, the trainer connects to it.
+    I.closeSockets();
+    I.listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int alen = sizeof(addr);
+    if (I.listenSock == INVALID_SOCKET || bind(I.listenSock, (sockaddr*)&addr, sizeof(addr)) != 0 ||
+        listen(I.listenSock, 1) != 0 || getsockname(I.listenSock, (sockaddr*)&addr, &alen) != 0) {
+        err = "could not open the training link";
+        I.closeSockets();
+        return false;
+    }
+    u_long nb = 1;
+    ioctlsocket(I.listenSock, FIONBIO, &nb);
+    SetHandleInformation((HANDLE)I.listenSock, HANDLE_FLAG_INHERIT, 0);
+    int port = ntohs(addr.sin_port);
+
+    std::error_code ec;
+    fs::create_directories(fs::path(root) / "runs", ec);
+    I.logPath = (fs::path(root) / "runs" / "_trainer.log").string();
+    char extra[160];
+    if (minutes > 0.0f) snprintf(extra, sizeof(extra), "--minutes %.2f", minutes);
+    else snprintf(extra, sizeof(extra), "--iterations 100000000");
+    std::string cmd = quote(py.string()) + " -u -I tools\\train\\train.py --task " + quote("tasks\\" + taskFiles[taskIndex]) +
+                      " --envs " + std::to_string(envs) + " " + extra + " --stream 127.0.0.1:" + std::to_string(port) +
+                      " --view " + std::to_string(std::clamp(viewRobots, 0, 16));
+    I.proc = launch(cmd, root, I.logPath, err);
+    if (!I.proc) {
+        I.closeSockets();
+        return false;
+    }
+    removeViewRobots(app);
+    stats_.clear();
+    terms_.clear();
+    logTail_.clear();
+    runDir_.clear();
+    // The live view stands where the view centre is, on the ground.
+    viewOrigin_ = app.camera.pivot;
+    viewOrigin_.z = app.physics.settings.ground ? app.physics.settings.groundHeight : 0.0f;
+    state_ = State::Starting;
+    status_ = "Starting the trainer (loading PyTorch and building " + std::to_string(envs) + " robots)...";
+    return true;
+}
+
+void Training::stop() {
+    if (state_ != State::Starting && state_ != State::Training) return;
+    impl_->send("STOP\n");
+    impl_->stopAskedAt = now();
+    state_ = State::Stopping;
+    status_ = "Stopping: saving the model...";
+}
+
+void Training::shutdown(App* app) {
+    Impl& I = *impl_;
+    if (I.proc && !exited(I.proc)) {
+        I.send("STOP\n");
+        if (WaitForSingleObject(I.proc, 15000) != WAIT_OBJECT_0) TerminateProcess(I.proc, 1);
+    }
+    for (HANDLE* h : {&I.proc, &I.clipProc, &I.tbProc}) {
+        if (*h) {
+            if (h != &I.proc && !exited(*h)) TerminateProcess(*h, 0);
+            CloseHandle(*h);
+            *h = nullptr;
+        }
+    }
+    I.closeSockets();
+    if (app) removeViewRobots(*app);
+}
+
+void Training::update(App& app) {
+    Impl& I = *impl_;
+    double t = now();
+    // ---- link
+    if (I.listenSock != INVALID_SOCKET && I.client == INVALID_SOCKET) {
+        SOCKET c = accept(I.listenSock, nullptr, nullptr);
+        if (c != INVALID_SOCKET) {
+            u_long nb = 1;
+            ioctlsocket(c, FIONBIO, &nb);
+            SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
+            I.client = c;
+        }
+    }
+    if (I.client != INVALID_SOCKET) {
+        char buf[65536];
+        for (;;) {
+            int n = recv(I.client, buf, sizeof(buf), 0);
+            if (n > 0) {
+                I.rx.append(buf, n);
+                continue;
+            }
+            if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+                closesocket(I.client);
+                I.client = INVALID_SOCKET;
+            }
+            break;
+        }
+        size_t pos;
+        while ((pos = I.rx.find('\n')) != std::string::npos) {
+            std::string line = I.rx.substr(0, pos);
+            I.rx.erase(0, pos + 1);
+            handleLine(app, line);
+        }
+    }
+    // ---- trainer process
+    if (I.proc) {
+        DWORD code = 0;
+        if (exited(I.proc, &code)) {
+            CloseHandle(I.proc);
+            I.proc = nullptr;
+            I.closeSockets();
+            if (code == 0) {
+                state_ = State::Finished;
+                if (status_.rfind("Saved", 0) != 0) status_ = "Training finished.";
+            } else {
+                state_ = State::Failed;
+                status_ = "The trainer stopped with an error (exit code " + std::to_string(code) + "): see the log below.";
+            }
+            I.nextLogRead = 0.0;
+            scanRuns();
+        } else if (state_ == State::Stopping && t - I.stopAskedAt > 30.0) {
+            TerminateProcess(I.proc, 2);
+        }
+    }
+    // ---- log tail (the trainer's console output)
+    if (!I.logPath.empty() && t >= I.nextLogRead) {
+        I.nextLogRead = t + 0.5;
+        std::ifstream f(I.logPath, std::ios::binary);
+        if (f) {
+            f.seekg(0, std::ios::end);
+            std::streamoff size = f.tellg();
+            std::streamoff from = std::max<std::streamoff>(0, size - 6000);
+            f.seekg(from);
+            std::string text((size_t)(size - from), '\0');
+            f.read(text.data(), size - from);
+            std::deque<std::string> lines;
+            std::istringstream ss(stripAnsi(text));
+            std::string ln;
+            while (std::getline(ss, ln)) {
+                size_t a = ln.find_first_not_of(" \t");
+                if (a == std::string::npos) continue;
+                lines.push_back(ln.substr(a));
+                if (lines.size() > 8) lines.pop_front();
+            }
+            logTail_ = std::move(lines);
+        }
+    }
+    // ---- clip rendering, TensorBoard
+    if (I.clipProc && exited(I.clipProc)) {
+        CloseHandle(I.clipProc);
+        I.clipProc = nullptr;
+        clipStatus = fs::exists(I.clipOut) ? "Clip ready." : "Clip rendering failed (runs/_clip.log).";
+        scanRuns();
+    }
+    if (I.tbOpenAt > 0.0 && t >= I.tbOpenAt) {
+        I.tbOpenAt = 0.0;
+        ShellExecuteW(nullptr, L"open", L"http://localhost:6006", nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    driveViewRobots(app);
+}
+
+void Training::handleLine(App& app, const std::string& line) {
+    std::istringstream ss(line);
+    std::string kind;
+    ss >> kind;
+    auto kv = [](const std::string& tok, std::string& k, std::string& v) {
+        size_t e = tok.find('=');
+        if (e == std::string::npos) return false;
+        k = tok.substr(0, e);
+        v = tok.substr(e + 1);
+        return true;
+    };
+    if (kind == "HELLO") {
+        std::string tok, k, v, robot;
+        int view = 0;
+        while (ss >> tok)
+            if (kv(tok, k, v)) {
+                if (k == "view") view = atoi(v.c_str());
+                else if (k == "robot") robot = v;
+            }
+        if (state_ == State::Starting) state_ = State::Training;
+        status_ = "Training.";
+        streamRobot_ = (fs::path(root) / robot).lexically_normal().string();
+        createViewRobots(app, view, streamRobot_);
+    } else if (kind == "JOINTS") {
+        streamJoints_.clear();
+        streamFreeAdr_ = -1;
+        std::string tok;
+        while (ss >> tok) {
+            size_t a = tok.find(':'), b = tok.rfind(':');
+            if (a == std::string::npos || b == a) continue;
+            std::string name = tok.substr(0, a), type = tok.substr(b + 1);
+            int adr = atoi(tok.substr(a + 1, b - a - 1).c_str());
+            if (type == "free") streamFreeAdr_ = adr;
+            else if (type == "hinge" || type == "slide") streamJoints_.push_back({name, adr});
+        }
+        for (ViewRobot& v : view_) v.mapped = false;
+    } else if (kind == "STAT") {
+        Stat s;
+        std::string tok, k, v;
+        while (ss >> tok) {
+            if (!kv(tok, k, v)) continue;
+            double x = atof(v.c_str());
+            if (k == "it") s.it = (int)x;
+            else if (k == "steps") s.steps = x;
+            else if (k == "sps") s.sps = x;
+            else if (k == "elapsed") s.elapsed = x;
+            else if (k == "reward") s.reward = (float)x;
+            else if (k == "eplen") s.eplen = (float)x, s.hasEpisodes = true;
+            else if (k == "speed_err") s.speedErr = (float)x;
+            else if (k == "turn_err") s.turnErr = (float)x;
+            else if (k == "falls") s.falls = (float)x;
+            else if (k.rfind("term:", 0) == 0) terms_[k.substr(5)] = (float)x;
+        }
+        if (!s.hasEpisodes && !stats_.empty()) {  // (no episode ended in this iteration: keep the last values)
+            s.eplen = stats_.back().eplen;
+            s.falls = stats_.back().falls;
+        }
+        stats_.push_back(s);
+        if (stats_.size() > 20000) stats_.erase(stats_.begin(), stats_.begin() + 10000);
+    } else if (kind == "POSE") {
+        int k = -1;
+        ss >> k;
+        if (k < 0 || k >= (int)view_.size()) return;
+        ViewRobot& v = view_[k];
+        std::vector<float> q;
+        float x;
+        while (ss >> x) q.push_back(x);
+        v.prev = std::move(v.cur);
+        v.prevTime = v.curTime;
+        v.cur = std::move(q);
+        v.curTime = now();
+    } else if (kind == "LOG") {
+        std::string rest;
+        std::getline(ss, rest);
+        if (rest.rfind(" run ", 0) == 0) runDir_ = rest.substr(5);
+    } else if (kind == "DONE") {
+        std::string path;
+        std::getline(ss, path);
+        if (!path.empty() && path[0] == ' ') path.erase(0, 1);
+        status_ = "Saved " + fs::path(path).filename().string() + " in " + fs::path(path).parent_path().filename().string() + ".";
+    }
+}
+
+// ------------------------------------------------------------------ live view
+void Training::createViewRobots(App& app, int count, const std::string& robotPath) {
+    removeViewRobots(app);
+    count = std::clamp(count, 0, 16);
+    if (count == 0 || !fs::exists(robotPath)) return;
+    int cols = (int)std::ceil(std::sqrt((float)count)), rows = (count + cols - 1) / cols;
+    const float spacing = 1.1f;
+    for (int k = 0; k < count; k++) {
+        ViewRobot v;
+        int c = k % cols, r = k / cols;
+        v.cell = viewOrigin_ + glm::vec3((c - (cols - 1) * 0.5f) * spacing, ((rows - 1) * 0.5f - r) * spacing, 0.0f);
+        std::string err;
+        v.robotId = app.physics.addRobot(robotPath, v.cell, &err);
+        if (!v.robotId) {
+            status_ += "  (live view: " + err.substr(0, 120) + ")";
+            break;
+        }
+        if (RobotDesc* d = app.physics.findRobot(v.robotId)) {
+            d->transient = true;
+            d->name = "Training view " + std::to_string(k + 1);
+        }
+        view_.push_back(std::move(v));
+    }
+    app.physics.changed();
+}
+
+void Training::removeViewRobots(App& app) {
+    for (const ViewRobot& v : view_) {
+        if (app.selectedRobot == v.robotId) app.selectedRobot = 0;
+        app.physics.removeRobot(v.robotId);
+    }
+    if (!view_.empty()) app.physics.changed();
+    view_.clear();
+}
+
+void Training::driveViewRobots(App& app) {
+    PhysicsWorld& w = app.physics;
+    if (view_.empty() || w.simulating()) return;
+    double t = now();
+    for (ViewRobot& v : view_) {
+        if (v.cur.empty()) continue;
+        if (!v.mapped) {
+            const RobotInfo* info = w.robotInfo(v.robotId);
+            if (!info) continue;  // (still compiling)
+            v.jointMap.clear();
+            for (const auto& [name, adr] : streamJoints_)
+                for (int k = 0; k < (int)info->joints.size(); k++)
+                    if (info->joints[k].name == name) v.jointMap.push_back({k, adr});
+            v.mapped = true;
+        }
+        // Shown one stream interval late, blended between the last two poses (training steps arrive in bursts).
+        std::vector<float> q = v.cur;
+        if (v.prev.size() == v.cur.size() && v.curTime > v.prevTime) {
+            float a = (float)std::clamp((t - v.curTime) / std::min(v.curTime - v.prevTime, 0.5), 0.0, 1.0);
+            bool reset = streamFreeAdr_ >= 0 && glm::length(glm::vec2(v.cur[streamFreeAdr_] - v.prev[streamFreeAdr_],
+                                                                     v.cur[streamFreeAdr_ + 1] - v.prev[streamFreeAdr_ + 1])) > 0.3f;
+            if (!reset)
+                for (size_t i = 0; i < q.size(); i++) q[i] = v.prev[i] + (v.cur[i] - v.prev[i]) * a;
+        }
+        glm::vec3 pos = v.cell;
+        glm::quat rot(1, 0, 0, 0);
+        if (streamFreeAdr_ >= 0 && streamFreeAdr_ + 7 <= (int)q.size()) {
+            const float* f = q.data() + streamFreeAdr_;
+            pos += viewInPlace ? glm::vec3(0.0f, 0.0f, f[2]) : glm::vec3(f[0], f[1], f[2]);
+            rot = glm::normalize(glm::quat(f[3], f[4], f[5], f[6]));
+        }
+        std::vector<std::pair<int, float>> joints;
+        joints.reserve(v.jointMap.size());
+        for (const auto& [k, adr] : v.jointMap)
+            if (adr < (int)q.size()) joints.push_back({k, q[adr]});
+        w.setRobotPose(v.robotId, pos, rot, joints);
+    }
+}
+
+// ------------------------------------------------------------------ runs and tools
+void Training::scanRuns() {
+    runs.clear();
+    std::error_code ec;
+    fs::path base = fs::path(root) / "runs";
+    for (const auto& td : fs::directory_iterator(base, ec)) {
+        if (!td.is_directory()) continue;
+        for (const auto& rd : fs::directory_iterator(td.path(), ec)) {
+            if (!rd.is_directory()) continue;
+            Run r;
+            r.dir = rd.path().string();
+            std::string stamp = rd.path().filename().string();  // 20261129_114707
+            if (stamp.size() == 15)
+                stamp = stamp.substr(0, 4) + "-" + stamp.substr(4, 2) + "-" + stamp.substr(6, 2) + " " + stamp.substr(9, 2) + ":" +
+                        stamp.substr(11, 2);
+            r.label = td.path().filename().string() + "   " + stamp;
+            std::vector<std::pair<int, std::string>> ck;
+            fs::file_time_type clipTime{};
+            for (const auto& f : fs::directory_iterator(rd.path(), ec)) {
+                std::string fn = f.path().filename().string();
+                if (fn.rfind("model_", 0) == 0 && f.path().extension() == ".pt")
+                    ck.push_back({atoi(fn.c_str() + 6), f.path().string()});
+                if (f.path().extension() == ".gif" && (!r.hasClip || f.last_write_time() > clipTime)) {
+                    r.hasClip = true;
+                    r.clip = f.path().string();
+                    clipTime = f.last_write_time();
+                }
+            }
+            std::sort(ck.begin(), ck.end());
+            for (auto& c : ck) r.checkpoints.push_back(c.second);
+            if (!ck.empty()) r.latest = ck.back().second, r.latestIt = ck.back().first;
+            if (!ck.empty()) runs.push_back(std::move(r));
+        }
+    }
+    std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) {
+        return fs::path(a.dir).filename() > fs::path(b.dir).filename();
+    });
+}
+
+bool Training::clipBusy() const { return impl_->clipProc && !exited(impl_->clipProc); }
+
+bool Training::renderClip(const std::string& checkpoint, std::string& err) {
+    Impl& I = *impl_;
+    if (clipBusy()) {
+        err = "a clip is already being rendered";
+        return false;
+    }
+    fs::path py = fs::path(root) / ".venv" / "Scripts" / "python.exe";
+    fs::path ck(checkpoint);
+    I.clipOut = (ck.parent_path() / (ck.stem().string() + "_play.gif")).string();
+    std::string cmd = quote(py.string()) + " -u -I tools\\train\\play.py " + quote(checkpoint) + " " + quote(I.clipOut);
+    I.clipProc = launch(cmd, root, (fs::path(root) / "runs" / "_clip.log").string(), err);
+    if (!I.clipProc) return false;
+    clipStatus = "Rendering a clip of " + ck.filename().string() + "...";
+    return true;
+}
+
+void Training::openPath(const std::string& path) {
+    ShellExecuteW(nullptr, L"open", widen(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void Training::openTensorBoard() {
+    Impl& I = *impl_;
+    if (I.tbProc && !exited(I.tbProc)) {
+        ShellExecuteW(nullptr, L"open", L"http://localhost:6006", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (I.tbProc) CloseHandle(I.tbProc);
+    std::string err;
+    fs::path tb = fs::path(root) / ".venv" / "Scripts" / "tensorboard.exe";
+    I.tbProc = launch(quote(tb.string()) + " --logdir runs --port 6006", root, (fs::path(root) / "runs" / "_tensorboard.log").string(), err);
+    if (I.tbProc) I.tbOpenAt = now() + 5.0;  // (it takes a few seconds to start)
+}
+
+}  // namespace train

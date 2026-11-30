@@ -5,6 +5,7 @@
 #include "renderer.h"
 #include "scene.h"
 #include "textures.h"
+#include "training.h"
 #include "transform_gizmo.h"
 #include "vk_context.h"
 
@@ -31,6 +32,7 @@ struct Options {
     bool maximized = false;
     std::string view;  // "yaw,pitch,distance" in degrees/meters (test captures)
     std::string pivot;  // "x,y,z": orbit pivot for test captures (default 0,0,1)
+    int trainTest = 0;  // test: start a small training run, capture after this many training iterations
     int debugMode = 0;
     std::vector<std::string> sets;
     float spin = 0.0f;  // degrees per frame (tests)
@@ -105,6 +107,7 @@ struct App {
     uint64_t physRobotGen = ~0ull;
     PhysDrag physDrag;
     tgizmo::State xgizmo;  // move / rotate gizmo (editor)
+    train::Training training;  // robot training runs (Training tab)
     bool physLmbWasDown = false, physLooking = false;
     std::unordered_map<uint64_t, uint32_t> physShapeMeshes;  // shape + size -> shared mesh id
     uint32_t physNextMesh = 0;

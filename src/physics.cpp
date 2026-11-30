@@ -1347,6 +1347,26 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
     return rd.id;
 }
 
+bool PhysicsWorld::setRobotPose(uint32_t id, const glm::vec3& p, const glm::quat& q, const std::vector<std::pair<int, float>>& joints) {
+    Impl& I = *impl_;
+    if (!I.m || simulating()) return false;
+    for (auto& rt : I.robots) {
+        if (rt.info.id != id) continue;
+        mjModel* m = I.m;
+        mjData* d = I.d;
+        if (!rt.rootFree.empty() && rt.rootFree[0] >= 0) {
+            int a = rt.rootFree[0];
+            d->qpos[a] = p.x, d->qpos[a + 1] = p.y, d->qpos[a + 2] = p.z;
+            d->qpos[a + 3] = q.w, d->qpos[a + 4] = q.x, d->qpos[a + 5] = q.y, d->qpos[a + 6] = q.z;
+        }
+        for (const auto& [k, v] : joints)
+            if (k >= 0 && k < (int)rt.jointIds.size()) d->qpos[m->jnt_qposadr[rt.jointIds[k]]] = v;
+        mj_kinematics(m, d);
+        return true;
+    }
+    return false;
+}
+
 void PhysicsWorld::removeRobot(uint32_t id) {
     if (grabId_ == kGrabRobot) endGrab();
     robots_.erase(std::remove_if(robots_.begin(), robots_.end(), [&](const RobotDesc& r) { return r.id == id; }), robots_.end());

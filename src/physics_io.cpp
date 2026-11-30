@@ -17,6 +17,7 @@ bool PhysicsWorld::save(const std::string& path) const {
             s.walkSpeed, s.jumpSpeed, s.pushStrength, s.dragStiffness);
     fprintf(f, "perf %d %.9g\n", (int)s.maxSpeed, s.renderHz);
     for (const RobotDesc& r : robots_) {
+        if (r.transient) continue;
         fprintf(f, "robot %.9g %.9g %.9g %.9g %s\n", r.position.x, r.position.y, r.position.z, r.yaw, r.path.c_str());
         for (auto& [k, v] : r.initPose) fprintf(f, "rpose %.9g %s\n", v, k.c_str());
         for (auto& [k, v] : r.ctrl) fprintf(f, "rctrl %.9g %s\n", v, k.c_str());

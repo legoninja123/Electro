@@ -1,0 +1,125 @@
+#pragma once
+// Robot training from inside Blender RT: edits task files (tasks/*.json), runs the Python trainer
+// (tools/train/train.py in the project's .venv) as a background process, receives its live stats and robot poses
+// over a local TCP link (protocol in tools/train/stream.py) and shows a few of the training robots in the scene.
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+
+struct App;
+
+namespace train {
+
+// The editable part of a task file (the rest of the file is kept as it is).
+struct TaskSettings {
+    std::string name, description, robot;
+    float physicsDt = 0.004f, controlDt = 0.02f, kp = 35.0f, kd = 0.5f, actionScale = 0.25f;
+    float velX[2] = {-0.6f, 1.0f}, velY[2] = {-0.4f, 0.4f}, yawRate[2] = {-1.0f, 1.0f};
+    float zeroProb = 0.1f, resampleS = 10.0f;
+    std::vector<std::pair<std::string, float>> rewardWeights;
+    float episodeS = 20.0f, maxTiltDeg = 70.0f, minBaseHeight = 0.12f;
+    float friction[2] = {0.4f, 1.25f}, addedMass[2] = {-1.0f, 2.0f}, pushInterval[2] = {5.0f, 8.0f}, pushSpeed = 0.5f;
+    bool pushes = true;
+};
+
+// One iteration's numbers from the trainer.
+struct Stat {
+    int it = 0;
+    double steps = 0, sps = 0, elapsed = 0;
+    float reward = 0, eplen = 0, speedErr = 0, turnErr = 0, falls = 0;
+    bool hasEpisodes = false;
+};
+
+struct Run {
+    std::string dir, label;                  // folder; "task  date time"
+    std::vector<std::string> checkpoints;    // model_<it>.pt, by iteration
+    std::string latest;                      // newest checkpoint path
+    int latestIt = -1;
+    bool hasClip = false;
+    std::string clip;
+};
+
+enum class State { Idle, Starting, Training, Stopping, Finished, Failed };
+
+class Training {
+public:
+    Training();
+    ~Training();
+    Training(const Training&) = delete;
+    Training& operator=(const Training&) = delete;
+
+    std::string root;  // project folder (tasks/, runs/, tools/, .venv/)
+
+    // ---- tasks
+    std::vector<std::string> taskFiles;  // file names in tasks/
+    int taskIndex = -1;
+    TaskSettings task;
+    bool taskDirty = false;
+    void scanTasks();
+    bool loadTask(int index, std::string& err);
+    bool saveTask(const std::string& fileName, std::string& err);  // writes tasks/<fileName> (name = its stem)
+    std::string taskPath() const;
+
+    // ---- run settings
+    int envs = 1024;
+    float minutes = 10.0f;  // 0 = until Stop
+    int viewRobots = 6;
+    bool viewInPlace = true;  // keep viewed robots on their spot (treadmill) instead of walking off
+    bool lowViewportRate = true;  // redraw at 30 fps while training (CPU cores go to the trainer)
+
+    // ---- training run
+    bool start(App& app, std::string& err);
+    void stop();  // asks the trainer to save and stop
+    void update(App& app);  // once per frame: process, link, live view
+    void shutdown(App* app);  // stops processes (app exit)
+    State state() const { return state_; }
+    bool busy() const { return state_ == State::Starting || state_ == State::Training || state_ == State::Stopping; }
+    const std::string& statusText() const { return status_; }
+    const std::vector<Stat>& stats() const { return stats_; }
+    const std::map<std::string, float>& terms() const { return terms_; }
+    const std::deque<std::string>& logTail() const { return logTail_; }
+    const std::string& runDir() const { return runDir_; }
+    int viewCount() const { return (int)view_.size(); }
+    void removeViewRobots(App& app);
+
+    // ---- runs and tools
+    std::vector<Run> runs;
+    void scanRuns();
+    bool renderClip(const std::string& checkpoint, std::string& err);
+    bool clipBusy() const;
+    std::string clipStatus;
+    void openPath(const std::string& path);  // file or folder with the shell
+    void openTensorBoard();
+
+private:
+    struct Impl;
+    Impl* impl_;
+    State state_ = State::Idle;
+    std::string status_, runDir_;
+    std::vector<Stat> stats_;
+    std::map<std::string, float> terms_;
+    std::deque<std::string> logTail_;
+    struct ViewRobot {
+        uint32_t robotId = 0;
+        glm::vec3 cell{0.0f};
+        std::vector<float> prev, cur;  // streamed qpos
+        double prevTime = 0.0, curTime = 0.0;
+        std::vector<std::pair<int, int>> jointMap;  // (RobotInfo joint index, qpos address in the stream)
+        bool mapped = false;
+    };
+    std::vector<ViewRobot> view_;
+    std::vector<std::pair<std::string, int>> streamJoints_;  // (name, qpos address) of the hinge / slide joints
+    int streamFreeAdr_ = -1;
+    std::string streamRobot_;
+    glm::vec3 viewOrigin_{0.0f};
+    void handleLine(App& app, const std::string& line);
+    void createViewRobots(App& app, int count, const std::string& robotPath);
+    void driveViewRobots(App& app);
+};
+
+}  // namespace train

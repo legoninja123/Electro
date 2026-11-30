@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 void loadTestScene(Scene& scene, TextureManager& textures, int grid, int subdiv);
@@ -513,6 +514,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--maximized") o.maximized = true;
         else if (a == "--view") o.view = next();
         else if (a == "--pivot") o.pivot = next();
+        else if (a == "--train-test") o.trainTest = atoi(next());
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
         else if (a == "--spin") o.spin = (float)atof(next());
@@ -582,6 +584,10 @@ int main(int argc, char** argv) {
     float cpuAccum = 0;
 
     while (!glfwWindowShouldClose(app.window)) {
+        if (app.training.busy() && app.training.lowViewportRate) {  // leave the CPU to the trainer: 30 fps
+            double el = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - last).count();
+            if (el < 1.0 / 30.0) std::this_thread::sleep_for(std::chrono::duration<double>(1.0 / 30.0 - el));
+        }
         glfwPollEvents();
         auto now = std::chrono::high_resolution_clock::now();
         float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.1f);
@@ -603,6 +609,7 @@ int main(int argc, char** argv) {
 
         gui::newFrame();
         updateInput(app, dt);
+        app.training.update(app);  // (before the physics update: it poses the live-view robots)
         physapp::update(app, dt);
         gui::build(app);
 
@@ -657,6 +664,42 @@ int main(int argc, char** argv) {
                 app.physics.changed();
                 app.opt.physStress = 0;
                 physStartFrame = frameIndex;
+            }
+            // --train-test N: start a small training run from the Training tab code, capture after N iterations.
+            if (app.opt.trainTest > 0) {
+                static bool trainStarted = false, trainCaptured = false;
+                if (!trainStarted) {
+                    trainStarted = true;
+                    std::string e;
+                    app.training.scanTasks();
+                    if (!app.training.loadTask(0, e)) printf("TRAIN load failed: %s%c", e.c_str(), 10);
+                    // Round trip: save the task under a new name (with an edit), reload it, and train from that file.
+                    float kp = app.training.task.kp;
+                    size_t nw = app.training.task.rewardWeights.size();
+                    app.training.task.kp = kp + 1.0f;
+                    if (!app.training.saveTask("_roundtrip_test.json", e)) printf("TRAIN save failed: %s%c", e.c_str(), 10);
+                    int idx = -1;
+                    for (int i = 0; i < (int)app.training.taskFiles.size(); i++)
+                        if (app.training.taskFiles[i] == "_roundtrip_test.json") idx = i;
+                    if (idx < 0 || !app.training.loadTask(idx, e)) printf("TRAIN reload failed: %s%c", e.c_str(), 10);
+                    printf("TRAIN task roundtrip: kp %.2f -> %.2f, reward terms %zu -> %zu, name %s%c", kp, app.training.task.kp, nw,
+                           app.training.task.rewardWeights.size(), app.training.task.name.c_str(), 10);
+                    app.training.envs = 256;
+                    app.training.minutes = 3.0f;
+                    app.training.viewRobots = 6;
+                    app.camera.pivot = glm::vec3(app.camera.pivot.x, app.camera.pivot.y, 0.0f);
+                    if (!app.training.start(app, e)) printf("TRAIN start failed: %s%c", e.c_str(), 10);
+                }
+                if (!trainCaptured && (int)app.training.stats().size() >= app.opt.trainTest && !app.opt.capture.empty()) {
+                    trainCaptured = true;
+                    app.renderer.requestCapture(app.opt.capture);
+                }
+                if (app.training.state() == train::State::Failed && !trainCaptured) {
+                    trainCaptured = true;
+                    printf("TRAIN failed: %s%c", app.training.statusText().c_str(), 10);
+                    for (const std::string& l : app.training.logTail()) printf("  %s%c", l.c_str(), 10);
+                    app.renderer.requestCapture(app.opt.capture);
+                }
             }
             // "gears": a motor-driven gear train standing upright in front of the camera, then Play.
             if (app.opt.physScript == "gears" && !physStartFrame) {
@@ -867,6 +910,15 @@ int main(int argc, char** argv) {
                     printf("WALKER start=(%.2f %.2f %.2f) feet=(%.2f %.2f %.2f) grounded=%d\n", physWalkStart.x, physWalkStart.y,
                            physWalkStart.z, f.x, f.y, f.z, (int)app.physics.walkerGrounded());
                 }
+                if (app.opt.trainTest > 0) {
+                    std::error_code ec;  // (the round-trip task file of the test)
+                    std::filesystem::remove(std::filesystem::path(app.training.root) / "tasks" / "_roundtrip_test.json", ec);
+                    const auto& st = app.training.stats();
+                    if (!st.empty())
+                        printf("TRAIN it=%d steps=%.0f sps=%.0f reward=%.4f speed_err=%.3f view=%d state=%d status='%s'%c", st.back().it,
+                               st.back().steps, st.back().sps, st.back().reward, st.back().speedErr, app.training.viewCount(),
+                               (int)app.training.state(), app.training.statusText().c_str(), 10);
+                }
                 if (app.opt.physScript == "gears") {
                     printf("GEARS t=%.2f", app.physics.simTime());
                     for (const PhysicsObject& o : app.physics.objects())
@@ -895,6 +947,7 @@ int main(int argc, char** argv) {
     }
 
     vkDeviceWaitIdle(app.ctx.device);
+    app.training.shutdown(&app);  // a running trainer saves its model and stops; view robots are not saved
     if (app.opt.capture.empty()) {
         saveSettings(app, "blender_rt_settings.ini");
         app.physics.save("blender_rt_physics.txt");

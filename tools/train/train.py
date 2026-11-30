@@ -67,6 +67,8 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--resume", default="", help="checkpoint .pt to continue from")
     ap.add_argument("--torch-threads", type=int, default=1)
+    ap.add_argument("--stream", default="", help="host:port of Blender RT's training link (live stats, poses, Stop)")
+    ap.add_argument("--view", type=int, default=6, help="environments streamed to the engine for the live view")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -87,6 +89,16 @@ def main():
     from rsl_rl.runners import OnPolicyRunner
 
     runner = OnPolicyRunner(env, json.loads(json.dumps(TRAIN_CFG)), log_dir=log_dir, device=args.device)
+    stream = None
+    if args.stream:
+        from stream import Stream
+
+        try:
+            stream = Stream(args.stream)
+            env.attach_stream(stream, args.view, TRAIN_CFG["num_steps_per_env"], task["robot"])
+            stream.send(f"LOG run {log_dir}")
+        except OSError as e:
+            print("no engine link:", e)
     if args.resume:
         runner.load(args.resume)
         print("resumed from", args.resume)
@@ -106,6 +118,9 @@ def main():
     done_its = runner.current_learning_iteration + 1
     path = os.path.join(log_dir, f"model_{runner.current_learning_iteration}.pt")
     runner.save(path)
+    if stream is not None:
+        stream.send(f"DONE {path}")
+        stream.close()
     el = time.time() - t0
     print(f"saved {path}: {done_its} iterations, {done_its * steps_per_it / 1e6:.1f} M steps in {el / 60:.1f} min "
           f"({done_its * steps_per_it / el:,.0f} steps/s)")

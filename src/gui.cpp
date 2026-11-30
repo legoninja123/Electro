@@ -254,6 +254,9 @@ bool DragFloat3(const char* label, float* v, float speed = 1.0f, float lo = 0.0f
                 ImGuiSliderFlags flags = 0) {
     return row(label, [&](const char* id) { return ImGui::DragFloat3(id, v, speed, lo, hi, fmt, flags); });
 }
+bool DragFloat2(const char* label, float* v, float speed = 1.0f, float lo = 0.0f, float hi = 0.0f, const char* fmt = "%.3f") {
+    return row(label, [&](const char* id) { return ImGui::DragFloat2(id, v, speed, lo, hi, fmt); });
+}
 bool Combo(const char* label, int* current, const char* const items[], int count, int popupMax = -1) {
     return row(label, [&](const char* id) { return ImGui::Combo(id, current, items, count, popupMax); });
 }
@@ -396,7 +399,7 @@ std::string icon(uint32_t cp) {  // UTF-8 for a Segoe Fluent Icons / MDL2 code p
 }
 
 enum Category { CAT_RENDER, CAT_CAMERA, CAT_LIGHT, CAT_GI, CAT_SHADOWS, CAT_FOG, CAT_EFFECTS, CAT_COLOR, CAT_GEOMETRY,
-                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_ROBOT, CAT_COUNT };
+                CAT_SCENE, CAT_PERF, CAT_PHYSICS, CAT_ROBOT, CAT_TRAIN, CAT_COUNT };
 struct CategoryInfo {
     uint32_t icon;
     const char* name;
@@ -405,7 +408,7 @@ const CategoryInfo kCategories[CAT_COUNT] = {
     {0xE7F4, "Render"},  {0xE722, "Camera"},  {0xE706, "Light"},    {0xE82F, "Global Illumination"},
     {0xE708, "Shadows"}, {0xE753, "Fog"},     {0xE9E9, "Effects"},  {0xE790, "Color"},
     {0xE81E, "Geometry"}, {0xE80F, "Scene"},  {0xE9D9, "Performance"},
-    {0xE7FC, "Physics"}, {0xE99A, "Robots"}};
+    {0xE7FC, "Physics"}, {0xE99A, "Robots"}, {0xE7BE, "Training"}};
 int g_category = CAT_RENDER;
 
 
@@ -1340,6 +1343,227 @@ void robotPage(App& app) {
     }
 }
 
+// ------------------------------------------------------------------ training
+// A small line chart of one statistic over the run (downsampled to the width).
+void statPlot(const char* name, const std::vector<train::Stat>& st, float (*get)(const train::Stat&), const char* fmt) {
+    std::vector<float> v;
+    if (!st.empty()) {
+        size_t n = st.size(), step = std::max<size_t>(1, n / 300);
+        for (size_t i = 0; i < n; i += step) v.push_back(get(st[i]));
+        v.push_back(get(st.back()));
+    }
+    char overlay[96];
+    if (v.empty()) snprintf(overlay, sizeof(overlay), "%s", name);
+    else {
+        char val[32];
+        snprintf(val, sizeof(val), fmt, v.back());
+        snprintf(overlay, sizeof(overlay), "%s  %s", name, val);
+    }
+    ImGui::PushStyleColor(ImGuiCol_PlotLines, kAccent);
+    ImGui::PlotLines((std::string("##") + name).c_str(), v.empty() ? nullptr : v.data(), (int)v.size(), 0, overlay, FLT_MAX, FLT_MAX,
+                     ImVec2(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 3.6f));
+    ImGui::PopStyleColor();
+}
+
+void trainingPage(App& app) {
+    train::Training& tr = app.training;
+    static bool scanned = false;
+    static std::string message;
+    static char saveName[64] = "";
+    if (!scanned) {
+        scanned = true;
+        tr.scanTasks();
+        tr.scanRuns();
+        std::string err;
+        if (!tr.taskFiles.empty() && tr.taskIndex < 0 && !tr.loadTask(0, err)) message = err;
+    }
+    bool busy = tr.busy();
+    train::TaskSettings& t = tr.task;
+
+    // ---- task
+    sectionLabel("Task");
+    if (tr.taskFiles.empty()) {
+        ImGui::TextDisabled("No task files in %s\\tasks", tr.root.c_str());
+        return;
+    }
+    std::vector<const char*> names;
+    for (const std::string& f : tr.taskFiles) names.push_back(f.c_str());
+    int sel = tr.taskIndex;
+    ImGui::BeginDisabled(busy);
+    if (ui::Combo("Task", &sel, names.data(), (int)names.size()) && sel != tr.taskIndex) {
+        std::string err;
+        if (!tr.loadTask(sel, err)) message = err;
+        snprintf(saveName, sizeof(saveName), "%s", tr.task.name.c_str());
+    }
+    ImGui::EndDisabled();
+    if (!t.description.empty()) ImGui::TextWrapped("%s", t.description.c_str());
+    ImGui::TextDisabled("Robot: %s", t.robot.c_str());
+
+    // ---- run
+    sectionLabel("Run");
+    ImGui::BeginDisabled(busy);
+    ui::SliderInt("Robots training", &tr.envs, 64, 4096, "%d", ImGuiSliderFlags_Logarithmic);
+    helpMarker("How many copies learn at once. More gives smoother learning per iteration; your 6 cores step about "
+               "8,000 robot-steps per second in total either way.");
+    ui::SliderFloat("Time limit", &tr.minutes, 0.0f, 240.0f, tr.minutes <= 0.0f ? "until Stop" : "%.0f min", ImGuiSliderFlags_Logarithmic);
+    ui::SliderInt("Robots shown live", &tr.viewRobots, 0, 16);
+    ImGui::EndDisabled();
+    ui::Checkbox("Keep them in place", &tr.viewInPlace);
+    helpMarker("On: the shown robots stay on their spot like on a treadmill, so you can watch their gait. Off: they walk "
+               "around as they do in training. (Training runs every robot at once, so they move in slow motion.)");
+    ui::Checkbox("Lower viewport rate", &tr.lowViewportRate);
+    helpMarker("While training, redraw the viewport at 30 fps so the CPU cores go to the training robots.");
+    float bw = ImGui::GetContentRegionAvail().x;
+    if (!busy) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.55f, 0.30f, 1));
+        if (ImGui::Button((icon(0xE768) + "  Start training").c_str(), ImVec2(bw, ImGui::GetFrameHeight() * 1.3f))) {
+            std::string err;
+            message = tr.start(app, err) ? "" : err;
+        }
+        ImGui::PopStyleColor();
+    } else {
+        ImGui::BeginDisabled(tr.state() == train::State::Stopping);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.24f, 0.20f, 1));
+        if (ImGui::Button((icon(0xE71A) + "  Stop and save").c_str(), ImVec2(bw, ImGui::GetFrameHeight() * 1.3f))) tr.stop();
+        ImGui::PopStyleColor();
+        ImGui::EndDisabled();
+    }
+    if (!message.empty()) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1), "%s", message.c_str());
+    if (!tr.statusText().empty()) {
+        ImVec4 col = tr.state() == train::State::Failed ? ImVec4(1, 0.45f, 0.4f, 1)
+                     : busy                           ? ImVec4(0.4f, 0.9f, 0.55f, 1)
+                                                      : ImVec4(0.75f, 0.78f, 0.85f, 1);
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextWrapped("%s", tr.statusText().c_str());
+        ImGui::PopStyleColor();
+    }
+    const auto& st = tr.stats();
+    if (!st.empty()) {
+        const train::Stat& s = st.back();
+        int sec = (int)s.elapsed;
+        ImGui::TextDisabled("Iteration %d · %.2f M steps · %.0f steps/s · %d:%02d", s.it, s.steps / 1e6, s.sps, sec / 60, sec % 60);
+        statPlot("Reward per step", st, [](const train::Stat& x) { return x.reward; }, "%.3f");
+        statPlot("Episode length", st, [](const train::Stat& x) { return x.eplen; }, "%.1f s");
+        statPlot("Speed error", st, [](const train::Stat& x) { return x.speedErr; }, "%.2f m/s");
+        statPlot("Falls", st, [](const train::Stat& x) { return x.falls * 100.0f; }, "%.0f %%");
+        if (!tr.terms().empty() && ImGui::TreeNode("Reward terms (per second)")) {
+            for (const auto& [k, v] : tr.terms()) {
+                ImGui::TextDisabled("%s", k.c_str());
+                ImGui::SameLine(ui::labelWidth());
+                ImGui::TextColored(v >= 0 ? ImVec4(0.55f, 0.85f, 0.6f, 1) : ImVec4(0.95f, 0.6f, 0.5f, 1), "%+.4f", v);
+            }
+            ImGui::TreePop();
+        }
+    }
+    bool showLog = tr.state() == train::State::Failed || tr.state() == train::State::Starting;
+    if (!tr.logTail().empty() && (showLog || ImGui::TreeNode("Trainer output"))) {
+        for (const std::string& l : tr.logTail()) ImGui::TextDisabled("%s", l.c_str());
+        if (!showLog) ImGui::TreePop();
+    }
+    if (!busy && tr.viewCount() > 0) {
+        if (ImGui::Button("Remove the shown robots")) tr.removeViewRobots(app);
+    }
+
+    // ---- task settings (collapsible; locked while training)
+    sectionLabel(tr.taskDirty ? "Task settings (changed)" : "Task settings");
+    ImGui::BeginDisabled(busy);
+    bool ch = false;
+    if (ImGui::CollapsingHeader("Commands")) {
+        helpMarker("What the robot is asked to do. Every few seconds each robot gets a new random target speed from these "
+                   "ranges; it learns to follow any of them.");
+        ch |= ui::DragFloat2("Forward speed", t.velX, 0.01f, -3.0f, 3.0f, "%.2f m/s");
+        ch |= ui::DragFloat2("Sideways speed", t.velY, 0.01f, -2.0f, 2.0f, "%.2f m/s");
+        ch |= ui::DragFloat2("Turning speed", t.yawRate, 0.01f, -4.0f, 4.0f, "%.2f rad/s");
+        ch |= ui::SliderFloat("Standing share", &t.zeroProb, 0.0f, 1.0f, "%.2f");
+        helpMarker("Share of targets that ask the robot to stand still.");
+        ch |= ui::SliderFloat("New target every", &t.resampleS, 1.0f, 30.0f, "%.1f s");
+    }
+    if (ImGui::CollapsingHeader("Rewards")) {
+        helpMarker("Each term is scored every step and multiplied by its weight. Positive weights are goals, negative ones "
+                   "are penalties. Raise a weight to make that behaviour matter more.");
+        for (auto& [name, w] : t.rewardWeights) {
+            float speed = std::max(std::fabs(w) * 0.02f, 1e-6f);
+            ch |= ui::DragFloat(name.c_str(), &w, speed, -100.0f, 100.0f, std::fabs(w) < 0.001f && w != 0.0f ? "%.2e" : "%.3f");
+        }
+    }
+    if (ImGui::CollapsingHeader("Control")) {
+        ch |= ui::DragFloat("Motor stiffness (kp)", &t.kp, 0.2f, 1.0f, 500.0f, "%.1f");
+        ch |= ui::DragFloat("Motor damping (kd)", &t.kd, 0.01f, 0.0f, 20.0f, "%.2f");
+        ch |= ui::DragFloat("Action scale", &t.actionScale, 0.005f, 0.01f, 2.0f, "%.3f rad");
+        helpMarker("How far one unit of the network's output moves a joint target from the standing pose.");
+        float hz = 1.0f / std::max(t.controlDt, 1e-4f), ms = t.physicsDt * 1000.0f;
+        if (ui::SliderFloat("Control rate", &hz, 10.0f, 200.0f, "%.0f Hz")) {
+            t.controlDt = 1.0f / hz;
+            ch = true;
+        }
+        if (ui::SliderFloat("Physics step", &ms, 0.5f, 8.0f, "%.1f ms")) {
+            t.physicsDt = ms / 1000.0f;
+            ch = true;
+        }
+    }
+    if (ImGui::CollapsingHeader("Episodes and robustness")) {
+        ch |= ui::DragFloat("Episode length", &t.episodeS, 0.5f, 2.0f, 120.0f, "%.0f s");
+        ch |= ui::DragFloat("Fall when tilted over", &t.maxTiltDeg, 1.0f, 10.0f, 180.0f, "%.0f°");
+        ch |= ui::DragFloat2("Ground friction", t.friction, 0.01f, 0.0f, 3.0f, "%.2f");
+        ch |= ui::DragFloat2("Extra body mass", t.addedMass, 0.05f, -10.0f, 20.0f, "%.1f kg");
+        ch |= ui::Checkbox("Random pushes", &t.pushes);
+        if (t.pushes) {
+            ch |= ui::DragFloat2("Push every", t.pushInterval, 0.1f, 0.5f, 60.0f, "%.1f s");
+            ch |= ui::DragFloat("Push strength", &t.pushSpeed, 0.01f, 0.0f, 3.0f, "%.2f m/s");
+        }
+    }
+    if (ch) tr.taskDirty = true;
+    if (saveName[0] == 0) snprintf(saveName, sizeof(saveName), "%s", t.name.c_str());
+    ImGui::BeginDisabled(!tr.taskDirty);
+    if (ImGui::Button(tr.taskDirty ? "Save changes" : "Saved")) {
+        std::string err;
+        message = tr.saveTask(tr.taskFiles[tr.taskIndex], err) ? "Saved " + tr.taskFiles[tr.taskIndex] : err;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+    ImGui::InputText("##saveas", saveName, sizeof(saveName));
+    ImGui::SameLine();
+    ImGui::BeginDisabled(saveName[0] == 0);
+    if (ImGui::Button("Save as new task")) {
+        std::string err;
+        message = tr.saveTask(std::string(saveName) + ".json", err) ? std::string("Saved tasks/") + saveName + ".json" : err;
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (tr.taskDirty && !busy) ImGui::TextDisabled("Start saves the changes into the task file.");
+
+    // ---- runs
+    sectionLabel("Runs");
+    if (ImGui::Button("Refresh")) tr.scanRuns();
+    ImGui::SameLine();
+    if (ImGui::Button("TensorBoard")) tr.openTensorBoard();
+    helpMarker("Opens TensorBoard in your browser with every run's curves (it takes a few seconds to start).");
+    if (!tr.clipStatus.empty()) ImGui::TextDisabled("%s", tr.clipStatus.c_str());
+    if (tr.runs.empty()) ImGui::TextDisabled("No runs yet.");
+    int shown = 0;
+    for (const train::Run& r : tr.runs) {
+        if (shown++ >= 12) break;
+        ImGui::PushID(r.dir.c_str());
+        ImGui::TextUnformatted(r.label.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("iteration %d", r.latestIt);
+        ImGui::BeginDisabled(tr.clipBusy());
+        if (ImGui::SmallButton("Render clip")) {
+            std::string err;
+            if (!tr.renderClip(r.latest, err)) message = err;
+        }
+        ImGui::EndDisabled();
+        if (r.hasClip) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Open clip")) tr.openPath(r.clip);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Folder")) tr.openPath(r.dir);
+        ImGui::PopID();
+    }
+}
+
 // Selection box, grab line and crosshair drawn over the viewport.
 void physicsOverlay(App& app) {
     PhysicsWorld& w = app.physics;
@@ -1488,6 +1712,7 @@ void propertiesPanel(App& app) {
         case CAT_PERF: perfPage(app); break;
         case CAT_PHYSICS: physicsPage(app); break;
         case CAT_ROBOT: robotPage(app); break;
+        case CAT_TRAIN: trainingPage(app); break;
         default: break;
     }
     ImGui::Dummy(ImVec2(0, 12));
