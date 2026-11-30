@@ -617,6 +617,10 @@ scene bounds.
   (zero clip rect, `DC.CursorMaxPos` restored), so page code never needs to know. Collapsible parts inside a card:
   `subHeader()` (quiet tint, not the accent). Rows: `ui::row` label column (40%) + control.
 - Tones: panel `WindowBg` 0.066 < card 0.102 (header 0.118) < fields 0.150, accent blue only for active state.
+- Icons: Lucide (assets/fonts/lucide: lucide.ttf 1.72.0 from the lucide-static npm package, ISC LICENSE,
+  codepoints.json = name -> code point), merged into the text fonts for 0xE000-0xE7FF. Named in `ic::` (gui.cpp).
+  `drawIcon()` centres a glyph on its real bounds (FindGlyph X0..X1 / Y0..Y1); `iconButton()` for icon-only
+  buttons. Text + icon labels use `icon(ic::X) + "  Label"` (GlyphOffset 2.5 aligns them with the text).
 
 ## 8. Conventions and pitfalls
 

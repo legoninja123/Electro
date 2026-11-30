@@ -18,10 +18,15 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+
+#ifndef BRT_PROJECT_ROOT
+#define BRT_PROJECT_ROOT "."
+#endif
 
 namespace {
 
@@ -480,9 +485,55 @@ void drawGizmo(App& app, ImVec2 center, float radius) {
 }
 
 // ------------------------------------------------------------------ panels
-std::string icon(uint32_t cp) {  // UTF-8 for a Segoe Fluent Icons / MDL2 code point
+std::string icon(uint32_t cp) {  // UTF-8 for an icon font code point (Lucide, see ic::)
     char b[4] = {(char)(0xE0 | (cp >> 12)), (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F)), 0};
     return b;
+}
+
+// Lucide icons (assets/fonts/lucide, ISC license; names as on lucide.dev, code points from codepoints.json).
+namespace ic {
+constexpr uint32_t Render = 0xe11d, Camera = 0xe064, Light = 0xe178, GI = 0xe1c2, Shadows = 0xe09d, Fog = 0xe214,
+                   Effects = 0xe357, Color = 0xe1dd, Geometry = 0xe4b3, Scene = 0xe529, Performance = 0xe1bf,
+                   Physics = 0xe3d7, Robots = 0xe1bb, Training = 0xe3c7, Hardware = 0xe0a9;
+constexpr uint32_t Play = 0xe13c, Pause = 0xe12e, Step = 0xe3ea, Stop = 0xe167, Ultra = 0xe1b4, Close = 0xe1b2,
+                   Add = 0xe13d, Delete = 0xe18e, Refresh = 0xe145, Arrow = 0xe049, Import = 0xe22f, Connect = 0xe37f,
+                   Disconnect = 0xe45d, Pointer = 0xe1c3, Move = 0xe121, Rotate = 0xe149, World = 0xe0e8, Local = 0xe061;
+}  // namespace ic
+
+// Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
+// leave icons visibly off-centre in square buttons).
+void drawIcon(ImDrawList* dl, ImVec2 center, uint32_t cp, ImU32 col, float size = 0.0f) {
+    ImFont* f = ImGui::GetFont();
+    if (size <= 0.0f) size = ImGui::GetFontSize() * 1.06f;
+    ImFontBaked* baked = f->GetFontBaked(size);
+    const ImFontGlyph* g = baked ? baked->FindGlyph((ImWchar)cp) : nullptr;
+    std::string t = icon(cp);
+    if (!g) {
+        ImVec2 ts = ImGui::CalcTextSize(t.c_str());
+        dl->AddText(f, size, ImVec2(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f), col, t.c_str());
+        return;
+    }
+    ImVec2 pos(std::floor(center.x - (g->X0 + g->X1) * 0.5f + 0.5f), std::floor(center.y - (g->Y0 + g->Y1) * 0.5f + 0.5f));
+    dl->AddText(f, size, pos, col, t.c_str());
+}
+
+// Square (or given size) button showing only an icon, centred.
+bool iconButton(const char* id, uint32_t cp, ImVec2 size = ImVec2(0, 0), const char* tip = nullptr, bool flat = false) {
+    if (size.x <= 0.0f) size.x = ImGui::GetFrameHeight();
+    if (size.y <= 0.0f) size.y = ImGui::GetFrameHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool pressed = ImGui::InvisibleButton(id, size);
+    bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+    bool disabled = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGuiCol bg = held ? ImGuiCol_ButtonActive : hov ? ImGuiCol_ButtonHovered : ImGuiCol_Button;
+    if (!flat || hov || held) dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), ImGui::GetColorU32(bg), ImGui::GetStyle().FrameRounding);
+    ImVec4 tc = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    if (flat && !hov) tc = ImVec4(0.62f, 0.66f, 0.74f, 1.0f);
+    if (disabled) tc.w *= ImGui::GetStyle().DisabledAlpha;
+    drawIcon(dl, ImVec2(p.x + size.x * 0.5f, p.y + size.y * 0.5f), cp, ImGui::GetColorU32(tc));
+    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tip);
+    return pressed;
 }
 
 enum Category { CAT_RENDER, CAT_CAMERA, CAT_LIGHT, CAT_GI, CAT_SHADOWS, CAT_FOG, CAT_EFFECTS, CAT_COLOR, CAT_GEOMETRY,
@@ -492,10 +543,10 @@ struct CategoryInfo {
     const char* name;
 };
 const CategoryInfo kCategories[CAT_COUNT] = {
-    {0xE7F4, "Render"},  {0xE722, "Camera"},  {0xE706, "Light"},    {0xE82F, "Global Illumination"},
-    {0xE708, "Shadows"}, {0xE753, "Fog"},     {0xE9E9, "Effects"},  {0xE790, "Color"},
-    {0xE81E, "Geometry"}, {0xE80F, "Scene"},  {0xE9D9, "Performance"},
-    {0xE7FC, "Physics"}, {0xE99A, "Robots"}, {0xE7BE, "Training"}, {0xE88E, "Hardware"}};
+    {ic::Render, "Render"},   {ic::Camera, "Camera"},   {ic::Light, "Light"},     {ic::GI, "Global Illumination"},
+    {ic::Shadows, "Shadows"}, {ic::Fog, "Fog"},         {ic::Effects, "Effects"}, {ic::Color, "Color"},
+    {ic::Geometry, "Geometry"}, {ic::Scene, "Scene"},   {ic::Performance, "Performance"},
+    {ic::Physics, "Physics"}, {ic::Robots, "Robots"},   {ic::Training, "Training"}, {ic::Hardware, "Hardware"}};
 int g_category = CAT_RENDER;
 
 
@@ -865,38 +916,8 @@ void toolButtons(App& app) {
         if (on) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), col32(kAccent, 0.28f), bh);
         else if (hov) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), IM_COL32(255, 255, 255, 18), bh);
         ImU32 c = !editing ? IM_COL32(120, 124, 135, 255) : on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(184, 191, 209, 255);
-        ImVec2 m(a.x + bw * 0.5f, a.y + bh * 0.5f);
-        float r = bh * 0.25f, t = std::max(1.3f, bh * 0.065f);
-        if (i == 0) {  // arrow pointer
-            ImVec2 q[7] = {{m.x - r * 0.55f, m.y - r}, {m.x + r * 0.75f, m.y + r * 0.25f}, {m.x + r * 0.1f, m.y + r * 0.3f},
-                           {m.x + r * 0.5f, m.y + r * 1.0f}, {m.x + r * 0.2f, m.y + r * 1.12f}, {m.x - r * 0.15f, m.y + r * 0.45f},
-                           {m.x - r * 0.55f, m.y + r * 0.85f}};
-            dl->AddPolyline(q, 7, c, ImDrawFlags_Closed, t);
-        } else if (i == 1) {  // four-way arrows
-            for (int k = 0; k < 4; k++) {
-                ImVec2 d = k == 0 ? ImVec2(1, 0) : k == 1 ? ImVec2(-1, 0) : k == 2 ? ImVec2(0, 1) : ImVec2(0, -1);
-                ImVec2 tip(m.x + d.x * r * 1.1f, m.y + d.y * r * 1.1f), pp(-d.y, d.x);
-                dl->AddLine(m, tip, c, t);
-                dl->AddTriangleFilled(tip, ImVec2(tip.x - d.x * r * 0.45f + pp.x * r * 0.35f, tip.y - d.y * r * 0.45f + pp.y * r * 0.35f),
-                                      ImVec2(tip.x - d.x * r * 0.45f - pp.x * r * 0.35f, tip.y - d.y * r * 0.45f - pp.y * r * 0.35f), c);
-            }
-        } else if (i == 2) {  // circular arrow
-            dl->PathArcTo(m, r, 0.6f, 5.4f, 24);
-            dl->PathStroke(c, 0, t);
-            ImVec2 e(m.x + r * std::cos(5.4f), m.y + r * std::sin(5.4f));
-            dl->AddTriangleFilled(ImVec2(e.x + r * 0.5f, e.y), ImVec2(e.x - r * 0.15f, e.y - r * 0.5f), ImVec2(e.x - r * 0.2f, e.y + r * 0.45f), c);
-        } else {  // globe (world) or cube corner (local)
-            if (!st.local) {
-                dl->AddCircle(m, r * 1.05f, c, 24, t);
-                dl->AddEllipse(m, ImVec2(r * 0.45f, r * 1.05f), c, 0.0f, 24, t);
-                dl->AddLine(ImVec2(m.x - r * 1.05f, m.y), ImVec2(m.x + r * 1.05f, m.y), c, t);
-            } else {
-                ImVec2 o(m.x - r * 0.6f, m.y + r * 0.6f);
-                dl->AddLine(o, ImVec2(o.x + r * 1.6f, o.y), IM_COL32(236, 72, 84, 255), t * 1.2f);
-                dl->AddLine(o, ImVec2(o.x, o.y - r * 1.6f), IM_COL32(70, 133, 245, 255), t * 1.2f);
-                dl->AddLine(o, ImVec2(o.x + r * 0.95f, o.y - r * 0.75f), IM_COL32(128, 204, 56, 255), t * 1.2f);
-            }
-        }
+        const uint32_t glyphs[kToolButtons] = {ic::Pointer, ic::Move, ic::Rotate, st.local ? ic::Local : ic::World};
+        drawIcon(dl, ImVec2(a.x + bw * 0.5f, a.y + bh * 0.5f), glyphs[i], c);
         if (hov) ImGui::SetTooltip("%s", tips[i]);
         if (pressed) {
             if (i < 3) st.mode = (tgizmo::Mode)i;
@@ -917,11 +938,11 @@ void simButtons(App& app, bool compact) {
         dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw2 * 5, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
         bool ultra = app.perfMode && w.settings.maxSpeed;
         struct B { uint32_t ic; const char* tip; bool on; ImVec4 col; int action; } bs[5] = {
-            {0xE768, "Play (P)", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
-            {0xE769, "Pause (P)", st == SimState::Paused, ImVec4(1.0f, 0.78f, 0.30f, 1), 1},
-            {0xE893, "Step one frame", false, ImVec4(), 2},
-            {0xE71A, "Stop and reset (Esc)", false, ImVec4(), 3},
-            {0xE945, "Ultra performance: cheap rendering, physics as fast as possible (training)", ultra,
+            {ic::Play, "Play (P)", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
+            {ic::Pause, "Pause (P)", st == SimState::Paused, ImVec4(1.0f, 0.78f, 0.30f, 1), 1},
+            {ic::Step, "Step one frame", false, ImVec4(), 2},
+            {ic::Stop, "Stop and reset (Esc)", false, ImVec4(), 3},
+            {ic::Ultra, "Ultra performance: cheap rendering, physics as fast as possible (training)", ultra,
              ImVec4(1.0f, 0.82f, 0.25f, 1), 4}};
         for (int i = 0; i < 5; i++) {
             ImGui::PushID(i);
@@ -931,10 +952,8 @@ void simButtons(App& app, bool compact) {
             bool hov = ImGui::IsItemHovered();
             if (bs[i].on) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw2 - 2, a.y + bh - 5), col32(bs[i].col, 0.18f), bh);
             else if (hov) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw2 - 2, a.y + bh - 5), IM_COL32(255, 255, 255, 18), bh);
-            std::string t = icon(bs[i].ic);
-            ImVec2 ts = ImGui::CalcTextSize(t.c_str());
             ImVec4 tc = bs[i].on ? bs[i].col : hov ? ImVec4(1, 1, 1, 1) : ImVec4(0.72f, 0.75f, 0.82f, 1);
-            dl->AddText(ImVec2(a.x + (bw2 - ts.x) * 0.5f, a.y + (bh - ts.y) * 0.5f - 2), col32(tc), t.c_str());
+            drawIcon(dl, ImVec2(a.x + bw2 * 0.5f, a.y + bh * 0.5f), bs[i].ic, col32(tc));
             if (hov) ImGui::SetTooltip("%s", bs[i].tip);
             if (pressed) {
                 if (bs[i].action == 0) physapp::play(app);
@@ -962,14 +981,14 @@ void simButtons(App& app, bool compact) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
         return r;
     };
-    if (button(0xE768, "Play", "Play the physics simulation (P)", st == SimState::Playing, ImVec4(0.18f, 0.55f, 0.30f, 1)))
+    if (button(ic::Play, "Play", "Play the physics simulation (P)", st == SimState::Playing, ImVec4(0.18f, 0.55f, 0.30f, 1)))
         physapp::play(app);
     ImGui::SameLine();
-    if (button(0xE769, "Pause", "Pause (P)", st == SimState::Paused, ImVec4(0.65f, 0.50f, 0.15f, 1))) physapp::pause(app);
+    if (button(ic::Pause, "Pause", "Pause (P)", st == SimState::Paused, ImVec4(0.65f, 0.50f, 0.15f, 1))) physapp::pause(app);
     ImGui::SameLine();
-    if (button(0xE893, "Step", "Advance one frame (1/60 s)", false, ImVec4())) physapp::stepFrame(app);
+    if (button(ic::Step, "Step", "Advance one frame (1/60 s)", false, ImVec4())) physapp::stepFrame(app);
     ImGui::SameLine();
-    if (button(0xE71A, "Stop", "Stop and reset to the editor poses (Esc)", false, ImVec4())) physapp::stop(app);
+    if (button(ic::Stop, "Stop", "Stop and reset to the editor poses (Esc)", false, ImVec4())) physapp::stop(app);
 }
 
 // Gear shape, axle, motor, meshing and live readouts. Returns true when a model parameter changed.
@@ -1330,7 +1349,7 @@ void policySection(App& app, RobotDesc& rd) {
 void robotPage(App& app) {
     PhysicsWorld& w = app.physics;
     sectionLabel("Import");
-    if (ImGui::Button((icon(0xE8E5) + "  Import robot file...").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
+    if (ImGui::Button((icon(ic::Import) + "  Import robot file...").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
         std::string path = openRobotFileDialog(app.window);
         if (!path.empty()) physapp::importRobot(app, path);
     }
@@ -1559,8 +1578,7 @@ void hardwarePage(App& app) {
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        if (ImGui::Button((icon(0xE72C) + "##refresh").c_str(), ImVec2(bw, bw))) L.refreshPorts();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Look for serial ports again (after plugging a board in)");
+        if (iconButton("##refresh", ic::Refresh, ImVec2(bw, bw), "Look for serial ports again (after plugging a board in)")) L.refreshPorts();
         const int bauds[] = {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600};
         int bi = 4;
         for (int i = 0; i < 8; i++)
@@ -1578,11 +1596,11 @@ void hardwarePage(App& app) {
         helpMarker("Request To Send. Leave off for ESP32 dev boards (on can hold the chip in reset).");
         ImGui::EndDisabled();
         if (!L.connected()) {
-            if (ImGui::Button((icon(0xE703) + "  Connect").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
+            if (ImGui::Button((icon(ic::Connect) + "  Connect").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
                 std::string e;
                 L.open(e);
             }
-        } else if (ImGui::Button((icon(0xE711) + "  Disconnect").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
+        } else if (ImGui::Button((icon(ic::Disconnect) + "  Disconnect").c_str(), ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.15f))) {
             L.close();
         }
         if (!L.status().empty()) {
@@ -1635,8 +1653,7 @@ void hardwarePage(App& app) {
         ImGui::PopStyleColor();
         if (ImGui::IsItemHovered() && c.seen) ImGui::SetTooltip("Seen since connecting: %g .. %g", c.lo, c.hi);
         ImGui::SameLine();
-        if (ImGui::Button((icon(0xE711) + "##rm").c_str(), ImVec2(ImGui::GetFrameHeight(), 0))) removeChannel = (int)i;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Forget this channel");
+        if (iconButton("##rm", ic::Close, ImVec2(0, 0), "Forget this channel")) removeChannel = (int)i;
         ImGui::PopID();
     }
     if (removeChannel >= 0) {
@@ -1661,10 +1678,9 @@ void hardwarePage(App& app) {
         }
         if (ImGui::Checkbox("##on", &m.enabled)) L.markDirty();
         ImGui::SameLine();
-        ImGui::TextUnformatted((channelLabel(m.channel) + "   " + icon(0xE72A) + "   " + (m.joint.empty() ? "(choose a joint)" : m.joint)).c_str());
+        ImGui::TextUnformatted((channelLabel(m.channel) + "   " + icon(ic::Arrow) + "   " + (m.joint.empty() ? "(choose a joint)" : m.joint)).c_str());
         ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - ImGui::GetFrameHeight());
-        if (ImGui::Button((icon(0xE74D) + "##del").c_str(), ImVec2(ImGui::GetFrameHeight(), 0))) removeMapping = (int)i;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete this mapping");
+        if (iconButton("##del", ic::Delete, ImVec2(0, 0), "Delete this mapping", true)) removeMapping = (int)i;
         // channel
         if (ui::row("Channel", [&](const char*) {
                 bool ch = false;
@@ -1757,7 +1773,7 @@ void hardwarePage(App& app) {
         L.mappings.erase(L.mappings.begin() + removeMapping);
         L.markDirty();
     }
-    if (ImGui::Button((icon(0xE710) + "  Add mapping").c_str(), ImVec2(-FLT_MIN, 0))) {
+    if (ImGui::Button((icon(ic::Add) + "  Add mapping").c_str(), ImVec2(-FLT_MIN, 0))) {
         hw::Mapping m;
         for (const hw::Channel& c : L.channels) {  // first channel not mapped yet
             bool used = false;
@@ -1832,7 +1848,7 @@ void trainingPage(App& app) {
     float bw = ImGui::GetContentRegionAvail().x;
     if (!busy) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.55f, 0.30f, 1));
-        if (ImGui::Button((icon(0xE768) + "  Start training").c_str(), ImVec2(bw, ImGui::GetFrameHeight() * 1.3f))) {
+        if (ImGui::Button((icon(ic::Play) + "  Start training").c_str(), ImVec2(bw, ImGui::GetFrameHeight() * 1.3f))) {
             std::string err;
             message = tr.start(app, err) ? "" : err;
         }
@@ -1840,7 +1856,7 @@ void trainingPage(App& app) {
     } else {
         ImGui::BeginDisabled(tr.state() == train::State::Stopping);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.24f, 0.20f, 1));
-        if (ImGui::Button((icon(0xE71A) + "  Stop and save").c_str(), ImVec2(bw, ImGui::GetFrameHeight() * 1.3f))) tr.stop();
+        if (ImGui::Button((icon(ic::Stop) + "  Stop and save").c_str(), ImVec2(bw, ImGui::GetFrameHeight() * 1.3f))) tr.stop();
         ImGui::PopStyleColor();
         ImGui::EndDisabled();
     }
@@ -2111,10 +2127,8 @@ void propertiesPanel(App& app) {
         } else if (hov) {
             dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 14), 9.0f);
         }
-        std::string label = icon(kCategories[i].icon);
-        ImVec2 ts = ImGui::CalcTextSize(label.c_str());
         ImVec4 tc = active ? ImVec4(0.62f, 0.76f, 1.0f, 1.0f) : hov ? ImVec4(0.9f, 0.92f, 0.96f, 1) : ImVec4(0.55f, 0.58f, 0.66f, 1);
-        dl->AddText(ImVec2(p.x + (bs - ts.x) * 0.5f, p.y + (bs - ts.y) * 0.5f - 2), col32(tc), label.c_str());
+        drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), kCategories[i].icon, col32(tc), ImGui::GetFontSize() * 1.15f);
         if (hov) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 5));
             ImGui::SetTooltip("%s", kCategories[i].name);
@@ -2130,18 +2144,18 @@ void propertiesPanel(App& app) {
     ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
     {
         ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 1.3f);
-        ImGui::TextColored(ImVec4(0.62f, 0.76f, 1.0f, 1.0f), "%s", icon(kCategories[g_category].icon).c_str());
+        float th = ImGui::GetTextLineHeight();
+        ImVec2 ip = ImGui::GetCursorScreenPos();
+        drawIcon(ImGui::GetWindowDrawList(), ImVec2(ip.x + th * 0.5f, ip.y + th * 0.5f), kCategories[g_category].icon,
+                 col32(ImVec4(0.62f, 0.76f, 1.0f, 1.0f)), th * 0.95f);
+        ImGui::Dummy(ImVec2(th, th));
         ImGui::SameLine(0, 10);
         ImGui::TextUnformatted(kCategories[g_category].name);
         ImGui::PopFont();
         // close button on the right
         float bsz = ImGui::GetFrameHeight();
         ImGui::SameLine(ImGui::GetContentRegionMax().x - bsz + 4);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.58f, 0.66f, 1));
-        if (ImGui::Button((icon(0xE711) + "##close").c_str(), ImVec2(bsz, bsz))) app.showProperties = false;
-        ImGui::PopStyleColor(2);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide panel (N)");
+        if (iconButton("##close", ic::Close, ImVec2(bsz, bsz), "Hide panel (N)", true)) app.showProperties = false;
     }
     switch (g_category) {
         case CAT_RENDER: renderPage(app); break;
@@ -2266,13 +2280,15 @@ void init(App& app) {
     float xs = 1.0f, ys = 1.0f;
     glfwGetWindowContentScale(app.window, &xs, &ys);
     float scale = std::max(1.0f, xs);
-    auto addIcons = [&]() {  // Windows 11 / 10 icon fonts, merged into the previous font
+    auto addIcons = [&]() {  // Lucide icons (project assets), merged into the previous font
+        static const ImWchar range[] = {0xE000, 0xE7FF, 0};
         ImFontConfig iconCfg;
         iconCfg.MergeMode = true;
-        iconCfg.GlyphOffset = ImVec2(0, 3);
-        const char* iconFonts[] = {"C:/Windows/Fonts/SegoeIcons.ttf", "C:/Windows/Fonts/segmdl2.ttf"};
-        for (const char* f : iconFonts)
-            if (io.Fonts->AddFontFromFileTTF(f, 17.0f, &iconCfg)) break;
+        iconCfg.GlyphOffset = ImVec2(0, 2.5f);  // (icons next to text: their middle on the text's middle)
+        iconCfg.GlyphRanges = range;
+        std::string paths[] = {std::string(BRT_PROJECT_ROOT) + "/assets/fonts/lucide/lucide.ttf", "assets/fonts/lucide/lucide.ttf"};
+        for (const std::string& f : paths)
+            if (std::filesystem::exists(f) && io.Fonts->AddFontFromFileTTF(f.c_str(), 17.0f, &iconCfg)) break;
     };
     ImFont* font = nullptr;
     const char* textFonts[] = {"C:/Windows/Fonts/SegUIVar.ttf", "C:/Windows/Fonts/segoeui.ttf"};
