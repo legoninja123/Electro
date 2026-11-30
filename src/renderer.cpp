@@ -1058,6 +1058,13 @@ void Renderer::computeCascades(const CameraInput& cam, const glm::vec3& sunDir, 
         float un = nearZ + (D - nearZ) * p;
         splits[i] = un + (lg - un) * rs.cascadeLambda;
     }
+    // Looking at something close (a robot part): the first cascade ends just past it, so its texels are small
+    // (with the usual splits it covers ~6 m: 6 mm texels, visibly stepped on centimetre parts).
+    if (cam.focusDistance > 0.0f && !cam.ortho) {
+        splits[0] = std::min(splits[0], std::max(1.0f, cam.focusDistance * 1.6f));
+        for (uint32_t i = 1; i < kCascades; i++) splits[i] = std::max(splits[i], splits[i - 1] * 1.5f);
+        splits[kCascades - 1] = std::max(splits[kCascades - 1], D);
+    }
     glm::vec3 L = glm::normalize(sunDir);
     glm::vec3 up = std::fabs(L.z) > 0.99f ? glm::vec3(0, 1, 0) : glm::vec3(0, 0, 1);
     glm::mat4 lightView = glm::lookAt(glm::vec3(0.0f), L, up);

@@ -137,6 +137,7 @@ struct CameraInput {
     glm::mat4 view{1.0f};
     float fovY = 0.75f;
     float nearZ = 0.05f;
+    float focusDistance = 0.0f;  // orbit distance to what is being looked at (0: unknown); tightens the first cascade
     bool ortho = false;
     float orthoHalfHeight = 10.0f;
     // Blender camera depth of field (only used when hasDof)

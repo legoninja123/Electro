@@ -12,8 +12,14 @@ namespace physapp {
 // Mesh / instance ids of physics objects in the renderer (above anything the bridge sends).
 constexpr uint32_t kMeshBase = 0x7F000000u;
 constexpr uint32_t kGroundMesh = 0x7EFFFFFFu;
+constexpr uint32_t kRobotTextureBase = 0x7C000000u;  // robot part textures (TextureManager ids)
+constexpr uint32_t kGroundTexture = 0x7BFFFFF0u;     // the physics floor grid
 
-void update(App& app, float dt);  // steps the simulation, uploads meshes and transforms
+void update(App& app, float dt);
+// Physics stepping overlaps the renderer: stepBegin right before drawFrame, stepEnd right after (until then the
+// world is off limits). update() uses the state of the previous step. BRT_PHYS_SYNC=1 steps inline in update().
+void stepBegin(App& app, float dt);
+void stepEnd(App& app);  // steps the simulation, uploads meshes and transforms
 // Mouse picking / dragging and the walker. Returns true when it consumed the scroll wheel.
 bool handleInput(App& app, float dt, float dx, float dy, float scroll);
 bool handleKey(App& app, int key, int mods);  // true if consumed

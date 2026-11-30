@@ -1149,7 +1149,7 @@ std::string openRobotFileDialog(GLFWwindow* window) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = glfwGetWin32Window(window);
-    ofn.lpstrFilter = L"Robot files (MJCF, URDF)\0*.xml;*.urdf;*.mjcf\0All files\0*.*\0";
+    ofn.lpstrFilter = L"Robot files (MJCF, URDF, xacro)\0*.xml;*.urdf;*.mjcf;*.xacro\0All files\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = 1024;
     ofn.lpstrTitle = L"Import robot";

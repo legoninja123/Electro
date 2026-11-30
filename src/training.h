@@ -96,7 +96,8 @@ public:
     bool clipBusy() const;
     std::string clipStatus;
     void openPath(const std::string& path);  // file or folder with the shell
-    void openTensorBoard();
+    void openTensorBoard();  // starts it if needed, opens the browser once it listens (BRT_NO_BROWSER: not)
+    bool tbReady = false;
     // Trained policies in the scene: a robot driven by the run's latest checkpoint (exported to .policy first if
     // needed, in the background). driveInScene adds the run's robot where the camera looks, selects it and plays.
     bool usePolicy(App& app, const Run& run, uint32_t robotId, std::string& err);

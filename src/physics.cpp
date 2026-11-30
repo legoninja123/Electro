@@ -92,11 +92,7 @@ struct RobotJob {  // what a background compile needs to know about each robot
 // joint's inertia for ~8 Hz, critically damped). warnings: what was guessed or dropped.
 static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::string* warnings = nullptr,
                              std::unordered_map<std::string, float>* startPose = nullptr) {
-    if (urdf::isXacro(path)) {
-        err = "this is a xacro template, not a robot file: expand it to a .urdf first (ROS: xacro file.urdf.xacro > robot.urdf)";
-        return nullptr;
-    }
-    bool isU = urdf::isUrdf(path);
+    bool isU = urdf::isUrdf(path) || urdf::isXacro(path);  // (xacro: expanded to URDF by urdf::prepare)
     std::string file = path, warn;
     if (isU) {
         file = urdf::prepare(path, warn, err);
@@ -242,6 +238,7 @@ struct PhysicsWorld::Impl {
     uint64_t structKey = 0;
     // background compile
     std::future<CompileResult> job;
+    std::future<void> stepJob;  // beginUpdate
     bool jobFresh = false;
     uint64_t jobKey = 0;
     glm::vec3 jobSpawn{0.0f};
@@ -1189,6 +1186,15 @@ void PhysicsWorld::update(float dt) {
     stats(n, ts);
 }
 
+void PhysicsWorld::beginUpdate(float dt) {
+    finishUpdate();
+    impl_->stepJob = std::async(std::launch::async, [this, dt] { update(dt); });
+}
+
+void PhysicsWorld::finishUpdate() {
+    if (impl_->stepJob.valid()) impl_->stepJob.get();
+}
+
 double PhysicsWorld::simTime() const { return impl_->d ? impl_->d->time : 0.0; }
 int PhysicsWorld::contactCount() const { return impl_->d ? impl_->d->ncon : 0; }
 
@@ -1519,12 +1525,14 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
     rd.position = position + glm::vec3(0.0f, 0.0f, lift);
     rd.initPose = startPose;
     const char* mn = s->modelname ? mjs_getString(s->modelname) : nullptr;
-    if (mn && mn[0] && strcmp(mn, "MuJoCo Model") != 0 && !urdf::isUrdf(path)) rd.name = mn;  // (URDF names are often generic)
+    bool ros = urdf::isUrdf(path) || urdf::isXacro(path);
+    if (mn && mn[0] && strcmp(mn, "MuJoCo Model") != 0 && !ros) rd.name = mn;  // (URDF names are often generic)
     else {  // no real model name: the file name without its extension
         size_t a = path.find_last_of("/\\");
         rd.name = path.substr(a == std::string::npos ? 0 : a + 1);
         size_t dot = rd.name.find_last_of('.');
         if (dot != std::string::npos && dot > 0) rd.name.resize(dot);
+        if (rd.name.size() > 5 && rd.name.compare(rd.name.size() - 5, 5, ".urdf") == 0) rd.name.resize(rd.name.size() - 5);  // (x.urdf.xacro)
     }
     mj_deleteSpec(s);
     robots_.push_back(rd);
@@ -1851,7 +1859,27 @@ bool PhysicsWorld::geomPose(int geom, glm::mat4& out) const {
     return true;
 }
 
-bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>& N) const {
+bool PhysicsWorld::textureRGBA(int tex, int& w, int& h, std::vector<uint8_t>& rgba) const {
+    const mjModel* m = impl_->m;
+    if (!m || tex < 0 || tex >= m->ntex || m->tex_type[tex] != mjTEXTURE_2D) return false;
+    w = m->tex_width[tex];
+    h = m->tex_height[tex];
+    int nc = m->tex_nchannel[tex];
+    if (w <= 0 || h <= 0 || nc < 1) return false;
+    const mjtByte* src = m->tex_data + m->tex_adr[tex];
+    rgba.resize((size_t)w * h * 4);
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        const mjtByte* p = src + i * nc;
+        uint8_t* q = &rgba[i * 4];
+        q[0] = p[0];
+        q[1] = nc > 1 ? p[1] : p[0];
+        q[2] = nc > 2 ? p[2] : p[0];
+        q[3] = nc > 3 ? p[3] : 255;
+    }
+    return true;
+}
+
+bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>& N, std::vector<float>* UV) const {
     const Impl& I = *impl_;
     const mjModel* m = I.m;
     if (!m || geom < 0 || geom >= m->ngeom || m->geom_type[geom] != mjGEOM_MESH) return false;
@@ -1863,6 +1891,9 @@ bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>&
     N.clear();
     P.reserve((size_t)fn * 9);
     N.reserve((size_t)fn * 9);
+    int ta = m->mesh_texcoordadr[mesh], tn = m->mesh_texcoordnum[mesh];
+    bool withUV = UV && ta >= 0 && tn > 0 && m->mesh_facetexcoord;
+    if (UV) UV->clear();
     for (int f = 0; f < fn; f++) {
         const int* vi = m->mesh_face + 3 * (fa + f);
         glm::vec3 c[3];
@@ -1881,6 +1912,11 @@ bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>&
                 if (glm::dot(s, s) > 1e-12f && glm::dot(glm::normalize(s), fnrm) > 0.766f) n = glm::normalize(s);
             }
             N.insert(N.end(), {n.x, n.y, n.z});
+            if (withUV) {
+                int ti = m->mesh_facetexcoord[3 * (fa + f) + k];
+                const float* t = ti >= 0 && ti < tn ? m->mesh_texcoord + 2 * (ta + ti) : nullptr;
+                UV->insert(UV->end(), {t ? t[0] : 0.0f, t ? t[1] : 0.0f});
+            }
         }
     }
     return !P.empty();
@@ -2027,6 +2063,18 @@ void PhysicsWorld::mapRobots() {
         if (mat >= 0) {
             v.roughness = std::clamp(m->mat_roughness[mat] >= 0.0f ? m->mat_roughness[mat] : 0.5f, 0.05f, 1.0f);
             v.metallic = std::clamp(m->mat_metallic[mat], 0.0f, 1.0f);
+            // a 2D base-color texture, used on meshes that have texture coordinates
+            int tex = m->mat_texid[mjNTEXROLE * mat + mjTEXROLE_RGB];
+            if (tex < 0) tex = m->mat_texid[mjNTEXROLE * mat + mjTEXROLE_RGBA];
+            int dataid = m->geom_dataid[g];
+            if (tex >= 0 && m->tex_type[tex] == mjTEXTURE_2D && kind == 5 && dataid >= 0 && m->mesh_texcoordadr[dataid] >= 0) {
+                v.texture = tex;
+                const char* tn = mj_id2name(m, mjOBJ_TEXTURE, tex);
+                const RobotDesc* trd = nullptr;
+                for (const RobotDesc& r : robots_)
+                    if (r.id == rid) trd = &r;
+                v.textureKey = hashStr(std::string(trd ? trd->path : "") + "#tex#" + (tn ? strip(tn, robotPrefix(rid), "tex", tex) : std::to_string(tex)));
+            }
         }
         if (kind == 5) {
             const char* mn = mj_id2name(m, mjOBJ_MESH, m->geom_dataid[g]);
@@ -2034,6 +2082,7 @@ void PhysicsWorld::mapRobots() {
             for (const RobotDesc& r : robots_)
                 if (r.id == rid) rd = &r;
             v.meshKey = hashStr(std::string(rd ? rd->path : "") + "#" + (mn ? strip(mn, robotPrefix(rid), "mesh", 0) : std::to_string(m->geom_dataid[g])));
+            if (v.texture >= 0) v.meshKey = hashStr("#textured", v.meshKey ^ v.textureKey);  // (same mesh, other texture: own copy)
         } else {
             uint64_t h = 1469598103934665603ull;
             float k[4] = {(float)kind, v.size.x, v.size.y, v.size.z};

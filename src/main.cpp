@@ -61,6 +61,7 @@ CameraInput App::currentCamera() const {
         c.ortho = camera.ortho;
         c.orthoHalfHeight = camera.orthoHalfHeight();
         c.nearZ = std::max(0.01f, camera.distance * 0.001f);
+        if (!camera.walking() && !camera.ortho) c.focusDistance = camera.distance;
     }
     return c;
 }
@@ -114,6 +115,7 @@ static void handleMessage(App& app, BridgeMessage& m) {
         case MSG_CLEAR:
             app.scene.clear();
             app.textures.clear(app.frameCounter);
+            app.physTextures.clear();  // (robot / floor textures are uploaded again)
             app.blenderLighting.hdriTexture = -1;
             app.renderer.resetHistory();
             break;
@@ -523,6 +525,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--train-test") o.trainTest = atoi(next());
         else if (a == "--policy") o.policy = next();
         else if (a == "--drive-run") o.driveRun = next();
+        else if (a == "--tools-test") o.toolsTest = true;
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
         else if (a == "--spin") o.spin = (float)atof(next());
@@ -655,7 +658,7 @@ int main(int argc, char** argv) {
                 for (const std::string& r : app.opt.robots) {
                     uint32_t id = physapp::importRobot(app, r);
                     if (RobotDesc* d = app.physics.findRobot(id)) d->position = glm::vec3(0.0f, -2.5f - off, d->position.z);  // fixed for tests (height: as lifted)
-                    off += 2.0f;
+                    off += 4.0f;  // (2 m let a falling humanoid land on its neighbour)
                 }
                 app.opt.robots.clear();
                 if (!app.opt.policy.empty() && !app.physics.robots().empty()) {  // tests: the first robot gets the policy
@@ -716,6 +719,38 @@ int main(int argc, char** argv) {
                     printf("TRAIN failed: %s%c", app.training.statusText().c_str(), 10);
                     for (const std::string& l : app.training.logTail()) printf("  %s%c", l.c_str(), 10);
                     app.renderer.requestCapture(app.opt.capture);
+                }
+            }
+            // --tools-test: the Training tab's Render clip (newest run with a policy) and TensorBoard, as the buttons do
+            if (app.opt.toolsTest) {
+                static int stage = 0;
+                static double t0 = 0.0;
+                static std::string gif;
+                train::Training& tr = app.training;
+                if (stage == 0) {
+                    _putenv("BRT_NO_BROWSER=1");
+                    tr.scanRuns();
+                    const train::Run* run = nullptr;
+                    for (const train::Run& r : tr.runs)
+                        if (!run && !r.policy.empty()) run = &r;
+                    std::string e;
+                    if (!run || !tr.renderClip(run->latest, e)) printf("TOOLS clip start failed: %s%c", e.c_str(), 10);
+                    else gif = std::filesystem::path(run->latest).replace_extension("").string() + "_play.gif";
+                    tr.openTensorBoard();
+                    t0 = glfwGetTime();
+                    stage = 1;
+                } else if (stage == 1 && !tr.clipBusy() && glfwGetTime() - t0 > 2.0) {
+                    std::error_code ec;
+                    auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(gif, ec);
+                    printf("TOOLS clip status='%s' gif=%s size=%lld written %.0f s ago, took %.0f s%c", tr.clipStatus.c_str(), gif.c_str(),
+                           (long long)std::filesystem::file_size(gif, ec), std::chrono::duration<double>(age).count(), glfwGetTime() - t0, 10);
+                    fflush(stdout);
+                    stage = 2;
+                } else if (stage == 2 && (tr.tbReady || glfwGetTime() - t0 > 90.0)) {
+                    printf("TOOLS tensorboard ready=%d status='%s' s=%.0f%c", (int)tr.tbReady, tr.clipStatus.c_str(), glfwGetTime() - t0, 10);
+                    fflush(stdout);
+                    stage = 3;
+                    if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
                 }
             }
             // --drive-run: the Training tab's "Drive in scene" with the newest run (use with --phys-script drive)
@@ -974,8 +1009,10 @@ int main(int argc, char** argv) {
         app.scene.setEmitterMeshes(emittersOn ? app.emitterMeshIds : std::vector<uint32_t>{});
         if (app.perfMode) perfSettings = performanceSettings(app.settings);
         const RenderSettings& rsUsed = app.perfMode ? perfSettings : app.settings;
+        physapp::stepBegin(app, dt);  // physics steps on a worker while the frame is recorded and submitted
         bool ok = app.renderer.drawFrame(app.scene, cam, light, rsUsed,
                                          [&](VkCommandBuffer cmd) { gui::render(cmd); });
+        physapp::stepEnd(app);
         {
             std::string shot = app.renderer.takeScreenshotResult();
             if (!shot.empty()) app.toast("Saved " + shot);

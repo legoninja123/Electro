@@ -39,6 +39,19 @@ std::wstring widen(const std::string& s) {
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// Something listens on 127.0.0.1:port (a quick blocking connect: local, refused at once when nothing is there).
+bool portOpen(int port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((u_short)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool ok = connect(s, (sockaddr*)&a, sizeof(a)) == 0;
+    closesocket(s);
+    return ok;
+}
+
 std::string stripAnsi(const std::string& s) {
     std::string o;
     for (size_t i = 0; i < s.size(); i++) {
@@ -120,7 +133,7 @@ struct Training::Impl {
     std::string exportOut;      // .policy being written
     uint32_t exportRobot = 0;   // robot that gets it
     bool exportPlay = false;    // then start the simulation
-    double stopAskedAt = 0.0, nextLogRead = 0.0, tbOpenAt = 0.0;
+    double stopAskedAt = 0.0, nextLogRead = 0.0, tbOpenAt = 0.0, tbDeadline = 0.0;
     std::string logPath, clipOut;
     bool wsa = false;
 
@@ -448,9 +461,19 @@ void Training::update(App& app) {
         }
         I.exportPlay = false;
     }
-    if (I.tbOpenAt > 0.0 && t >= I.tbOpenAt) {
-        I.tbOpenAt = 0.0;
-        ShellExecuteW(nullptr, L"open", L"http://localhost:6006", nullptr, nullptr, SW_SHOWNORMAL);
+    if (I.tbOpenAt > 0.0 && t >= I.tbOpenAt) {  // waiting for TensorBoard to listen, then the browser
+        if (I.tbProc && exited(I.tbProc)) {
+            I.tbOpenAt = 0.0;
+            clipStatus = "TensorBoard stopped right away (runs/_tensorboard.log).";
+        } else if (portOpen(6006)) {
+            I.tbOpenAt = 0.0;
+            tbReady = true;
+            clipStatus = "TensorBoard: http://localhost:6006";
+            if (!std::getenv("BRT_NO_BROWSER")) ShellExecuteW(nullptr, L"open", L"http://localhost:6006", nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (t > I.tbDeadline) {
+            I.tbOpenAt = 0.0;
+            clipStatus = "TensorBoard did not start within a minute (runs/_tensorboard.log).";
+        } else I.tbOpenAt = t + 0.5;
     }
     driveViewRobots(app);
 }
@@ -742,10 +765,27 @@ void Training::openTensorBoard() {
         return;
     }
     if (I.tbProc) CloseHandle(I.tbProc);
+    I.tbProc = nullptr;
+    tbReady = false;
     std::string err;
     fs::path tb = fs::path(root) / ".venv" / "Scripts" / "tensorboard.exe";
+    if (portOpen(6006)) {  // (one started earlier, e.g. by hand)
+        tbReady = true;
+        if (!std::getenv("BRT_NO_BROWSER")) ShellExecuteW(nullptr, L"open", L"http://localhost:6006", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (!fs::exists(tb)) {
+        clipStatus = "TensorBoard is not installed in the project's .venv.";
+        return;
+    }
     I.tbProc = launch(quote(tb.string()) + " --logdir runs --port 6006", root, (fs::path(root) / "runs" / "_tensorboard.log").string(), err);
-    if (I.tbProc) I.tbOpenAt = now() + 5.0;  // (it takes a few seconds to start)
+    if (!I.tbProc) {
+        clipStatus = err;
+        return;
+    }
+    clipStatus = "Starting TensorBoard...";
+    I.tbOpenAt = now() + 1.0;  // then checked twice a second until it listens
+    I.tbDeadline = now() + 60.0;
 }
 
 }  // namespace train

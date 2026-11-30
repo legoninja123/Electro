@@ -414,6 +414,13 @@ void duplicateSelected(App& a) {
 }
 
 // ------------------------------------------------------------------ per frame
+void stepBegin(App& a, float dt) {
+    static const bool sync = getenv("BRT_PHYS_SYNC") != nullptr;
+    if (!sync) a.physics.beginUpdate(dt);
+}
+
+void stepEnd(App& a) { a.physics.finishUpdate(); }
+
 void update(App& a, float dt) {
     PhysicsWorld& w = a.physics;
 
@@ -431,7 +438,8 @@ void update(App& a, float dt) {
         w.setSceneColliders(want ? buildScenePieces(a, 12000) : std::vector<std::vector<glm::vec3>>{});
     }
 
-    w.update(dt);
+    static const bool sync = getenv("BRT_PHYS_SYNC") != nullptr;
+    if (sync) w.update(dt);  // (else stepped during the previous frame's rendering: stepBegin / stepEnd)
 
     // ---- first-person camera on the walker
     if (w.walkerActive()) {
@@ -468,9 +476,25 @@ void update(App& a, float dt) {
     for (const RobotVisual& v : w.robotVisuals()) {
         used[v.meshKey] = true;
         if (a.physShapeMeshes.count(v.meshKey)) continue;
-        std::vector<float> p, n;
+        std::vector<float> p, n, uv;
+        Material m;
         if (v.kind == 5) {
-            if (!w.geomMesh(v.geom, p, n)) continue;
+            if (!w.geomMesh(v.geom, p, n, v.texture >= 0 ? &uv : nullptr)) continue;
+            if (v.texture >= 0 && !uv.empty()) {  // its texture, uploaded once per (file, texture)
+                auto t = a.physTextures.find(v.textureKey);
+                if (t == a.physTextures.end()) {
+                    int tw = 0, th = 0;
+                    std::vector<uint8_t> px;
+                    if (w.textureRGBA(v.texture, tw, th, px)) {
+                        uint32_t tid = kRobotTextureBase + (uint32_t)a.physTextures.size();
+                        a.textures.upload(tid, (uint32_t)tw, (uint32_t)th, TEX_SRGB8, px.data(), a.frameCounter);
+                        t = a.physTextures.emplace(v.textureKey, tid).first;
+                    }
+                }
+                if (t != a.physTextures.end()) {
+                    m.texBase = (int32_t)t->second;  // (MuJoCo texcoords already address rows top-down)
+                } else uv.clear();
+            } else uv.clear();
         } else if (v.kind == 4) {  // ellipsoid: unit sphere stretched
             buildPrimitiveMesh(ShapeType::Sphere, glm::vec3(1.0f), p, n);
             for (size_t i = 0; i < p.size(); i += 3) {
@@ -484,8 +508,7 @@ void update(App& a, float dt) {
             buildPrimitiveMesh(st[v.kind], sz, p, n);
         }
         uint32_t mid = kMeshBase + (a.physNextMesh++ & 0x00FFFFFFu);
-        Material m;
-        a.scene.submitMesh(mid, m, std::move(p), std::move(n));
+        a.scene.submitMesh(mid, m, std::move(p), std::move(n), std::move(uv));
         a.physShapeMeshes.emplace(v.meshKey, mid);
     }
     for (auto it = a.physShapeMeshes.begin(); it != a.physShapeMeshes.end();) {
@@ -499,13 +522,33 @@ void update(App& a, float dt) {
     // The visual ground only stands in for a floor when the scene has nothing of its own.
     bool showGround = w.settings.ground && w.settings.showGround && a.scene.staticInstances().empty();
     if (showGround && !a.physGroundMesh) {
-        std::vector<float> p, n;
+        std::vector<float> p, n, uv;
         buildPrimitiveMesh(ShapeType::Box, glm::vec3(60.0f, 60.0f, 0.05f), p, n);
         for (size_t i = 2; i < p.size(); i += 3) p[i] -= 0.05f;  // top face at z = 0
+        for (size_t i = 0; i < p.size(); i += 3) uv.insert(uv.end(), {p[i], p[i + 1]});  // 1 texture tile per metre
+        // grid texture (1 m tile): a line every metre, faint ones every 25 cm
+        const uint64_t kGroundKey = 0x67726f756e64ull;
+        if (!a.physTextures.count(kGroundKey)) {
+            const int N = 512;
+            std::vector<uint8_t> px((size_t)N * N * 4);
+            auto srgb = [](float v) { return (uint8_t)std::clamp(std::pow(v, 1.0f / 2.2f) * 255.0f + 0.5f, 0.0f, 255.0f); };
+            for (int y = 0; y < N; y++)
+                for (int x = 0; x < N; x++) {
+                    auto onLine = [&](int c, int period, int w) { int r = c % period; return r < w || r >= period - w; };
+                    glm::vec3 c(0.42f, 0.43f, 0.45f);
+                    if (onLine(x, N / 4, 1) || onLine(y, N / 4, 1)) c = glm::vec3(0.385f, 0.395f, 0.415f);
+                    if (onLine(x, N, 2) || onLine(y, N, 2)) c = glm::vec3(0.31f, 0.32f, 0.34f);
+                    uint8_t* q = &px[((size_t)y * N + x) * 4];
+                    q[0] = srgb(c.r), q[1] = srgb(c.g), q[2] = srgb(c.b), q[3] = 255;
+                }
+            a.textures.upload(kGroundTexture, N, N, TEX_SRGB8, px.data(), a.frameCounter);
+            a.physTextures[kGroundKey] = kGroundTexture;
+        }
         Material m;
-        m.baseColor = glm::vec4(0.42f, 0.43f, 0.45f, 1.0f);
+        m.baseColor = glm::vec4(1.0f);
         m.roughness = 0.85f;
-        a.scene.submitMesh(kGroundMesh, m, std::move(p), std::move(n));
+        m.texBase = (int32_t)kGroundTexture;
+        a.scene.submitMesh(kGroundMesh, m, std::move(p), std::move(n), std::move(uv));
         a.physGroundMesh = true;
     } else if (!showGround && a.physGroundMesh) {
         a.scene.removeMesh(kGroundMesh);

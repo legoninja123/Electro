@@ -33,6 +33,7 @@ struct Options {
     std::string view;  // "yaw,pitch,distance" in degrees/meters (test captures)
     std::string pivot;  // "x,y,z": orbit pivot for test captures (default 0,0,1)
     int trainTest = 0;  // test: start a small training run, capture after this many training iterations
+    bool toolsTest = false;  // test: Training tab's Render clip + TensorBoard (no windows opened)
     std::string driveRun;  // test: Training::driveInScene with the newest run whose folder contains this ("-": any)
     std::string policy;  // tests: .policy file for the first --robot ("drive" script: a command sequence)
     int debugMode = 0;
@@ -116,6 +117,7 @@ struct App {
     glm::vec3 followLast{0.0f};
     bool physLmbWasDown = false, physLooking = false;
     std::unordered_map<uint64_t, uint32_t> physShapeMeshes;  // shape + size -> shared mesh id
+    std::unordered_map<uint64_t, uint32_t> physTextures;     // robot texture (file + name) -> texture id (kept)
     uint32_t physNextMesh = 0;
     bool physGroundMesh = false;
     uint64_t physSceneEpoch = ~0ull;

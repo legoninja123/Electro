@@ -165,6 +165,8 @@ struct RobotVisual {
     uint64_t meshKey = 0;
     glm::vec4 color{0.7f};
     float roughness = 0.5f, metallic = 0.0f;
+    int texture = -1;            // MuJoCo 2D base-color texture (meshes with texture coordinates only), -1 = none
+    uint64_t textureKey = 0;     // identifies it across model recompiles (file + texture name)
 };
 
 struct RayHit {
@@ -210,6 +212,10 @@ public:
     SimState state() const { return state_; }
     bool simulating() const { return state_ != SimState::Edit; }
     void update(float dt);  // advances the simulation by real time
+    // The same on a worker thread, overlapping the renderer: nothing may touch the world between beginUpdate and
+    // finishUpdate (the frame loop starts it right before recording the frame and waits right after).
+    void beginUpdate(float dt);
+    void finishUpdate();
     double simTime() const;
     int stepsLastFrame() const { return stepsLastFrame_; }
     float stepMs() const { return stepMs_; }
@@ -273,7 +279,9 @@ public:
     uint64_t modelGeneration() const { return generation_; }
     const std::vector<RobotVisual>& robotVisuals() const { return robotVisuals_; }
     bool geomPose(int geom, glm::mat4& m) const;
-    bool geomMesh(int geom, std::vector<float>& positions, std::vector<float>& normals) const;
+    bool geomMesh(int geom, std::vector<float>& positions, std::vector<float>& normals, std::vector<float>* uvs = nullptr) const;
+    // Pixels of a MuJoCo texture as RGBA8 (rows top to bottom); false if it is not a 2D texture.
+    bool textureRGBA(int texture, int& width, int& height, std::vector<uint8_t>& rgba) const;
 
     // ---- first-person walker (exists while simulating with settings.walker)
     bool walkerActive() const;

@@ -105,6 +105,8 @@ tools/train/          Python training side: brt_env.py (vectorized env), rsl_env
                       play.py (checkpoint -> labelled clip), summary.py (curves start vs end), test_env.py,
                       check_env.py, preview_env.py, profile_collect.py, bench_solver.py,
                       export_policy.py (checkpoint -> .policy for the engine), parity_check.py (engine vs Python)
+tools/xacro_expand.py ROS xacro -> URDF without ROS ($(find pkg) resolved like package://); needs `xacro` in the .venv
+tools/dae_to_obj.py   COLLADA -> OBJ per material + one all-in-one OBJ (standard library only, cached by time stamp)
 runs/                 (git-ignored) training runs: runs/<task>/<date_time>/ events, model_<it>.pt, task.json
 docs/PROJECT_GUIDE.md this file
 ```
@@ -167,10 +169,11 @@ build\blender_rt.exe                    # empty floor, waits for Blender (Scene 
 | `--phys-script walk / walkcam / grab / add / addnone / wave / gizmo / gears / servo` | scripted tests (servo: every motor of the first robot commanded to 25% of its range, prints `SERVO name target joint force` at 2 s; walker; walker spawning from the camera; grab spring; add shapes during Play + hitch measure; same without adds; render-path stress; gizmo drags through the real input path, prints `GIZMO` lines, `BRT_GIZMO_ROTATE=1` leaves the rotate tool on for the capture; an upright motor-driven train of four gears, prints `GEARS` rpm per gear) |
 | `--phys-stress N` | drop N small boxes (stress test) |
 | `--phys-nosleep` | disable MuJoCo sleeping for the stress test |
-| `--robot path` (repeatable) | load robot files (test placement: `(0, -2.5 - 2k, 0)`); capture prints `ROBOT name t= parts_z=[lo hi]` |
+| `--robot path` (repeatable) | load robot files (test placement: `(0, -2.5 - 4k, lifted z)`); capture prints `ROBOT name t= parts=N parts_z=[lo hi]` |
 | `--pivot x,y,z` | orbit pivot for test captures (with `--view`) |
 | `--policy file.policy` | the first `--robot` gets this trained policy (prints `POLICY ...`) |
 | `--phys-script drive` | the selected policy-driven robot follows stand / walk 0.5 / run 1.0 / turn 1.0 / sideways 0.4 / backward 0.5 (23 s of sim time); prints `DRIVE phase cmd= got= base_z=` per phase, writes `runs/_policy_probe.json` (for `parity_check.py`) and captures at the end (use `--capture-frames 100000`) |
+| `--tools-test` | Training tab tools as the buttons run them: Render clip on the newest run with a policy (waits, prints `TOOLS clip ...`), TensorBoard start until it listens (`TOOLS tensorboard ready=`); BRT_NO_BROWSER keeps the browser closed |
 | `--drive-run text` | Training tab's "Drive in scene" with the newest run whose folder contains `text` (`-` = newest); exports the policy first if needed. Use with `--phys-script drive --pivot 0,-2.5,0.3` (the test rock sits at the origin) |
 | `--train-test N` | Training tab test: saves the first task as `_roundtrip_test.json` (kp + 1), reloads it, trains it (256 envs, 6 shown), captures after N iterations, prints `TRAIN ...`; exiting stops and saves the run |
 
@@ -310,7 +313,8 @@ cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
     streamed poses. "Keep in place" removes the base x/y motion. Training robots move in slow motion (all advance together).
   - **Lower viewport rate** (default on): the frame loop sleeps to 30 fps while training (trainer ~15% faster).
   - **Runs:** `runs/<task>/<stamp>/model_*.pt`; Render clip runs play.py (`model_<it>_play.gif`), Open clip / Folder via the
-    shell, TensorBoard launches `.venv\Scripts\tensorboard.exe --logdir runs` and opens localhost:6006.
+    shell, TensorBoard launches `.venv\Scripts\tensorboard.exe --logdir runs` (or reuses one already listening) and opens
+    localhost:6006 once the port answers (checked twice a second, up to a minute; errors in the Runs status line).
   - **Drive in scene** (per run): adds the run's robot where the view centre hits the ground, gives it the run's latest
     policy (running `export_policy.py` in the background first if `model_<it>.policy` is missing or older, log in
     `runs/_export.log`), selects it, turns the first-person walker off and plays.
@@ -349,12 +353,16 @@ cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
 1. Poll GLFW, then drain bridge messages (`handleMessage`).
 2. `gui::newFrame()`, then `updateInput()`, which calls `physapp::handleInput` first (picking, dragging, walker)
    and then the camera navigation.
-3. `physapp::update(app, dt)`: steps the physics and syncs physics/robot meshes and instances into the Scene.
+3. `physapp::update(app, dt)`: syncs physics/robot meshes and instances into the Scene (from the state the
+   previous frame's step produced; `BRT_PHYS_SYNC=1` steps here instead, for A/B tests).
 4. `gui::build()` draws all the UI.
 5. `scene.update()`: uploads finished meshes and retires old buffers.
 6. Settings: if Ultra mode is on, `performanceSettings(app.settings)` gives a copy with the expensive effects off;
    the user's settings themselves are never modified.
-7. `renderer.drawFrame(scene, camera, lighting, settings, ui)`.
+7. `physapp::stepBegin(app, dt)` starts `PhysicsWorld::update(dt)` on a worker (`beginUpdate`, std::async), then
+   `renderer.drawFrame(scene, camera, lighting, settings, ui)` records and submits the frame, then
+   `physapp::stepEnd` waits (`finishUpdate`). Nothing touches the physics world in between (drawFrame reads only the
+   Scene). Measured with 2,000 boxes: 95 vs 59 fps and 50 vs 38 fps (async vs inline, noisy: training ran meanwhile).
 8. Capture / test hooks, then the FPS stats.
 
 ### 7.2 Renderer (`renderer.cpp`, ~2.4k lines)
@@ -508,6 +516,19 @@ Caches that depend on scene changes:
     (`geom_aabb` at the start pose); saved scenes keep their saved positions.
   - Robots tab: while editing, a position servo's slider also sets that joint's starting pose (visible at once).
   - Robot mesh normals: MuJoCo's smoothed STL normals are used only within 40 degrees of the face normal.
+  - Robot textures: a material's 2D `mjTEXROLE_RGB` (or RGBA) texture on a mesh with texcoords is uploaded once per
+    (file, texture name) as TextureManager id `kRobotTextureBase + n` (`App::physTextures`); the mesh gets UVs
+    (`geomMesh(..., &uv)`, MuJoCo texcoords already address rows top-down: no flip) and its own mesh key per texture.
+    Primitives with textures (MuJoCo's generated mapping) stay untextured. Tested: MuJoCo's cards model, an
+    asymmetric test texture (upright, not mirrored).
+  - URDF `.xacro` and COLLADA: `urdf::prepare` runs `tools/xacro_expand.py` (default args) and `tools/dae_to_obj.py`
+    through the project .venv (hidden, waits, cached in %TEMP%\blender_rt_urdf by file time stamp). A `.dae` visual
+    becomes one `<visual>` per material with its diffuse color; collisions use the all-in-one OBJ. Handles
+    triangles / polylist / polygons, node transforms, unit, Y_UP / X_UP. Tested with a synthetic xacro package
+    (include via $(find), macro, properties) and a cm / Y_UP two-material mesh.
+  - Physics floor: 1 m grid texture (`kGroundTexture`, lines every metre, faint every 25 cm), UV = world x / y.
+  - Close-up shadows: the camera's orbit distance (`CameraInput::focusDistance`) caps the first cascade at
+    max(1 m, 1.6 x distance), so centimetre parts get ~1 mm shadow texels instead of ~6 mm.
   - `addRobot(path, pos)` validates by loading and compiling the robot alone (errors in a toast, nothing added); a
     robot that still breaks the scene compile shows "failed" plus the error in the Robots tab. `compileModel` attaches every top body of the file
     under a frame (`mjs_attach`), prefixing names with `r<id>/`; unnamed roots are named `r<id>/rootK`.
@@ -684,13 +705,14 @@ gizmo; toasts; help window.
 
 ### A. Finish the robot milestone
 
-1. **Physics on its own thread:** stepping overlaps with rendering. It needs a lock or double-buffered snapshot for
-   poses, raycasts and the UI.
+1. **Physics on its own thread:** done for stepping (overlaps drawFrame, see 7.1). Left: a fully decoupled
+   physics thread (fixed rate independent of the frame rate) would need double-buffered poses for the UI.
 2. **Keyboard / gamepad control of motors** (map keys to actuators).
 3. **Save as MJCF:** export robots, or the whole scene, with edited gains and poses (`mj_saveXML` on a spec).
-4. **Textures on robot parts** (MuJoCo materials with textures, through the bindless texture manager).
+4. **Textures on robot parts:** done for meshes with UVs; MuJoCo's generated mapping on primitives is not.
 5. **URDF:** done for plain URDFs (tested with the display-only Arduino Braccio URDF: loads upright with estimated
-   masses and added motors). Left: COLLADA (.dae) visuals (convert to OBJ), xacro expansion, URDF `<transmission>` gains.
+   masses and added motors), xacro and COLLADA too. Left: URDF `<mimic>` joints (grippers), `<transmission>` gains,
+   textures inside COLLADA files, xacro arguments in the UI.
 6. **MuJoCo Menagerie:** download (with permission) and test the Unitree Go2, H1 and an arm; tune performance for mesh-heavy robots.
 7. **In-app robot builder:** links from primitives, joints (hinge/slide/ball/fixed) with axis, limits, damping and
    armature, actuators and sensors; a parent/child tree view; joint axis and limit overlays.
