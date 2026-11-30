@@ -19,6 +19,12 @@ PKGS: dict[str, str] = {}  # --pkg=<name>=<folder>: found by the engine's full s
 
 
 def find_package(name: str) -> str:
+    # forward slashes: xacro files paste the folder into Python strings ('$(find x)/robots/...'), where a Windows
+    # path's backslashes would be escape codes (C:\Users -> \U...)
+    return _find_package(name).replace("\\", "/")
+
+
+def _find_package(name: str) -> str:
     if name in PKGS:
         return PKGS[name]
     p = os.path.abspath(START)

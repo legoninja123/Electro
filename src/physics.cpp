@@ -29,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <unordered_map>
+#include <set>
 
 const char* shapeName(ShapeType s) {
     switch (s) {
@@ -126,6 +127,60 @@ static bool gripContacts(mjSpec* c) {
 // body gets its computed mass and inertia written in (so they do not depend on the file's compiler options once
 // attached), and a robot without actuators gets a position servo on each hinge / slide joint (stiffness from the
 // joint's inertia for ~8 Hz, critically damped). warnings: what was guessed or dropped.
+// Parts of one robot that already touch in its starting pose never collide with each other, like MoveIt's "default"
+// collisions: URDFs approximate closed linkages (gripper four-bars) as overlapping links, and neighbouring links'
+// meshes often overlap a little where they join. Left colliding, they push apart with huge forces from the first
+// step. Checked at the zero pose and at the start pose (joints whose zero is at a limit: mid-range). Returns how many
+// pairs of parts were set apart.
+static int excludeTouchingAtRest(mjSpec* s) {
+    mjSpec* c = mj_copySpec(s);
+    mjModel* m = c ? mj_compile(c, nullptr) : nullptr;
+    if (!m) {
+        if (c) mj_deleteSpec(c);
+        return 0;
+    }
+    mjData* d = mj_makeData(m);
+    std::set<std::pair<int, int>> touching;
+    auto collect = [&] {
+        mj_forward(m, d);
+        for (int i = 0; i < d->ncon; i++) {
+            const mjContact& k = d->contact[i];
+            if (k.exclude || k.geom[0] < 0 || k.geom[1] < 0) continue;
+            int b1 = m->geom_bodyid[k.geom[0]], b2 = m->geom_bodyid[k.geom[1]];
+            if (b1 == b2 || b1 == 0 || b2 == 0) continue;  // (the world: floors stay solid)
+            touching.insert({std::min(b1, b2), std::max(b1, b2)});
+        }
+    };
+    collect();
+    for (int j = 0; j < m->njnt; j++) {
+        int t = m->jnt_type[j];
+        if ((t != mjJNT_HINGE && t != mjJNT_SLIDE) || !m->jnt_limited[j]) continue;
+        double lo = m->jnt_range[2 * j], hi = m->jnt_range[2 * j + 1], q0 = m->qpos0[m->jnt_qposadr[j]];
+        if (q0 <= lo + 1e-6 || q0 >= hi - 1e-6) d->qpos[m->jnt_qposadr[j]] = 0.5 * (lo + hi);
+    }
+    collect();
+    int n = 0;
+    for (auto [b1, b2] : touching) {
+        const char* n1 = mj_id2name(m, mjOBJ_BODY, b1);
+        const char* n2 = mj_id2name(m, mjOBJ_BODY, b2);
+        if (!n1 || !n2 || !n1[0] || !n2[0]) continue;
+        mjsExclude* ex = mjs_addExclude(s);
+        mjs_setString(ex->bodyname1, n1);
+        mjs_setString(ex->bodyname2, n2);
+        n++;
+    }
+    mj_deleteData(d);
+    mj_deleteModel(m);
+    mj_deleteSpec(c);
+    return n;
+}
+
+static bool isWheelName(const char* name) {
+    std::string n = name ? name : "";
+    for (char& ch : n) ch = (char)std::tolower((unsigned char)ch);
+    return n.find("wheel") != std::string::npos;
+}
+
 static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::string* warnings = nullptr,
                              std::unordered_map<std::string, float>* startPose = nullptr) {
     bool isU = urdf::isUrdf(path) || urdf::isXacro(path);  // (xacro: expanded to URDF by urdf::prepare)
@@ -140,7 +195,31 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
         err = e;
         return nullptr;
     }
-    if (!isU) return s;
+    if (!isU) {
+        if (int n = excludeTouchingAtRest(s))
+            warn += std::to_string(n) + " pair(s) of parts that touch at rest set not to collide with each other. ";
+        if (warnings) *warnings = warn;
+        return s;
+    }
+
+    // wheeled robots (a root link named like ROS's base_footprint, or wheel joints) move freely: URDF cannot say a
+    // robot is not bolted down, and a fixed base would make the floor fight its wheels
+    bool wheeled = false;
+    for (mjsElement* je = mjs_firstElement(s, mjOBJ_JOINT); je; je = mjs_nextElement(s, je))
+        if (mjs_asJoint(je)->type == mjJNT_HINGE && isWheelName(mjs_getString(mjs_getName(je)))) wheeled = true;
+    mjsBody* world = mjs_findBody(s, "world");
+    mjsElement* rootEl = world ? mjs_firstChild(world, mjOBJ_BODY, 0) : nullptr;
+    if (rootEl) {
+        std::string rn = mjs_getString(mjs_getName(rootEl));
+        for (char& ch : rn) ch = (char)std::tolower((unsigned char)ch);
+        if (rn.find("footprint") != std::string::npos) wheeled = true;
+        bool hasJoint = mjs_firstChild(mjs_asBody(rootEl), mjOBJ_JOINT, 0) != nullptr;
+        if (wheeled && !hasJoint) {
+            mjsJoint* fj = mjs_addJoint(mjs_asBody(rootEl), nullptr);
+            fj->type = mjJNT_FREE;
+            warn += "Wheeled robot: its base moves freely, its wheels get speed motors. ";
+        }
+    }
 
     // visual geoms: no mass; a body that has visuals hides its colliding geoms
     for (mjsElement* be = mjs_firstElement(s, mjOBJ_BODY); be; be = mjs_nextElement(s, be)) {
@@ -315,6 +394,28 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
             }
             static const bool oldServos = std::getenv("BRT_OLD_SERVOS") != nullptr;  // (A/B tests: inertia-only servos)
             if (oldServos) kp = I * w * w;
+            if (wheeled && t == mjJNT_HINGE && isWheelName(jn)) {  // a wheel: a speed motor (rad/s), not a position servo
+                double kvw = std::max(0.05, 0.3 * m->body_subtreemass[0]);
+                mjsActuator* a = mjs_addActuator(s, nullptr);
+                mjs_setName(a->element, jn);
+                a->trntype = mjTRN_JOINT;
+                mjs_setString(a->target, jn);
+                a->gaintype = mjGAIN_FIXED;
+                a->gainprm[0] = kvw;
+                a->biastype = mjBIAS_AFFINE;
+                a->biasprm[0] = a->biasprm[1] = 0.0;
+                a->biasprm[2] = -kvw;
+                a->ctrllimited = mjLIMITED_TRUE;
+                double vmax = 10.0;
+                if (auto lim = limits.find(jn); lim != limits.end() && lim->second.velocity > 0.0f) vmax = lim->second.velocity;
+                a->ctrlrange[0] = -vmax, a->ctrlrange[1] = vmax;
+                if (auto lim = limits.find(jn); g_useUrdfLimits && lim != limits.end() && lim->second.effort > 0.0f) {
+                    a->forcelimited = mjLIMITED_TRUE;
+                    a->forcerange[0] = -lim->second.effort, a->forcerange[1] = lim->second.effort;
+                }
+                added++;
+                continue;
+            }
             double dtRef = 0.004, armature = oldServos ? 0.0 : std::max(0.0, kp * (dtRef / 0.3) * (dtRef / 0.3) - I);
             if (armature > 0.0)
                 if (mjsJoint* js = mjs_asJoint(mjs_findElement(s, mjOBJ_JOINT, jn))) js->armature = std::max(js->armature, armature);
@@ -342,10 +443,12 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
             added++;
         }
         mj_deleteData(dk);
-        if (added) warn += std::to_string(added) + " position motor(s) added (the file has none). ";
+        if (added) warn += std::to_string(added) + " motor(s) added (the file has none). ";
     }
     mj_deleteModel(m);
     mj_deleteSpec(c);
+    if (int n = excludeTouchingAtRest(s))
+        warn += std::to_string(n) + " pair(s) of parts that touch at rest set not to collide with each other. ";
     if (warnings) *warnings = warn;
     return s;
 }

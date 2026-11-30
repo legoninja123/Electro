@@ -1190,6 +1190,82 @@ int main(int argc, char** argv) {
                     std::filesystem::remove(path);
                 }
             }
+            // "robotcheck" (with --robot <file>): the robot test set's checks, one robot per run: it loads, every part is
+            // found (urdf::report), its joints / motors / sensors, and 10 s of simulation without blowing up (no
+            // "unstable" warning, nothing flies off or turns NaN). Prints ROBOTCHECK lines.
+            if (app.opt.physScript == "robotcheck") {
+                static int stage = 0;
+                static uint64_t f0 = 0;
+                static bool unstable = false;
+                static double maxDist = 0.0;
+                PhysicsWorld& w = app.physics;
+                if (!f0) f0 = frameIndex;
+                const RobotDesc* r = w.robots().empty() ? nullptr : &w.robots().front();
+                const RobotInfo* info = r ? w.robotInfo(r->id) : nullptr;
+                if (stage == 0 && frameIndex > f0 + 600) {
+                    printf("ROBOTCHECK load FAILED (no robot after 600 frames) %s%c", w.error().c_str(), 10);
+                    fflush(stdout);
+                    stage = 9;
+                } else if (stage == 0 && info && !w.compiling()) {
+                    urdf::Report rep = urdf::report(r->path);
+                    std::string pk;
+                    for (const std::string& p : rep.missingPackages) pk += " " + p;
+                    printf("ROBOTCHECK load ok: %s, %d parts, %zu joints, %zu motors, %zu sensors, %.1f kg%c", r->name.c_str(), info->bodies,
+                           info->joints.size(), info->actuators.size(), info->sensors.size(), info->mass, 10);
+                    printf("ROBOTCHECK parts %s: %zu visual part(s) and %d collision shape(s) missing%s%s%c",
+                           rep.missingParts.empty() && !rep.missingCollisions ? "ok" : "MISSING", rep.missingParts.size(),
+                           rep.missingCollisions, pk.empty() ? "" : ", packages not found:", pk.c_str(), 10);
+                    for (size_t i = 0; i < rep.missingParts.size() && i < 4; i++) printf("ROBOTCHECK   - %s%c", rep.missingParts[i].c_str(), 10);
+                    physapp::play(app);
+                    stage = 1;
+                } else if (stage == 1 && w.simulating()) {
+                    std::vector<PhysicsIssue> is;
+                    w.health(is);
+                    for (const PhysicsIssue& i : is)
+                        if (i.kind == PhysicsIssue::Unstable) {
+                            if (!unstable) printf("ROBOTCHECK   unstable at t=%.2f: %s%c", w.simTime(), i.text.c_str(), 10);
+                            unstable = true;
+                        }
+                    glm::vec3 p;
+                    glm::quat q;
+                    if (r && w.robotBase(r->id, p, q)) {
+                        double d = glm::length(p - r->position);
+                        if (!std::isfinite(d)) d = 1e9;
+                        maxDist = std::max(maxDist, d);
+                    }
+                    if (w.simTime() >= 10.0) {
+                        // contacts: none should push with more than ~50x the robot's weight, or overlap by over 1 cm
+                        std::vector<ContactInfo> cs;
+                        w.contacts(cs);
+                        float weight = std::max(info ? info->mass : 1.0f, 0.1f) * 9.81f, worst = 0.0f, deep = 0.0f;
+                        const ContactInfo* wc = nullptr;
+                        for (const ContactInfo& c : cs) {
+                            if (c.force > worst) worst = c.force, wc = &c;
+                            deep = std::max(deep, c.depth);
+                        }
+                        bool contactsOk = worst < 50.0f * weight && deep < 0.01f;
+                        printf("ROBOTCHECK contacts %s: %zu contacts, strongest %.4g N (%.0fx weight)%s%s%s%s, deepest overlap %.1f mm%c",
+                               contactsOk ? "ok" : "BAD", cs.size(), worst, worst / weight, wc ? " between " : "",
+                               wc ? w.geomLabel(wc->geomA).c_str() : "", wc ? " and " : "", wc ? w.geomLabel(wc->geomB).c_str() : "", deep * 1000.0f, 10);
+                        bool ok = !unstable && maxDist < 20.0 && w.error().empty() && contactsOk;
+                        if (info) {  // where each joint ended up (deg / mm) and what it was asked for
+                            std::string js;
+                            char b2[96];
+                            for (const RobotJoint& j : info->joints) {
+                                float q = w.jointPosition(j);
+                                snprintf(b2, sizeof(b2), " %s=%.0f", j.name.c_str(), j.type == 3 ? q * 57.2958f : q * 1000.0f);
+                                js += b2;
+                            }
+                            printf("ROBOTCHECK joints:%s%c", js.c_str(), 10);
+                        }
+                        printf("ROBOTCHECK sim10 %s: unstable=%d, base moved up to %.2f m%s%s%c", ok ? "ok" : "FAILED", (int)unstable, maxDist,
+                               w.error().empty() ? "" : ", error: ", w.error().c_str(), 10);
+                        fflush(stdout);
+                        physapp::pause(app);
+                        stage = 2;
+                    }
+                }
+            }
             // "rospkg": ROS package search on throwaway folders in %TEMP% (BRT_ROS_PACKAGES points the remembered packages
             // at a temp file): a package downloaded next to the robot, one somewhere else (found after Locate), the old
             // "above the file" case, a missing mesh file (loads anyway) and a xacro include from another package.

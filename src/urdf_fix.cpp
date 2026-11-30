@@ -476,7 +476,16 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
     std::string s;
     if (isXacro(path)) {
         // ROS xacro template -> plain URDF (tools/xacro_expand.py, cached per file version)
-        fs::path expanded = cacheDir() / (stem + "_" + fileTag(path) + "_xacro.urdf");
+        // xacro arguments: BRT_XACRO_ARGS="name:=value ..." (tests, until the import lets you choose them)
+        std::string xargs;
+        if (const char* xa = std::getenv("BRT_XACRO_ARGS")) {
+            std::istringstream in(xa);
+            std::string a;
+            while (in >> a) xargs += " " + quote(a);
+        }
+        char argTag[16];
+        snprintf(argTag, sizeof(argTag), "%08zx", std::hash<std::string>{}(xargs) & 0xffffffffu);
+        fs::path expanded = cacheDir() / (stem + "_" + fileTag(path) + "_" + argTag + "_xacro.urdf");
         if (!fs::exists(expanded)) {
             // $(find <pkg>): the script looks above the file itself; packages it cannot find there are looked up here
             // (the full search) and passed to it, then it runs again
@@ -484,7 +493,7 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
             std::string pkgArgs;
             for (int attempt = 0;; attempt++) {
                 std::string e;
-                if (runTool("xacro_expand.py", quote(path) + " " + quote(expanded.string()) + pkgArgs, log, e)) break;
+                if (runTool("xacro_expand.py", quote(path) + " " + quote(expanded.string()) + xargs + pkgArgs, log, e)) break;
                 size_t a = e.find("ROS package '");
                 size_t b = a == std::string::npos ? a : e.find('\'', a + 13);
                 std::string pkg = b == std::string::npos ? "" : e.substr(a + 13, b - a - 13);
@@ -500,7 +509,7 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
             }
         }
         s = readFile(expanded);
-        warnings += "Expanded from xacro (default arguments). ";
+        warnings += xargs.empty() ? "Expanded from xacro (default arguments). " : "Expanded from xacro (arguments:" + xargs + "). ";
     } else {
         s = readFile(path);
     }

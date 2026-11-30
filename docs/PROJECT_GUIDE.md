@@ -714,6 +714,27 @@ Caches that depend on scene changes:
   `tools/xacro_expand.py` takes `--pkg=<name>=<folder>`; when it reports "ROS package 'x' not found", prepare finds
   x with the full search and runs it again. Test: `--no-test-scene --phys-script rospkg` (`ROSPKG PASSED`; builds
   its folders in `%TEMP%\electro_rospkg_test`). `BRT_PAGE=<n>` opens a Properties page for UI captures (12 = Robots).
+- **Robot test set (2026-11-30):** `--robot <file> --phys-script robotcheck` loads one robot and prints ROBOTCHECK
+  lines: load (parts, joints, motors, sensors, mass), missing parts (`urdf::report`), and after 10 s of simulation:
+  no "unstable" warning, the base within 20 m, the strongest contact under 50x the robot's weight and no overlap over
+  1 cm, plus every joint's final position. `BRT_XACRO_ARGS="name:=value ..."` passes xacro arguments (until the
+  import lets you choose them). Run once on 11 robots (downloaded to %TEMP%, then deleted with their cached
+  conversions): Go2, H1, Braccio, UR5e (ROS xacro, `name:=ur ur_type:=ur5e`), Franka FR3 (xacro), Robotiq 2F-85
+  (xacro), TurtleBot3 Burger (URDF), ANYmal C, Kinova Gen3 (ROS xacro `dof:=7`, and Menagerie MJCF), Shadow Hand.
+  All load with every part found; all pass except ANYmal C, which, collapsed without a controller, sinks a shank
+  17 mm into the floor (normal forces, soft contact under 45 kg). Fixed on the way:
+  - **Parts touching at rest** (`excludeTouchingAtRest`, every robot, MJCF too): pairs of the robot's bodies in
+    contact at the zero pose or the start pose get a `<exclude>` (MoveIt's "default" collisions). Before: the Robotiq
+    four-bar (fingertip vs inner knuckle, 7 mm) pushed with 1.2 kN, the Menagerie Gen3's base vs shoulder (12 mm)
+    with 1.4e8 N.
+  - **Wheeled URDF robots** (a root link named like `base_footprint`, or hinge joints named `*wheel*`) get a free
+    root joint, and their wheel joints speed motors (kv = 0.3 x robot mass, range +-URDF velocity or 10 rad/s). Before:
+    TurtleBot3 was bolted to the world and the floor pushed its wheels with 2.8e14 N.
+  - **xacro on Windows:** `$(find)` returns forward slashes (Franka pastes it into a Python string: `C:\Users` made a
+    `\U` escape error).
+  - Left: xacro files whose arguments have no usable default (UR's `ur_type` = ur5x, which has no config; Kortex's
+    `dof` = "") need the import to ask for arguments (roadmap step 6); TurtleBot3's URDF carries literal
+    `${namespace}` in its link names (a template its ROS launch file fills in).
 - **Optimized collision shapes for imported robots (2026-11-29, `convex_decomp.*`):** `urdf::prepare` splits every
   STL / OBJ collision mesh (the file's own, or the copies made from visuals) into convex pieces that follow the part's
   shape, then writes one `<collision>` per piece (same origin and scale). Algorithm (V-HACD-like, our own code): solid
