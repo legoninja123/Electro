@@ -22,6 +22,7 @@ bool PhysicsWorld::save(const std::string& path) const {
         for (auto& [k, v] : r.initPose) fprintf(f, "rpose %.9g %s\n", v, k.c_str());
         for (auto& [k, v] : r.ctrl) fprintf(f, "rctrl %.9g %s\n", v, k.c_str());
         for (auto& [k, v] : r.gains) fprintf(f, "rgain %.9g %.9g %s\n", v.x, v.y, k.c_str());
+        if (!r.policy.empty()) fprintf(f, "rpolicy %s\n", r.policy.c_str());
     }
     for (const PhysicsObject& o : objects_) {
         glm::quat q = glm::normalize(o.rotation);
@@ -71,6 +72,8 @@ bool PhysicsWorld::load(const std::string& path) {
             ls >> r.position.x >> r.position.y >> r.position.z >> r.yaw;
             std::getline(ls >> std::ws, r.path);
             if (!r.path.empty()) robs.push_back(r);
+        } else if (tag == "rpolicy" && !robs.empty()) {
+            std::getline(ls >> std::ws, robs.back().policy);
         } else if ((tag == "rpose" || tag == "rctrl" || tag == "rgain") && !robs.empty()) {
             float a = 0, b = 0;
             ls >> a;
@@ -129,6 +132,7 @@ bool PhysicsWorld::load(const std::string& path) {
             d->initPose = r.initPose;
             d->ctrl = r.ctrl;
             d->gains = r.gains;
+            d->policy = r.policy;
         }
     }
     dirty_ = true;

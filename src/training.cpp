@@ -2,6 +2,7 @@
 #include "training.h"
 
 #include "app.h"
+#include "physics_app.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -115,7 +116,10 @@ struct Training::Impl {
     json doc;  // the loaded task file (fields not edited here are kept)
     SOCKET listenSock = INVALID_SOCKET, client = INVALID_SOCKET;
     std::string rx;
-    HANDLE proc = nullptr, clipProc = nullptr, tbProc = nullptr;
+    HANDLE proc = nullptr, clipProc = nullptr, tbProc = nullptr, exportProc = nullptr;
+    std::string exportOut;      // .policy being written
+    uint32_t exportRobot = 0;   // robot that gets it
+    bool exportPlay = false;    // then start the simulation
     double stopAskedAt = 0.0, nextLogRead = 0.0, tbOpenAt = 0.0;
     std::string logPath, clipOut;
     bool wsa = false;
@@ -335,7 +339,7 @@ void Training::shutdown(App* app) {
         I.send("STOP\n");
         if (WaitForSingleObject(I.proc, 15000) != WAIT_OBJECT_0) TerminateProcess(I.proc, 1);
     }
-    for (HANDLE* h : {&I.proc, &I.clipProc, &I.tbProc}) {
+    for (HANDLE* h : {&I.proc, &I.clipProc, &I.tbProc, &I.exportProc}) {
         if (*h) {
             if (h != &I.proc && !exited(*h)) TerminateProcess(*h, 0);
             CloseHandle(*h);
@@ -429,6 +433,20 @@ void Training::update(App& app) {
         I.clipProc = nullptr;
         clipStatus = fs::exists(I.clipOut) ? "Clip ready." : "Clip rendering failed (runs/_clip.log).";
         scanRuns();
+    }
+    if (I.exportProc && exited(I.exportProc)) {
+        CloseHandle(I.exportProc);
+        I.exportProc = nullptr;
+        scanRuns();
+        std::string e;
+        if (!fs::exists(I.exportOut)) policyStatus = "Policy export failed (runs/_export.log).";
+        else if (!app.physics.findRobot(I.exportRobot)) policyStatus = "Policy exported (the robot was removed).";
+        else if (!app.physics.setRobotPolicy(I.exportRobot, I.exportOut, &e)) policyStatus = e;
+        else {
+            policyStatus = "Policy loaded.";
+            if (I.exportPlay && !app.physics.simulating()) physapp::play(app);
+        }
+        I.exportPlay = false;
     }
     if (I.tbOpenAt > 0.0 && t >= I.tbOpenAt) {
         I.tbOpenAt = 0.0;
@@ -625,12 +643,74 @@ void Training::scanRuns() {
             std::sort(ck.begin(), ck.end());
             for (auto& c : ck) r.checkpoints.push_back(c.second);
             if (!ck.empty()) r.latest = ck.back().second, r.latestIt = ck.back().first;
+            if (!ck.empty()) {
+                fs::path pol = fs::path(r.latest).replace_extension(".policy");
+                if (fs::exists(pol, ec) && fs::last_write_time(pol, ec) >= fs::last_write_time(r.latest, ec)) r.policy = pol.string();
+                try {
+                    std::ifstream tf(rd.path() / "task.json");
+                    json tj = json::parse(tf);
+                    r.robot = (fs::path(root) / tj.value("robot", "")).lexically_normal().string();
+                } catch (...) {
+                }
+            }
             if (!ck.empty()) runs.push_back(std::move(r));
         }
     }
     std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) {
         return fs::path(a.dir).filename() > fs::path(b.dir).filename();
     });
+}
+
+bool Training::exportBusy() const { return impl_->exportProc && !exited(impl_->exportProc); }
+
+bool Training::usePolicy(App& app, const Run& run, uint32_t robotId, std::string& err) {
+    Impl& I = *impl_;
+    if (!run.policy.empty()) {
+        if (!app.physics.setRobotPolicy(robotId, run.policy, &err)) return false;
+        policyStatus = "Policy loaded.";
+        return true;
+    }
+    if (exportBusy()) {
+        err = "a policy is already being exported";
+        return false;
+    }
+    fs::path py = fs::path(root) / ".venv" / "Scripts" / "python.exe";
+    I.exportOut = fs::path(run.latest).replace_extension(".policy").string();
+    std::string cmd = quote(py.string()) + " -u -I tools\\train\\export_policy.py " + quote(run.latest) + " " + quote(I.exportOut);
+    I.exportProc = launch(cmd, root, (fs::path(root) / "runs" / "_export.log").string(), err);
+    if (!I.exportProc) return false;
+    I.exportRobot = robotId;
+    I.exportPlay = false;
+    policyStatus = "Exporting " + fs::path(run.latest).filename().string() + " for the engine...";
+    return true;
+}
+
+uint32_t Training::driveInScene(App& app, const Run& run, std::string& err) {
+    if (run.robot.empty() || !fs::exists(run.robot)) {
+        err = "the run's robot file is missing: " + run.robot;
+        return 0;
+    }
+    PhysicsWorld& w = app.physics;
+    if (w.simulating()) physapp::stop(app);
+    glm::vec3 at = app.camera.pivot;
+    RayHit h;
+    if (w.raycast(at + glm::vec3(0, 0, 2.0f), glm::vec3(0, 0, -1), 50.0f, h)) at.z = h.point.z;
+    else at.z = w.settings.ground ? w.settings.groundHeight : 0.0f;
+    uint32_t id = w.addRobot(run.robot, at, &err);
+    if (!id) return 0;
+    if (RobotDesc* d = w.findRobot(id)) d->name += " (policy)";
+    if (!usePolicy(app, run, id, err)) {
+        w.removeRobot(id);
+        return 0;
+    }
+    app.selectedRobot = id;
+    app.selectedBody = 0;
+    w.settings.walker = false;  // the camera stays free (and follows the robot) instead of first person
+    app.camera.pivot = at + glm::vec3(0, 0, 0.3f);
+    app.camera.distance = std::min(app.camera.distance, 3.0f);
+    if (exportBusy()) impl_->exportPlay = true;
+    else physapp::play(app);
+    return id;
 }
 
 bool Training::clipBusy() const { return impl_->clipProc && !exited(impl_->clipProc); }

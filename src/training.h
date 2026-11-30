@@ -42,6 +42,8 @@ struct Run {
     int latestIt = -1;
     bool hasClip = false;
     std::string clip;
+    std::string policy;  // exported policy of the latest checkpoint (model_<it>.policy), "" if not exported yet
+    std::string robot;   // the task's robot file (absolute)
 };
 
 enum class State { Idle, Starting, Training, Stopping, Finished, Failed };
@@ -95,6 +97,12 @@ public:
     std::string clipStatus;
     void openPath(const std::string& path);  // file or folder with the shell
     void openTensorBoard();
+    // Trained policies in the scene: a robot driven by the run's latest checkpoint (exported to .policy first if
+    // needed, in the background). driveInScene adds the run's robot where the camera looks, selects it and plays.
+    bool usePolicy(App& app, const Run& run, uint32_t robotId, std::string& err);
+    uint32_t driveInScene(App& app, const Run& run, std::string& err);
+    bool exportBusy() const;
+    std::string policyStatus;
 
 private:
     struct Impl;

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "policy.h"
 #include "gui.h"
 #include "physics_app.h"
 #include "settings.h"
@@ -515,6 +516,8 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--view") o.view = next();
         else if (a == "--pivot") o.pivot = next();
         else if (a == "--train-test") o.trainTest = atoi(next());
+        else if (a == "--policy") o.policy = next();
+        else if (a == "--drive-run") o.driveRun = next();
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
         else if (a == "--spin") o.spin = (float)atof(next());
@@ -648,6 +651,13 @@ int main(int argc, char** argv) {
                     off += 2.0f;
                 }
                 app.opt.robots.clear();
+                if (!app.opt.policy.empty() && !app.physics.robots().empty()) {  // tests: the first robot gets the policy
+                    const RobotDesc& r0 = app.physics.robots().front();
+                    std::string e;
+                    bool ok = app.physics.setRobotPolicy(r0.id, app.opt.policy, &e);
+                    printf("POLICY %s %s%c", ok ? "set" : "failed:", e.c_str(), 10);
+                    app.selectedRobot = r0.id;
+                }
                 app.physics.settings.walker = false;
                 if (app.opt.physNoSleep) app.physics.settings.sleep = false;
                 if (!physStartFrame) physStartFrame = frameIndex;
@@ -700,6 +710,18 @@ int main(int argc, char** argv) {
                     for (const std::string& l : app.training.logTail()) printf("  %s%c", l.c_str(), 10);
                     app.renderer.requestCapture(app.opt.capture);
                 }
+            }
+            // --drive-run: the Training tab's "Drive in scene" with the newest run (use with --phys-script drive)
+            if (!app.opt.driveRun.empty() && framedTestScene) {
+                app.training.scanRuns();
+                const train::Run* run = nullptr;
+                for (const train::Run& r : app.training.runs)
+                    if (!run && (app.opt.driveRun == "-" || r.dir.find(app.opt.driveRun) != std::string::npos)) run = &r;
+                std::string e;
+                uint32_t id = run ? app.training.driveInScene(app, *run, e) : 0;
+                printf("DRIVE run %s -> robot %u %s / %s%c", run ? run->label.c_str() : "(none)", id, e.c_str(),
+                       app.training.policyStatus.c_str(), 10);
+                app.opt.driveRun.clear();
             }
             // "gears": a motor-driven gear train standing upright in front of the camera, then Play.
             if (app.opt.physScript == "gears" && !physStartFrame) {
@@ -783,6 +805,88 @@ int main(int argc, char** argv) {
                     app.physics.spawnWalker(glm::vec3(c.x, c.y, feet));
                 }
                 if (f == 2) physWalkStart = app.physics.walkerFeet();
+            }
+            // "drive": a policy-driven robot (--robot + --policy) follows a command sequence. Prints the speed it reaches
+            // in each phase and writes what it saw and did to runs/_policy_probe.json (tools/train/parity_check.py).
+            if ((physPlayFrame || app.physics.simulating()) && app.opt.physScript == "drive" && app.selectedRobot) {
+                struct Phase {
+                    const char* name;
+                    glm::vec3 cmd;
+                    float t1;
+                };
+                static const Phase phases[] = {{"stand", {0, 0, 0}, 2},           {"walk 0.5", {0.5f, 0, 0}, 7},
+                                               {"run 1.0", {1.0f, 0, 0}, 11},     {"turn 1.0", {0, 0, 1.0f}, 15},
+                                               {"sideways 0.4", {0, 0.4f, 0}, 19}, {"backward 0.5", {-0.5f, 0, 0}, 23}};
+                const int nPhases = (int)(sizeof(phases) / sizeof(phases[0]));
+                static int phase = 0, cnt = 0;
+                static glm::vec3 sum(0.0f);
+                static double nextProbe = 0.0;
+                static std::string probes;
+                static bool told = false;
+                app.policyDrive = false;
+                RobotDesc* rd = app.physics.findRobot(app.selectedRobot);
+                double t = app.physics.simTime();
+                if (!told && rd) {
+                    if (auto P = app.physics.robotPolicy(rd->id)) {
+                        told = true;
+                        printf("POLICY %s: %d obs, %d actions, %zu layers, network check error %.2g, control %.0f Hz, physics dt %.4f%c",
+                               P->checkpoint.c_str(), P->numObs, P->numActions, P->layers.size(), P->checkError, 1.0f / P->controlDt,
+                               app.physics.settings.timestep, 10);
+                    } else if (!app.physics.robotPolicyError(rd->id).empty()) {
+                        told = true;
+                        printf("POLICY error: %s%c", app.physics.robotPolicyError(rd->id).c_str(), 10);
+                    }
+                }
+                if (rd && phase < nPhases) {
+                    const Phase& ph = phases[phase];
+                    rd->command = ph.cmd;
+                    glm::vec3 p, v, av;
+                    glm::quat q;
+                    if (t > ph.t1 - 2.0 && app.physics.robotBase(rd->id, p, q, &v, &av)) {
+                        sum += glm::vec3(v.x, v.y, av.z);
+                        cnt++;
+                    }
+                    PolicyProbe pr;
+                    if (t >= nextProbe && app.physics.robotPolicyProbe(rd->id, pr)) {
+                        auto arr = [](const float* v, size_t n) {
+                            std::string s = "[";
+                            char b[32];
+                            for (size_t i = 0; i < n; i++) {
+                                snprintf(b, sizeof(b), "%s%.9g", i ? "," : "", v[i]);
+                                s += b;
+                            }
+                            return s + "]";
+                        };
+                        char head[96];
+                        snprintf(head, sizeof(head), "{\"time\":%.6f,\"step\":%d,\"command\":", pr.time, pr.steps);
+                        probes += std::string(probes.empty() ? "" : ",\n") + head + arr(pr.command, 3) + ",\"obs\":" +
+                                  arr(pr.obs.data(), pr.obs.size()) + ",\"action\":" + arr(pr.action.data(), pr.action.size()) +
+                                  ",\"qpos\":" + arr(pr.qpos.data(), pr.qpos.size()) + ",\"qvel\":" + arr(pr.qvel.data(), pr.qvel.size()) + "}";
+                        nextProbe += 0.7;
+                    }
+                    if (t >= ph.t1) {
+                        glm::vec3 avg = cnt ? sum / (float)cnt : glm::vec3(0.0f);
+                        glm::vec3 bp(0.0f);
+                        glm::quat bq;
+                        app.physics.robotBase(rd->id, bp, bq);
+                        printf("DRIVE %-13s cmd=(%+.2f %+.2f %+.2f) got=(%+.2f %+.2f %+.2f) base_z=%.3f t=%.2f%c", ph.name, ph.cmd.x, ph.cmd.y,
+                               ph.cmd.z, avg.x, avg.y, avg.z, bp.z, t, 10);
+                        phase++;
+                        sum = glm::vec3(0.0f);
+                        cnt = 0;
+                        if (phase == nPhases) {
+                            auto P = app.physics.robotPolicy(rd->id);
+                            std::string fn = (std::filesystem::path(app.training.root) / "runs" / "_policy_probe.json").string();
+                            if (FILE* f = fopen(fn.c_str(), "w")) {
+                                fprintf(f, "{\"policy\":\"%s\",\"physics_dt\":%.9g,\"samples\":[\n%s\n]}\n", P ? P->checkpoint.c_str() : "",
+                                        app.physics.settings.timestep, probes.c_str());
+                                fclose(f);
+                                printf("DRIVE probes written to %s%c", fn.c_str(), 10);
+                            }
+                            if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
+                        }
+                    }
+                }
             }
             // "wave": render-path stress (editor poses moved every frame, no physics)
             if (app.opt.physScript == "wave" && physStartFrame && frameIndex > physStartFrame + 5) {

@@ -1,4 +1,5 @@
 #include "physics_app.h"
+#include "policy.h"
 
 #include "app.h"
 #include "gui.h"
@@ -613,8 +614,40 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     a.physLmbWasDown = lmb;
     bool consumedScroll = false;
 
+    // ---- policy-driven robot (selected, simulating): W/S forward / back, A/D turn, Q/E sideways, Shift faster.
+    // The command eases toward the keys (training only saw smooth changes). The camera follows the robot.
+    bool driving = false;
+    if (w.simulating() && a.selectedRobot) {
+        RobotDesc* r = w.findRobot(a.selectedRobot);
+        std::shared_ptr<const policy::Policy> P = r ? w.robotPolicy(r->id) : nullptr;
+        if (P && a.policyDrive) {
+            driving = true;
+            glm::vec3 want(0.0f);
+            if (!uiKeys && !ctrl) {
+                if (keyDown(win, GLFW_KEY_W)) want.x += P->velX[1] * (shift ? 1.0f : 0.5f);
+                if (keyDown(win, GLFW_KEY_S)) want.x += P->velX[0] * (shift ? 1.0f : 0.7f);
+                if (keyDown(win, GLFW_KEY_Q)) want.y += P->velY[1];
+                if (keyDown(win, GLFW_KEY_E)) want.y += P->velY[0];
+                if (keyDown(win, GLFW_KEY_A)) want.z += P->yawRate[1] * (shift ? 1.0f : 0.7f);
+                if (keyDown(win, GLFW_KEY_D)) want.z += P->yawRate[0] * (shift ? 1.0f : 0.7f);
+            }
+            if (w.state() == SimState::Playing) {
+                glm::vec3 rate(1.5f, 1.5f, 3.0f);  // per second
+                for (int i = 0; i < 3; i++)
+                    r->command[i] += std::clamp(want[i] - r->command[i], -rate[i] * dt, rate[i] * dt);
+            }
+        }
+        glm::vec3 p;
+        glm::quat q;
+        if (P && a.policyFollow && w.robotBase(r->id, p, q)) {
+            if (a.followRobot == r->id) a.camera.pivot += glm::vec3(p.x - a.followLast.x, p.y - a.followLast.y, 0.0f);
+            a.followRobot = r->id;
+            a.followLast = p;
+        } else a.followRobot = 0;
+    } else a.followRobot = 0;
+
     // ---- walker: arrows / WASD walk, Shift runs, Space jumps, RMB or MMB drag looks around
-    if (w.walkerActive()) {
+    if (w.walkerActive() && !driving) {
         bool lookButton = rmb || mmb;
         if (lookButton && !a.physLooking && !uiMouse) a.physLooking = true;
         if (!lookButton) a.physLooking = false;

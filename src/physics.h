@@ -112,6 +112,10 @@ struct RobotDesc {
     std::unordered_map<std::string, float> ctrl;       // actuator -> control input (target / torque / speed)
     std::unordered_map<std::string, glm::vec2> gains;  // servo actuator -> (kp, kv) overrides
     bool transient = false;  // shown only (e.g. the training view): never saved with the physics scene
+    // A trained policy (.policy file from tools/train/export_policy.py) drives the robot while simulating; "" = the
+    // control panel does. command: what it is asked to do (forward, sideways m/s; turn rad/s, in the robot's frame).
+    std::string policy;
+    glm::vec3 command{0.0f};
 };
 enum class ActuatorKind { Motor, Position, Velocity, Other };
 const char* actuatorKindName(ActuatorKind k);
@@ -142,6 +146,15 @@ struct RobotInfo {
     std::vector<RobotJoint> joints;
     std::vector<RobotActuator> actuators;
     std::vector<RobotSensor> sensors;
+};
+namespace policy { struct Policy; }
+// What a policy-driven robot saw and did at its last control step (debugging, Python/C++ parity tests).
+struct PolicyProbe {
+    double time = 0.0;
+    int steps = 0;                    // control steps since the start
+    float command[3] = {0, 0, 0};     // RobotDesc::command at that step
+    std::vector<float> obs, action;   // network input (scaled) and output (before clipping)
+    std::vector<float> qpos, qvel;    // root free joint (7 / 6) then the policy's joints, in its order
 };
 // A robot part to draw (its visual geoms: MuJoCo groups 0-2).
 struct RobotVisual {
@@ -244,6 +257,14 @@ public:
     // Poses a robot from outside (editor only, no simulation): its first root body's world pose and joint values
     // (index into RobotInfo::joints -> value). False until the robot is in the compiled model.
     bool setRobotPose(uint32_t id, const glm::vec3& rootPos, const glm::quat& rootRot, const std::vector<std::pair<int, float>>& joints);
+    // Trained policy driving a robot ("" removes it). Loads and checks the file; sets the robot's starting pose to the
+    // policy's (keyframe joints, standing on its position).
+    bool setRobotPolicy(uint32_t id, const std::string& path, std::string* error = nullptr);
+    std::shared_ptr<const policy::Policy> robotPolicy(uint32_t id) const;  // null: none or it failed
+    std::string robotPolicyError(uint32_t id) const;
+    bool robotPolicyProbe(uint32_t id, PolicyProbe& out) const;
+    // World pose and body-frame velocity (linear, angular) of a free-floating robot's root body, now.
+    bool robotBase(uint32_t id, glm::vec3& pos, glm::quat& rot, glm::vec3* linVel = nullptr, glm::vec3* angVel = nullptr) const;
     // Grab a robot part (body from a RayHit) during the simulation.
     void beginGrabBody(int body, const glm::vec3& worldPoint);
     // Rendering of robot parts: the list changes when the model is recompiled (modelGeneration()).
@@ -324,6 +345,8 @@ private:
     std::string grabBodyName_;
     void mapRobots();
     void applyRobotParams(bool poses);
+    void bindPolicy(void* robotRt, const RobotDesc& rd);  // (Impl::RobotRt)
+    void runPolicy(void* robotRt, const RobotDesc& rd);
     static constexpr uint32_t kGrabRobot = 0xFFFFFFFFu;
 };
 

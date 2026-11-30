@@ -2,6 +2,7 @@
 
 #include "app.h"
 #include "physics_app.h"
+#include "policy.h"
 #include "settings.h"
 
 #define GLFW_INCLUDE_NONE
@@ -1169,6 +1170,77 @@ struct RobotPlot {
 RobotPlot g_plot;
 bool g_showGains = false;
 
+// A trained policy driving the robot: pick a training run, drive it with the keyboard or the command sliders.
+void policySection(App& app, RobotDesc& rd) {
+    PhysicsWorld& w = app.physics;
+    train::Training& tr = app.training;
+    sectionLabel("Policy");
+    std::shared_ptr<const policy::Policy> P = w.robotPolicy(rd.id);
+    std::string perr = w.robotPolicyError(rd.id);
+    if (P) {
+        ImGui::TextWrapped("Driven by %s", P->checkpoint.c_str());
+        helpMarker("A trained policy moves this robot while the simulation runs: 50 times a second it reads the robot's "
+                   "sensors (body rotation and spin, joint angles and speeds, the command) and sets the joint targets; "
+                   "the motors follow them with the gains it was trained with. The motor sliders below have no effect.");
+        ui::Checkbox("Drive with keyboard", &app.policyDrive);
+        helpMarker("While simulating, with this robot selected: W / S forward and back, A / D turn, Q / E sideways, "
+                   "Shift for full speed.");
+        ui::Checkbox("Camera follows", &app.policyFollow);
+        ImGui::BeginDisabled(app.policyDrive && w.simulating());
+        ui::SliderFloat("Forward m/s", &rd.command.x, P->velX[0], P->velX[1], "%.2f");
+        ui::SliderFloat("Sideways m/s", &rd.command.y, P->velY[0], P->velY[1], "%.2f");
+        ui::SliderFloat("Turn rad/s", &rd.command.z, P->yawRate[0], P->yawRate[1], "%.2f");
+        ImGui::EndDisabled();
+        glm::vec3 p, v, av;
+        glm::quat q;
+        if (w.simulating() && w.robotBase(rd.id, p, q, &v, &av))
+            ImGui::TextDisabled("Now: forward %+.2f, sideways %+.2f m/s, turn %+.2f rad/s", v.x, v.y, av.z);
+        else if (app.policyDrive)
+            ImGui::TextDisabled("Press Play, then W A S D (Q / E sideways, Shift faster).");
+        if (ImGui::Button("Remove policy")) w.setRobotPolicy(rd.id, "");
+    } else if (!rd.policy.empty() && !perr.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", perr.c_str());
+        if (ImGui::Button("Remove policy")) w.setRobotPolicy(rd.id, "");
+    } else {
+        ImGui::TextDisabled("None: the motors follow the sliders below.");
+    }
+    // pick a trained run
+    static int pick = -1;
+    static bool scanned = false;
+    if (!scanned) {
+        tr.scanRuns();
+        scanned = true;
+    }
+    if (pick < 0) {  // the run driving this robot, else the newest
+        pick = 0;
+        for (int i = 0; i < (int)tr.runs.size(); i++)
+            if (!rd.policy.empty() && !tr.runs[i].policy.empty() && rd.policy == tr.runs[i].policy) pick = i;
+    }
+    if (tr.runs.empty()) {
+        ImGui::TextDisabled("No trained runs yet (Training tab).");
+    } else {
+        pick = std::clamp(pick, 0, (int)tr.runs.size() - 1);
+        auto runLabel = [](const train::Run& r) {
+            return r.label + "   it " + std::to_string(r.latestIt) + (r.policy.empty() ? "   (export)" : "");
+        };
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##polrun", runLabel(tr.runs[pick]).c_str())) {
+            for (int i = 0; i < (int)tr.runs.size(); i++)
+                if (ImGui::Selectable(runLabel(tr.runs[i]).c_str(), i == pick)) pick = i;
+            ImGui::EndCombo();
+        }
+        ImGui::BeginDisabled(tr.exportBusy());
+        if (ImGui::Button(P ? "Use this run instead" : "Use this policy", ImVec2(-FLT_MIN, 0))) {
+            std::string e;
+            if (!tr.usePolicy(app, tr.runs[pick], rd.id, e)) tr.policyStatus = e;
+        }
+        ImGui::EndDisabled();
+        helpMarker("The run's latest checkpoint. It is exported for the engine the first time (a few seconds). "
+                   "The robot must have the joints the policy was trained on.");
+    }
+    if (!tr.policyStatus.empty()) ImGui::TextDisabled("%s", tr.policyStatus.c_str());
+}
+
 void robotPage(App& app) {
     PhysicsWorld& w = app.physics;
     sectionLabel("Import");
@@ -1226,6 +1298,8 @@ void robotPage(App& app) {
         ImGui::TextColored(kAccent, "Loading the robot...");
         return;
     }
+
+    policySection(app, *rd);
 
     // ---- motors
     char title[64];
@@ -1540,6 +1614,7 @@ void trainingPage(App& app) {
     if (ImGui::Button("TensorBoard")) tr.openTensorBoard();
     helpMarker("Opens TensorBoard in your browser with every run's curves (it takes a few seconds to start).");
     if (!tr.clipStatus.empty()) ImGui::TextDisabled("%s", tr.clipStatus.c_str());
+    if (!tr.policyStatus.empty()) ImGui::TextDisabled("%s", tr.policyStatus.c_str());
     if (tr.runs.empty()) ImGui::TextDisabled("No runs yet.");
     int shown = 0;
     for (const train::Run& r : tr.runs) {
@@ -1548,6 +1623,15 @@ void trainingPage(App& app) {
         ImGui::TextUnformatted(r.label.c_str());
         ImGui::SameLine();
         ImGui::TextDisabled("iteration %d", r.latestIt);
+        ImGui::BeginDisabled(tr.exportBusy() || tr.busy());
+        if (ImGui::SmallButton("Drive in scene")) {
+            std::string err;
+            if (!tr.driveInScene(app, r, err)) message = err;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Adds the robot where you are looking, driven by this run's policy, and plays.\nW / S forward and back, A / D turn, Q / E sideways, Shift faster.");
+        ImGui::SameLine();
         ImGui::BeginDisabled(tr.clipBusy());
         if (ImGui::SmallButton("Render clip")) {
             std::string err;

@@ -33,6 +33,8 @@ struct Options {
     std::string view;  // "yaw,pitch,distance" in degrees/meters (test captures)
     std::string pivot;  // "x,y,z": orbit pivot for test captures (default 0,0,1)
     int trainTest = 0;  // test: start a small training run, capture after this many training iterations
+    std::string driveRun;  // test: Training::driveInScene with the newest run whose folder contains this ("-": any)
+    std::string policy;  // tests: .policy file for the first --robot ("drive" script: a command sequence)
     int debugMode = 0;
     std::vector<std::string> sets;
     float spin = 0.0f;  // degrees per frame (tests)
@@ -108,6 +110,10 @@ struct App {
     PhysDrag physDrag;
     tgizmo::State xgizmo;  // move / rotate gizmo (editor)
     train::Training training;  // robot training runs (Training tab)
+    // Policy-driven robots: WASD drives the selected one while simulating, the camera can follow it.
+    bool policyDrive = true, policyFollow = true;
+    uint32_t followRobot = 0;
+    glm::vec3 followLast{0.0f};
     bool physLmbWasDown = false, physLooking = false;
     std::unordered_map<uint64_t, uint32_t> physShapeMeshes;  // shape + size -> shared mesh id
     uint32_t physNextMesh = 0;

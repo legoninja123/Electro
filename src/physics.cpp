@@ -3,6 +3,7 @@
 // simulation the current motion of every body is carried over to the new model, so objects can be added,
 // removed or re-tuned live.
 #include "physics.h"
+#include "policy.h"
 
 #include <mujoco/mujoco.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -128,7 +129,20 @@ struct PhysicsWorld::Impl {
         std::vector<int> jointIds;         // model joint id of info.joints[k]
         std::vector<float> defaultQ;       // file's starting value of info.joints[k] (first coordinate)
         std::vector<float> holdTarget;     // position servos without a command hold the starting pose
+        // trained policy driving the robot (RobotDesc::policy)
+        bool polBound = false;
+        std::string polPath, polError;
+        std::shared_ptr<const policy::Policy> pol;  // null: none, or it does not fit this robot
+        int polFreeQ = -1, polFreeD = -1;          // root free joint
+        std::vector<int> polQ, polD, polAct;       // per policy joint: qpos / dof address, model actuator
+        std::vector<char> polTorque;               // actuator is a motor (PD torque) rather than a position servo
+        std::vector<float> polLast, polTarget, polObs, polOut;
+        int polCount = 0;
+        double polTime = -1.0;
+        PolicyProbe probe;
     };
+    std::unordered_map<std::string, std::shared_ptr<const policy::Policy>> policyCache;
+    std::unordered_map<std::string, std::string> policyErrors;
     std::vector<RobotRt> robots;
     std::vector<uint32_t> geomRobot;  // geom id -> robot id (0 = none)
 
@@ -1071,6 +1085,16 @@ void PhysicsWorld::applyControls() {
         }
     }
 
+    // ---- trained policies: observations -> network -> joint targets at the control rate, PD torques every step
+    for (auto& rt : I.robots) {
+        const RobotDesc* rd = nullptr;
+        for (const RobotDesc& r : robots_)
+            if (r.id == rt.info.id) rd = &r;
+        if (!rd) continue;
+        bindPolicy(&rt, *rd);
+        if (rt.pol) runPolicy(&rt, *rd);
+    }
+
     // ---- gear motors: target speed (rad/s) or torque (N*m)
     for (uint32_t id : I.gearMotors) {
         const PhysicsObject* o = lookup(id);
@@ -1367,6 +1391,218 @@ bool PhysicsWorld::setRobotPose(uint32_t id, const glm::vec3& p, const glm::quat
     return false;
 }
 
+// ------------------------------------------------------------------ trained policies
+static void quatRotateInverse(const mjtNum* q, const mjtNum* v, float* out) {
+    mjtNum c[4] = {q[0], -q[1], -q[2], -q[3]}, r[3];
+    mju_rotVecQuat(r, v, c);
+    out[0] = (float)r[0], out[1] = (float)r[1], out[2] = (float)r[2];
+}
+
+// (Re)binds the robot's policy when RobotDesc::policy changed: loads it (cached by path) and maps its joints and
+// motors onto this robot by name.
+void PhysicsWorld::bindPolicy(void* rtp, const RobotDesc& rd) {
+    Impl& I = *impl_;
+    auto& rt = *static_cast<Impl::RobotRt*>(rtp);
+    if (rt.polBound && rt.polPath == rd.policy) return;
+    rt.polBound = true;
+    rt.polPath = rd.policy;
+    rt.pol.reset();
+    rt.polError.clear();
+    rt.polTime = -1.0;
+    if (rd.policy.empty()) return;
+    std::shared_ptr<const policy::Policy> P;
+    auto c = I.policyCache.find(rd.policy);
+    if (c != I.policyCache.end()) P = c->second;
+    else if (I.policyErrors.count(rd.policy)) rt.polError = I.policyErrors[rd.policy];
+    else {
+        std::string err;
+        P = policy::load(rd.policy, err);
+        if (P) I.policyCache[rd.policy] = P;
+        else rt.polError = I.policyErrors[rd.policy] = err;
+    }
+    if (!P) return;
+    rt.polFreeQ = rt.polFreeD = -1;
+    for (const RobotJoint& j : rt.info.joints)
+        if (j.type == mjJNT_FREE) {
+            rt.polFreeQ = j.qpos;
+            rt.polFreeD = j.dof;
+            break;
+        }
+    if (rt.polFreeQ < 0) {
+        rt.polError = "the policy needs a free-floating robot";
+        return;
+    }
+    int n = P->numActions;
+    rt.polQ.assign(n, -1);
+    rt.polD.assign(n, -1);
+    rt.polAct.assign(n, -1);
+    rt.polTorque.assign(n, 1);
+    for (int k = 0; k < n; k++) {
+        int ji = -1;
+        for (size_t j = 0; j < rt.info.joints.size(); j++)
+            if (rt.info.joints[j].name == P->joints[k]) ji = (int)j;
+        if (ji < 0) {
+            rt.polError = "the robot has no joint " + P->joints[k];
+            return;
+        }
+        rt.polQ[k] = rt.info.joints[ji].qpos;
+        rt.polD[k] = rt.info.joints[ji].dof;
+        for (const RobotActuator& a : rt.info.actuators)
+            if (a.joint == ji && (a.kind == ActuatorKind::Motor || a.kind == ActuatorKind::Position)) {
+                rt.polAct[k] = a.index;
+                rt.polTorque[k] = a.kind == ActuatorKind::Motor;
+            }
+        if (rt.polAct[k] < 0) {
+            rt.polError = "no motor drives " + P->joints[k];
+            return;
+        }
+    }
+    rt.pol = P;
+}
+
+// One physics step of a policy-driven robot. Matches tools/train/brt_env.py: every control_dt the observation is
+// built from the current state, the network gives joint offsets around the keyframe pose (clipped, scaled), and
+// at every physics step the motors apply the PD torque toward them, limited to the motor's range.
+void PhysicsWorld::runPolicy(void* rtp, const RobotDesc& rd) {
+    Impl& I = *impl_;
+    auto& rt = *static_cast<Impl::RobotRt*>(rtp);
+    const policy::Policy& P = *rt.pol;
+    mjModel* m = I.m;
+    mjData* d = I.d;
+    int n = P.numActions;
+    if (rt.polTime < 0.0 || d->time < rt.polTime - 1e-9) {  // start / reset
+        rt.polLast.assign(n, 0.0f);
+        rt.polTarget = P.defaultPos;
+        rt.polCount = 0;
+        rt.probe = {};
+    }
+    int decim = std::max(1, (int)std::lround(P.controlDt / m->opt.timestep));
+    if (rt.polCount % decim == 0) {
+        const mjtNum* q = d->qpos + rt.polFreeQ + 3;
+        const mjtNum* v = d->qvel + rt.polFreeD;
+        rt.polObs.resize(P.numObs);
+        float* o = rt.polObs.data();
+        glm::vec3 cmd = rd.command;
+        if (glm::length(glm::vec2(cmd)) < 0.1f) cmd.x = cmd.y = 0.0f;  // (as in training: tiny speeds mean stand)
+        for (const policy::Policy::Term& t : P.obs) {
+            switch (t.kind) {
+                case policy::Obs::BaseAngVel: for (int i = 0; i < 3; i++) o[i] = (float)v[3 + i]; break;  // (body frame)
+                case policy::Obs::BaseLinVel: quatRotateInverse(q, v, o); break;
+                case policy::Obs::ProjectedGravity: {
+                    mjtNum g[3] = {0, 0, -1};
+                    quatRotateInverse(q, g, o);
+                    break;
+                }
+                case policy::Obs::Command: o[0] = cmd.x, o[1] = cmd.y, o[2] = cmd.z; break;
+                case policy::Obs::JointPos: for (int i = 0; i < n; i++) o[i] = (float)d->qpos[rt.polQ[i]] - P.defaultPos[i]; break;
+                case policy::Obs::JointVel: for (int i = 0; i < n; i++) o[i] = (float)d->qvel[rt.polD[i]]; break;
+                case policy::Obs::LastAction: for (int i = 0; i < n; i++) o[i] = rt.polLast[i]; break;
+            }
+            o += t.size;
+        }
+        for (int i = 0; i < P.numObs; i++) rt.polObs[i] *= P.obsScale[i];
+        rt.polOut.resize(n);
+        P.run(rt.polObs.data(), rt.polOut.data());
+        for (int i = 0; i < n; i++) {
+            float a = std::clamp(rt.polOut[i], -P.actionClip, P.actionClip);
+            rt.polLast[i] = a;
+            rt.polTarget[i] = P.defaultPos[i] + P.actionScale * a;
+        }
+        PolicyProbe& pr = rt.probe;
+        pr.time = d->time;
+        pr.steps = rt.polCount / decim + 1;
+        for (int i = 0; i < 3; i++) pr.command[i] = rd.command[i];
+        pr.obs = rt.polObs;
+        pr.action = rt.polOut;
+        pr.qpos.assign(d->qpos + rt.polFreeQ, d->qpos + rt.polFreeQ + 7);
+        pr.qvel.assign(d->qvel + rt.polFreeD, d->qvel + rt.polFreeD + 6);
+        for (int i = 0; i < n; i++) pr.qpos.push_back((float)d->qpos[rt.polQ[i]]);
+        for (int i = 0; i < n; i++) pr.qvel.push_back((float)d->qvel[rt.polD[i]]);
+    }
+    rt.polCount++;
+    rt.polTime = d->time;
+    for (int i = 0; i < n; i++) {
+        int a = rt.polAct[i];
+        if (!rt.polTorque[i]) {  // a position servo: its own gains
+            d->ctrl[a] = rt.polTarget[i];
+            continue;
+        }
+        float tau = P.kp * (rt.polTarget[i] - (float)d->qpos[rt.polQ[i]]) - P.kd * (float)d->qvel[rt.polD[i]];
+        float lim = P.torqueLimit[i];
+        float gear = (float)m->actuator_gear[6 * a];
+        if (std::fabs(gear) < 1e-9f) gear = 1.0f;
+        float u = std::clamp(tau, -lim, lim) / gear;
+        if (m->actuator_ctrllimited[a]) u = std::clamp(u, (float)m->actuator_ctrlrange[2 * a], (float)m->actuator_ctrlrange[2 * a + 1]);
+        d->ctrl[a] = u;
+    }
+}
+
+bool PhysicsWorld::setRobotPolicy(uint32_t id, const std::string& path, std::string* error) {
+    RobotDesc* rd = findRobot(id);
+    if (!rd) return false;
+    Impl& I = *impl_;
+    if (!path.empty()) {
+        std::string err;
+        I.policyCache.erase(path);  // (re-read: the file may have been exported again)
+        I.policyErrors.erase(path);
+        std::shared_ptr<const policy::Policy> P = policy::load(path, err);
+        if (!P) {
+            if (error) *error = err;
+            return false;
+        }
+        I.policyCache[path] = P;
+        for (int k = 0; k < P->numActions; k++) rd->initPose[P->joints[k]] = P->defaultPos[k];
+    }
+    for (auto& rt : I.robots)
+        if (rt.info.id == id) rt.polBound = false;
+    rd->policy = path;
+    rd->command = glm::vec3(0.0f);
+    dirty_ = true;
+    return true;
+}
+
+std::shared_ptr<const policy::Policy> PhysicsWorld::robotPolicy(uint32_t id) const {
+    for (const auto& rt : impl_->robots)
+        if (rt.info.id == id) return rt.pol;
+    return nullptr;
+}
+
+std::string PhysicsWorld::robotPolicyError(uint32_t id) const {
+    for (const auto& rt : impl_->robots)
+        if (rt.info.id == id) return rt.polError;
+    return "";
+}
+
+bool PhysicsWorld::robotBase(uint32_t id, glm::vec3& pos, glm::quat& rot, glm::vec3* linVel, glm::vec3* angVel) const {
+    const Impl& I = *impl_;
+    if (!I.d) return false;
+    for (const auto& rt : I.robots) {
+        if (rt.info.id != id || rt.rootFree.empty() || rt.rootFree[0] < 0) continue;
+        const mjtNum* q = I.d->qpos + rt.rootFree[0];
+        pos = glm::vec3((float)q[0], (float)q[1], (float)q[2]);
+        rot = glm::normalize(glm::quat((float)q[3], (float)q[4], (float)q[5], (float)q[6]));
+        int dof = -1;
+        for (const RobotJoint& j : rt.info.joints)
+            if (j.type == mjJNT_FREE && j.qpos == rt.rootFree[0]) dof = j.dof;
+        if (dof >= 0) {
+            const mjtNum* v = I.d->qvel + dof;
+            if (linVel) quatRotateInverse(q + 3, v, &linVel->x);
+            if (angVel) *angVel = glm::vec3((float)v[3], (float)v[4], (float)v[5]);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool PhysicsWorld::robotPolicyProbe(uint32_t id, PolicyProbe& out) const {
+    for (const auto& rt : impl_->robots)
+        if (rt.info.id == id && rt.pol && rt.probe.steps > 0) {
+            out = rt.probe;
+            return true;
+        }
+    return false;
+}
+
 void PhysicsWorld::removeRobot(uint32_t id) {
     if (grabId_ == kGrabRobot) endGrab();
     robots_.erase(std::remove_if(robots_.begin(), robots_.end(), [&](const RobotDesc& r) { return r.id == id; }), robots_.end());
@@ -1414,12 +1650,19 @@ int PhysicsWorld::sensorValues(const RobotSensor& s, float* out, int maxCount) c
 void PhysicsWorld::resetRobotPose(uint32_t id) {
     Impl& I = *impl_;
     if (!I.m) return;
-    for (const auto& rt : I.robots) {
+    for (auto& rt : I.robots) {
         if (rt.info.id != id) continue;
-        for (const RobotJoint& j : rt.info.joints) {
+        rt.polTime = -1.0;  // the policy starts over
+        const RobotDesc* rd = findRobot(id);
+        for (size_t i = 0; i < rt.info.joints.size(); i++) {
+            const RobotJoint& j = rt.info.joints[i];
             int nq = j.type == mjJNT_FREE ? 7 : j.type == mjJNT_BALL ? 4 : 1;
             int nv = j.type == mjJNT_FREE ? 6 : j.type == mjJNT_BALL ? 3 : 1;
-            for (int k = 0; k < nq; k++) I.d->qpos[j.qpos + k] = I.m->qpos0[j.qpos + k];
+            for (int k = 0; k < nq; k++) I.d->qpos[j.qpos + k] = I.m->qpos0[j.qpos + k];  // (free joints: the placement)
+            if ((j.type == mjJNT_HINGE || j.type == mjJNT_SLIDE) && rd) {  // the starting pose
+                auto ip = rd->initPose.find(j.name);
+                I.d->qpos[j.qpos] = ip != rd->initPose.end() ? ip->second : rt.defaultQ[i];
+            }
             for (int k = 0; k < nv; k++) I.d->qvel[j.dof + k] = 0.0;
         }
     }
@@ -1661,6 +1904,7 @@ void PhysicsWorld::applyRobotParams(bool poses) {
                 gp[0] = a.kv, bp[2] = -a.kv;
             }
         }
+        bindPolicy(&rt, *rd);
         // hold targets: a position servo without a command holds the starting pose
         rt.holdTarget.assign(rt.info.actuators.size(), 0.0f);
         for (size_t k = 0; k < rt.info.actuators.size(); k++) {
@@ -1675,6 +1919,8 @@ void PhysicsWorld::applyRobotParams(bool poses) {
         for (size_t k = 0; k < rt.roots.size(); k++) {
             glm::mat4 W = F * rt.rootLocal[k];
             glm::vec3 p(W[3]);
+            // a policy-driven robot starts standing on its position at the height it was trained at
+            if (rt.pol && rt.rootFree[k] >= 0) p.z = rd->position.z + rt.pol->baseHeight + 0.005f;
             glm::quat q = glm::normalize(glm::quat_cast(glm::mat3(W)));
             mjtNum pv[3] = {p.x, p.y, p.z}, qv[4] = {q.w, q.x, q.y, q.z};
             if (rt.rootFree[k] >= 0) {
@@ -1692,7 +1938,8 @@ void PhysicsWorld::applyRobotParams(bool poses) {
             if (j.type != mjJNT_HINGE && j.type != mjJNT_SLIDE) continue;
             auto ip = rd->initPose.find(j.name);
             float v = ip != rd->initPose.end() ? ip->second : rt.defaultQ[k];
-            m->qpos0[j.qpos] = d->qpos[j.qpos] = v;
+            // (only the state: MuJoCo measures hinge and slide positions from qpos0, so qpos0 keeps the file's value)
+            d->qpos[j.qpos] = v;
             d->qvel[j.dof] = 0.0;
         }
     }

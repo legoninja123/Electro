@@ -118,6 +118,12 @@ def main():
     done_its = runner.current_learning_iteration + 1
     path = os.path.join(log_dir, f"model_{runner.current_learning_iteration}.pt")
     runner.save(path)
+    try:  # the engine's policy playback reads this (tools/train/export_policy.py)
+        from export_policy import export
+
+        print("exported", export(path))
+    except Exception as e:  # (training itself succeeded)
+        print("policy export failed:", e)
     if stream is not None:
         stream.send(f"DONE {path}")
         stream.close()
