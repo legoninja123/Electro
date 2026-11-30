@@ -2927,6 +2927,9 @@ void collisionOverlay(App& app) {
 // Contacts while simulating: a dot at each contact and an arrow along the push (on the thing a robot presses, or on
 // the second body), its length growing with the force; robot contacts orange with their force in newtons on a dark tag,
 // others blue, overlaps deeper than 6 mm red. Everything has a dark outline so it reads on any background.
+// Contacts: a dot per contact, an arrow for its force and, on robot contacts, the newtons. Contacts that fall on the
+// same spot on screen are merged into one (their forces added), and the labels are placed after everything else, the
+// strongest first, each where it covers no other label, dot or arrow (else it is left out), so they never stack.
 void contactOverlay(App& app) {
     if (!app.showContacts || !app.physics.simulating()) return;
     static std::vector<ContactInfo> cs;
@@ -2934,17 +2937,53 @@ void contactOverlay(App& app) {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     dl->PushClipRect(g_viewMin, g_viewMax, true);
     const ImU32 dark = IM_COL32(10, 10, 10, 220);
+    struct Mark {
+        glm::vec2 a{0.0f};       // screen position (force-weighted)
+        glm::vec3 pos{0.0f}, dir{0.0f};
+        float force = 0.0f, depth = 0.0f, w = 0.0f;
+        int kind = 0;             // 0 object, 1 robot, 2 deep (overlap)
+        glm::vec2 tip{0.0f};
+        bool arrow = false;
+        glm::vec2 back{-1.0f, 0.0f};  // where the label goes: away from the arrow
+    };
+    static std::vector<Mark> marks;
+    marks.clear();
     for (const ContactInfo& c : cs) {
-        bool robot = c.robotA || c.robotB;
-        ImU32 col = c.depth > 0.006f ? IM_COL32(255, 60, 50, 255) : robot ? IM_COL32(255, 175, 30, 255) : IM_COL32(80, 190, 255, 255);
-        glm::vec3 dir = (c.robotB && !c.robotA) ? -c.normal : c.normal;  // (the push on what the robot touches)
-        float len = std::min(0.011f * std::cbrt(std::max(c.force, 0.0f)), 0.25f);
-        glm::vec2 a, b;
+        glm::vec2 a;
         if (!physapp::project(app, c.pos, a)) continue;
-        ImVec2 pa(a.x, a.y);
-        if (len > 0.003f && physapp::project(app, c.pos + dir * len, b)) {
+        bool robot = c.robotA || c.robotB;
+        int kind = c.depth > 0.006f ? 2 : robot ? 1 : 0;
+        glm::vec3 dir = (c.robotB && !c.robotA) ? -c.normal : c.normal;  // (the push on what the robot touches)
+        float f = std::max(c.force, 0.0f), wgt = f + 1e-3f;
+        Mark* m = nullptr;
+        for (Mark& k : marks)
+            if (k.kind == kind && glm::length(k.a - a) < 16.0f) m = &k;
+        if (!m) {
+            marks.push_back({});
+            m = &marks.back();
+            m->kind = kind;
+        }
+        m->a = (m->a * m->w + a * wgt) / (m->w + wgt);
+        m->pos = (m->pos * m->w + c.pos * wgt) / (m->w + wgt);
+        m->dir += dir * wgt;
+        m->w += wgt;
+        m->force += f;
+        m->depth = std::max(m->depth, c.depth);
+    }
+    auto colOf = [](int kind) {
+        return kind == 2 ? IM_COL32(255, 60, 50, 255) : kind == 1 ? IM_COL32(255, 175, 30, 255) : IM_COL32(80, 190, 255, 255);
+    };
+    // ---- arrows and dots
+    for (Mark& m : marks) {
+        ImU32 col = colOf(m.kind);
+        ImVec2 pa(m.a.x, m.a.y);
+        float dl3 = glm::length(m.dir);
+        glm::vec3 dir = dl3 > 1e-6f ? m.dir / dl3 : glm::vec3(0, 0, 1);
+        float len = std::min(0.011f * std::cbrt(m.force), 0.25f);
+        glm::vec2 b;
+        if (len > 0.003f && physapp::project(app, m.pos + dir * len, b)) {
             ImVec2 pb(b.x, b.y);
-            glm::vec2 d = b - a;
+            glm::vec2 d = b - m.a;
             float l = glm::length(d);
             ImVec2 h1 = pb, h2 = pb, tip = pb;
             bool head = l > 8.0f;
@@ -2954,25 +2993,68 @@ void contactOverlay(App& app) {
                 h1 = ImVec2(base.x + side.x * 6.0f, base.y + side.y * 6.0f);
                 h2 = ImVec2(base.x - side.x * 6.0f, base.y - side.y * 6.0f);
                 pb = ImVec2(base.x, base.y);
+                m.back = -d;
             }
             dl->AddLine(pa, pb, dark, 6.0f);
             if (head) dl->AddTriangleFilled(ImVec2(tip.x + d.x * 2, tip.y + d.y * 2), ImVec2(h1.x - d.x * 2, h1.y - d.y * 2),
                                             ImVec2(h2.x - d.x * 2, h2.y - d.y * 2), dark);
             dl->AddLine(pa, pb, col, 3.0f);
             if (head) dl->AddTriangleFilled(tip, h1, h2, col);
-            if (robot && c.force > 0.3f) {  // newtons on a dark tag behind the dot (never over the shaft or the head)
-                char t[32];
-                snprintf(t, sizeof(t), "%.1f N", c.force);
-                ImVec2 ts = ImGui::CalcTextSize(t);
-                glm::vec2 back = head ? -d : glm::vec2(-1.0f, 0.0f);
-                glm::vec2 anchor = a + back * 12.0f;  // just behind the dot, then the tag extends further away
-                ImVec2 tp(back.x >= 0.0f ? anchor.x : anchor.x - ts.x, anchor.y + back.y * (ts.y * 0.5f + 2.0f) - ts.y * 0.5f);
-                dl->AddRectFilled(ImVec2(tp.x - 4, tp.y - 2), ImVec2(tp.x + ts.x + 4, tp.y + ts.y + 2), IM_COL32(15, 15, 15, 215), 4.0f);
-                dl->AddText(tp, col, t);
-            }
+            m.tip = b;
+            m.arrow = l > 1.0f;
         }
         dl->AddCircleFilled(pa, 6.0f, dark);
         dl->AddCircleFilled(pa, 4.5f, col);
+    }
+    // ---- labels (robot contacts): strongest first, in a stable order (forces as shown, then screen position)
+    static std::vector<int> order;
+    order.clear();
+    for (int i = 0; i < (int)marks.size(); i++)
+        if (marks[i].kind != 0 && marks[i].force > 0.3f) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](int x, int y) {
+        int fx = (int)std::lround(marks[x].force * 10.0f), fy = (int)std::lround(marks[y].force * 10.0f);
+        if (fx != fy) return fx > fy;
+        if (std::fabs(marks[x].a.x - marks[y].a.x) > 0.5f) return marks[x].a.x < marks[y].a.x;
+        return marks[x].a.y < marks[y].a.y;
+    });
+    struct Box {
+        ImVec2 lo, hi;
+    };
+    static std::vector<Box> placed;
+    placed.clear();
+    auto overlaps = [&](const Box& r) {
+        for (const Box& p : placed)
+            if (r.lo.x < p.hi.x + 2 && r.hi.x > p.lo.x - 2 && r.lo.y < p.hi.y + 2 && r.hi.y > p.lo.y - 2) return true;
+        auto inside = [&](glm::vec2 q, float pad) {
+            return q.x > r.lo.x - pad && q.x < r.hi.x + pad && q.y > r.lo.y - pad && q.y < r.hi.y + pad;
+        };
+        for (const Mark& m : marks) {
+            if (inside(m.a, 6.0f)) return true;
+            if (m.arrow)
+                for (int k = 1; k <= 6; k++)
+                    if (inside(m.a + (m.tip - m.a) * (k / 6.0f), 3.0f)) return true;
+        }
+        return false;
+    };
+    for (int i : order) {
+        const Mark& m = marks[i];
+        char t[32];
+        snprintf(t, sizeof(t), "%.1f N", m.force);
+        ImVec2 ts = ImGui::CalcTextSize(t);
+        // candidates: just behind the dot (away from the arrow), then above, below, left, right
+        glm::vec2 anchor = m.a + m.back * 12.0f;
+        ImVec2 cand[5] = {
+            ImVec2(m.back.x >= 0.0f ? anchor.x : anchor.x - ts.x, anchor.y + m.back.y * (ts.y * 0.5f + 2.0f) - ts.y * 0.5f),
+            ImVec2(m.a.x - ts.x * 0.5f, m.a.y - 12.0f - ts.y), ImVec2(m.a.x - ts.x * 0.5f, m.a.y + 12.0f),
+            ImVec2(m.a.x - 14.0f - ts.x, m.a.y - ts.y * 0.5f), ImVec2(m.a.x + 14.0f, m.a.y - ts.y * 0.5f)};
+        for (const ImVec2& tp : cand) {
+            Box r{ImVec2(tp.x - 4, tp.y - 2), ImVec2(tp.x + ts.x + 4, tp.y + ts.y + 2)};
+            if (overlaps(r)) continue;
+            placed.push_back(r);
+            dl->AddRectFilled(r.lo, r.hi, IM_COL32(15, 15, 15, 215), 4.0f);
+            dl->AddText(tp, colOf(m.kind), t);
+            break;
+        }
     }
     dl->PopClipRect();
 }

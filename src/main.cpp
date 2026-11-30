@@ -1188,6 +1188,16 @@ int main(int argc, char** argv) {
             // "simjoint": joints held from the Robots page while simulating reach their targets (Go2: torque motors).
             // "collision": collision shapes shown (UI capture).
             if (app.opt.physScript == "collision") app.showCollision = true;
+            // BRT_SHOW_CONTACTS=<distance>: contacts shown, the camera on the first robot (UI captures of the labels)
+            if (const char* sc = std::getenv("BRT_SHOW_CONTACTS"); sc && !app.physics.robots().empty()) {
+                app.showContacts = true;
+                glm::vec3 p;
+                glm::quat q;
+                const RobotDesc& r0 = app.physics.robots().front();
+                app.camera.pivot = (app.physics.robotBase(r0.id, p, q) ? p : r0.position) + glm::vec3(0, 0, 0.1f);
+                app.camera.distance = (float)atof(sc);
+                app.camera.yaw = 0.6f, app.camera.pitch = -0.6f;
+            }
             if (std::getenv("BRT_SENSOR_NOISE")) app.physics.settings.sensorNoise = (float)atof(std::getenv("BRT_SENSOR_NOISE"));
             if (std::getenv("BRT_SENSOR_DELAY")) app.physics.settings.sensorDelayMs = (float)atof(std::getenv("BRT_SENSOR_DELAY"));
             // "grip": the first robot (tools/tests/grip_test.urdf) closes its fingers on a 5 cm, 0.2 kg cube and lifts it
