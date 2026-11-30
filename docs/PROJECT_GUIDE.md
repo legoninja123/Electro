@@ -310,6 +310,11 @@ cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
 - **First result (10 min, 4.6 M steps, 7,700 steps/s):** reward -0.08 -> 16.9, episode length 185 -> 971 / 1000,
   speed error 0.48 -> 0.14 m/s, falls 6%. play.py: walk 0.5 -> 0.54, run 1.0 -> 0.94, sideways 0.4 -> 0.30,
   turn 1.0 -> 0.95, backward 0.5 -> 0.40 m/s, stand still. Run `runs/go2_walk/20261129_114707`.
+- **M3 (60 min, 26.9 M steps, 7,467 steps/s, same task):** reward 3.9 -> 24.4, episode length 989 / 1000, speed
+  error 0.35 -> 0.084 m/s, falls 2.8%. play.py: walk 0.50, run 0.98, sideways 0.38 / 0.4, turn 1.08 / 1.0, backward
+  0.47 / 0.5, stands still. In the engine (drive test, 2 ms physics): walk 0.51, run 1.00, sideways 0.36, backward
+  0.50, turn 0.85 with 0.26 m/s forward drift (weaker than in Python), stands taller (base 0.33-0.34 m); parity OK.
+  Run `runs/go2_walk/20261129_133455` (model_1093). Local training is enough for flat-ground Go2: no rental needed.
 
 ### Training tab (engine side)
 
@@ -767,7 +772,7 @@ Decided: **Option A**: the trainer is Python (official `mujoco` + PyTorch); Blen
 plays policies back. Milestones: **M1** task file + vectorized env (**done**), **M2** PPO (rsl_rl) + TensorBoard
 per-term logging + clips (**done**: the Go2 walks after 10 min), **Training tab** (done: task editing, Start/Stop,
 live curves, live robots in the viewport, runs + clips + TensorBoard), **M4** policy playback in the engine (**done**:
-WASD driving, Drive in scene, Python/C++ parity test OK), **M3** Go2 walks on flat ground (local run, measures whether renting is needed),
+WASD driving, Drive in scene, Python/C++ parity test OK), **M3** Go2 walks on flat ground (**done**: 60 min local run, see 6.x; no rental needed for this),
 **M5** the same scripts on a rented GPU (RunPod / Vast.ai).
 
 1. **Vectorized environments on CPU threads:** one shared `mjModel` with N `mjData`, MuJoCo's thread pool
