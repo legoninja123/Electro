@@ -77,7 +77,16 @@ float groundZ(const App& a) { return a.physics.settings.ground ? a.physics.setti
 glm::vec3 spawnPoint(App& a, float halfHeight) {
     PhysicsWorld& w = a.physics;
     glm::vec3 p;
-    if (w.walkerActive()) {
+    glm::vec2 cs;
+    bool cursorInView = !w.walkerActive() && project(a, a.cursor3d, cs) && cs.x >= 0 && cs.y >= 0;
+    if (cursorInView) {  // (Blender: at the 3D cursor, resting on it)
+        int ww = 0, wh = 0;
+        glfwGetWindowSize(a.window, &ww, &wh);
+        cursorInView = cs.x <= ww && cs.y <= wh;
+    }
+    if (cursorInView) {
+        p = a.cursor3d + glm::vec3(0.0f, 0.0f, halfHeight + 0.001f);
+    } else if (w.walkerActive()) {
         glm::vec2 f, r;
         flatAxes(a, f, r);
         p = w.walkerEye() + glm::vec3(f * 1.6f, 0.2f);
@@ -375,6 +384,8 @@ uint32_t importRobot(App& a, const std::string& path) {
     // On the floor where the view centre points (the file's own origin height is kept above it).
     glm::vec3 pos = a.camera.pivot;
     pos.z = groundZ(a);
+    glm::vec3 atCursor = spawnPoint(a, 0.0f);  // (the 3D cursor when it is in view)
+    bool useCursor = glm::length(atCursor - a.cursor3d) < 0.01f;
     RayHit h;
     glm::vec3 o = viewEye(a), d = viewForward(a);
     if (w.walkerActive()) {
@@ -384,6 +395,7 @@ uint32_t importRobot(App& a, const std::string& path) {
         d = glm::vec3(0, 0, -1);
     }
     if (w.raycast(o, d, 500.0f, h) && h.distance < 80.0f && !h.robotId) pos = h.point;
+    if (useCursor) pos = a.cursor3d;
     std::string err, warn;
     uint32_t id = w.addRobot(path, pos, &err, &warn);
     if (!id) {
@@ -805,6 +817,63 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     glm::vec3 ro, rd;
     bool haveRay = cameraRay(a, mx, my, ro, rd);
     PhysDrag& g = a.physDrag;
+    // ---- right mouse (editor): a click opens the viewport menu; Shift+click places the 3D cursor
+    if (!w.simulating() && haveRay) {
+        bool rmbNow = rmb;
+        if (rmbNow && !a.rmbWasDown) {
+            a.rmbDownAt = glm::vec2((float)mx, (float)my);
+            a.rmbValid = !uiMouse && a.xgizmo.active == tgizmo::kNone && !g.active && !a.boxSel.active;
+        }
+        if (!rmbNow && a.rmbWasDown && a.rmbValid && glm::length(glm::vec2((float)mx, (float)my) - a.rmbDownAt) < 5.0f) {
+            RayHit h;
+            glm::vec3 at;
+            bool hit = w.raycast(ro, rd, 5000.0f, h);
+            if (hit) at = h.point;
+            else if (!rayPlane(ro, rd, glm::vec3(0, 0, groundZ(a)), glm::vec3(0, 0, 1), at)) at = a.camera.pivot;
+            if (shift) {
+                a.cursor3d = at;
+            } else {
+                // the menu acts on what was clicked: it joins the selection if it was not in it
+                if (hit && h.objectId && !editor::isSelectedBody(a, h.objectId)) editor::select(a, h.objectId, 0);
+                else if (hit && !h.objectId && h.robotId && !editor::isSelectedRobot(a, h.robotId)) editor::select(a, 0, h.robotId);
+                a.contextPoint = at;
+                a.contextMenu = true;
+            }
+        }
+        a.rmbWasDown = rmbNow;
+    }
+    // ---- box selection: a left drag that started on empty space
+    if (a.boxSel.active) {
+        a.boxSel.b = glm::vec2((float)mx, (float)my);
+        if (!lmb) {
+            a.boxSel.active = false;
+            glm::vec2 lo = glm::min(a.boxSel.a, a.boxSel.b), hi = glm::max(a.boxSel.a, a.boxSel.b);
+            if (glm::length(hi - lo) < 4.0f) {  // (a plain click on nothing)
+                if (a.boxSel.mode == 0) editor::clearSelection(a);
+            } else {
+                if (a.boxSel.mode == 0) editor::clearSelection(a);
+                auto inside = [&](const glm::vec3& p) {
+                    glm::vec2 s;
+                    return project(a, p, s) && s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y;
+                };
+                for (const PhysicsObject& o : w.objects()) {
+                    glm::vec3 p;
+                    glm::quat q;
+                    if (o.hidden || !w.pose(o.id, p, q) || !inside(p)) continue;
+                    if (a.boxSel.mode == 2) {
+                        if (editor::isSelectedBody(a, o.id)) editor::select(a, o.id, 0, editor::Pick::Toggle);
+                    } else editor::select(a, o.id, 0, editor::Pick::Add);
+                }
+                for (const RobotDesc& r : w.robots()) {
+                    if (r.transient || r.hidden || !inside(r.position)) continue;
+                    if (a.boxSel.mode == 2) {
+                        if (editor::isSelectedRobot(a, r.id)) editor::select(a, 0, r.id, editor::Pick::Toggle);
+                    } else editor::select(a, 0, r.id, editor::Pick::Add);
+                }
+            }
+        }
+        return consumedScroll;
+    }
     // The move / rotate gizmo gets the click first (editor only); a drag keeps going over the UI panels.
     if (!w.simulating() && haveRay && a.showUi && !g.active &&
         tgizmo::input(a, mx, my, ro, rd, pressed, lmb, rmb, ctrl, uiMouse))
@@ -854,6 +923,10 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
                 g.vertical = ctrl;
                 editor::beginGroup(a);
             }
+        } else if (!w.simulating()) {  // nothing there: a box selection starts (a plain click clears on release)
+            a.boxSel.active = true;
+            a.boxSel.a = a.boxSel.b = glm::vec2((float)mx, (float)my);
+            a.boxSel.mode = shift ? 1 : ctrl ? 2 : 0;
         } else if (!shift) {
             editor::clearSelection(a);
         }

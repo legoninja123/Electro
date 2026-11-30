@@ -156,6 +156,18 @@ struct App {
     bool showGizmo = true;
     bool showCollision = false;  // collision shapes of every object and robot drawn as outlines
     bool showContacts = false;   // contact points and force arrows while simulating
+    // Blender's 3D cursor: Shift+right-click places it; new objects / robots go there while it is in view.
+    glm::vec3 cursor3d{0.0f};
+    // Viewport mouse: box selection (left drag on empty space) and the right-click menu.
+    struct BoxSelect {
+        bool active = false;
+        glm::vec2 a{0.0f}, b{0.0f};
+        int mode = 0;  // 0 replace, 1 add (Shift), 2 remove (Ctrl)
+    } boxSel;
+    bool rmbWasDown = false, rmbValid = false;
+    glm::vec2 rmbDownAt{0.0f};
+    bool contextMenu = false;     // open the viewport's right-click menu this frame
+    glm::vec3 contextPoint{0.0f};  // where it was opened (surface or floor)
     bool showHealth = true;      // plain-words physics warnings in the viewport while simulating
     bool showHelp = false;
     float frameTimes[240] = {};

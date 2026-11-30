@@ -8,6 +8,8 @@
 #include "app.h"
 #include "physics_app.h"
 
+#include <vector>
+
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 
@@ -30,6 +32,7 @@ struct Target {
 bool getTarget(App& a, Target& t) {
     PhysicsWorld& w = a.physics;
     if (w.simulating() || a.camera.walking()) return false;
+    if (a.xgizmo.mode == Mode::Scale && !a.selectedBody) return false;  // (robots cannot be scaled)
     if (a.selectedBody) {
         if (PhysicsObject* o = w.find(a.selectedBody)) {
             t.obj = o;
@@ -81,7 +84,7 @@ bool buildGeo(App& a, const Target& t, const State& st, Geo& g) {
     float px = 92.0f * ImGui::GetStyle().FontScaleDpi;
     g.L = px / ppm;
     g.yawOnly = t.rob != nullptr;
-    glm::quat q = st.local ? t.rot : glm::quat(1, 0, 0, 0);
+    glm::quat q = st.local || st.mode == Mode::Scale ? t.rot : glm::quat(1, 0, 0, 0);
     if (st.active >= kRing && st.local && t.obj) q = st.startRot;  // keep the rings still while rotating
     for (int i = 0; i < 3; i++) {
         glm::vec3 e(0.0f);
@@ -165,6 +168,19 @@ int pick(App& a, const Geo& g, const State& st, glm::vec2 m) {
         }
         return kNone;
     }
+    if (st.mode == Mode::Scale) {
+        if (glm::length(m - g.pc) < tol * 1.6f) return kScaleAll;
+        int best = kNone;
+        float bd = tol;
+        for (int i = 0; i < 3; i++) {
+            if (!g.showAxis[i]) continue;
+            glm::vec2 s0, s1;
+            if (!proj(a, g.c + g.axes[i] * g.L * 0.2f, s0) || !proj(a, g.c + g.axes[i] * g.L * 1.08f, s1)) continue;
+            float d = distSeg(m, s0, s1);
+            if (d < bd) { bd = d; best = kScale + i; }
+        }
+        return best;
+    }
     if (st.mode == Mode::Rotate) {
         int best = kNone;
         float bd = tol;
@@ -238,7 +254,15 @@ void apply(App& a, const Target& t, const State& st, const glm::vec3& pos, const
     editor::moveGroup(a, st.startPos, pos - st.startPos, dq);
 }
 
+void scaleApply(App& a, int axis, float f);
+
 void cancel(App& a, State& st) {
+    if (st.active >= kScale) {
+        scaleApply(a, -1, 1.0f);  // (everything back as it started)
+        st.active = kNone;
+        st.factor = 1.0f;
+        return;
+    }
     Target t;
     if (st.active != kNone && getTarget(a, t)) apply(a, t, st, st.startPos, st.startRot, st.startYaw);
     st.active = kNone;
@@ -246,7 +270,82 @@ void cancel(App& a, State& st) {
     st.delta = glm::vec3(0.0f);
 }
 
+// ---- scale: every selected object's size (and its place around the active one) from where the drag started
+std::vector<PhysicsObject> g_scaleStart;  // the selected objects as they were (active first)
+
+void scaleBegin(App& a) {
+    g_scaleStart.clear();
+    if (const PhysicsObject* o = a.physics.find(a.selectedBody)) g_scaleStart.push_back(*o);
+    for (uint32_t id : a.editor.bodies)
+        if (id != a.selectedBody)
+            if (const PhysicsObject* o = a.physics.find(id)) g_scaleStart.push_back(*o);
+}
+
+// axis: 0..2 (the active object's X / Y / Z) or -1 (uniform)
+void scaleApply(App& a, int axis, float f) {
+    if (g_scaleStart.empty()) return;
+    const PhysicsObject& act = g_scaleStart[0];
+    glm::quat ar = glm::normalize(act.rotation);
+    for (const PhysicsObject& s0 : g_scaleStart) {
+        PhysicsObject* o = a.physics.find(s0.id);
+        if (!o) continue;
+        // its own size: along its own axis matching the active object's (uniform: all)
+        int ax = axis;
+        if (axis >= 0 && s0.id != act.id) {  // (the axis of this object closest to the active one's)
+            glm::vec3 wa = ar * glm::vec3(axis == 0, axis == 1, axis == 2);
+            glm::quat r = glm::normalize(s0.rotation);
+            float bd = -1.0f;
+            for (int k = 0; k < 3; k++) {
+                float d = std::fabs(glm::dot(wa, r * glm::vec3(k == 0, k == 1, k == 2)));
+                if (d > bd) bd = d, ax = k;
+            }
+        }
+        glm::vec3 sz = s0.size;
+        GearParams gear = s0.gear;
+        switch (s0.shape) {
+            case ShapeType::Box:
+                if (ax < 0) sz = s0.size * f;
+                else sz[ax] = s0.size[ax] * f;
+                break;
+            case ShapeType::Sphere: sz = s0.size * f; break;
+            case ShapeType::Capsule:
+            case ShapeType::Cylinder:
+                if (ax < 0 || ax == 2) sz.z = s0.size.z * f;
+                if (ax < 0 || ax < 2) sz.x = sz.y = s0.size.x * f;
+                break;
+            case ShapeType::Gear:
+                if (ax < 0 || ax < 2) gear.module = s0.gear.module * f, gear.bore = s0.gear.bore * f;
+                if (ax < 0 || ax == 2) gear.thickness = s0.gear.thickness * f;
+                break;
+        }
+        o->size = glm::max(sz, glm::vec3(0.002f));
+        o->gear = gear;
+        // its place: scaled around the active object along the same axis
+        if (s0.id != act.id) {
+            glm::vec3 rel = glm::inverse(ar) * (s0.position - act.position);
+            if (axis < 0) rel *= f;
+            else rel[axis] *= f;
+            o->position = act.position + ar * rel;
+        }
+    }
+    a.physics.changed();
+}
+
 bool beginDrag(App& a, State& st, const Target& t, const Geo& g, int h, double mx, double my, const glm::vec3& ro, const glm::vec3& rd) {
+    if (h >= kScale) {  // scale: the drag's start distance is "1x"
+        st.startPos = t.pos;
+        st.factor = 1.0f;
+        st.center = g.c;
+        if (h == kScaleAll) {
+            st.startParam = std::max(glm::length(glm::vec2((float)mx, (float)my) - g.pc), 4.0f);
+        } else {
+            st.axis = g.axes[h - kScale];
+            if (!closestParam(ro, rd, g.c, st.axis, st.startParam) || std::fabs(st.startParam) < 1e-5f) return false;
+        }
+        scaleBegin(a);
+        st.active = h;
+        return true;
+    }
     st.startPos = t.pos;
     st.startRot = t.rot;
     st.startYaw = t.rob ? t.rob->yaw : 0.0f;
@@ -276,6 +375,24 @@ bool beginDrag(App& a, State& st, const Target& t, const Geo& g, int h, double m
 
 void updateDrag(App& a, State& st, const Target& t, double mx, double my, const glm::vec3& ro, const glm::vec3& rd, bool ctrl) {
     int h = st.active;
+    if (h >= kScale) {
+        float f;
+        if (h == kScaleAll) {
+            glm::vec2 pc;
+            if (!proj(a, st.center, pc)) return;
+            f = glm::length(glm::vec2((float)mx, (float)my) - pc) / st.startParam;
+        } else {
+            float s;
+            if (!closestParam(ro, rd, st.center, st.axis, s)) return;
+            f = s / st.startParam;
+        }
+        f = std::max(f, 0.02f);
+        if (editor::snapping(a, ctrl)) f = std::max(0.1f, std::round(f * 10.0f) / 10.0f);  // (snaps to 0.1x)
+        st.factor = f;
+        scaleApply(a, h == kScaleAll ? -1 : h - kScale, f);
+        (void)t;
+        return;
+    }
     // Snapping: the toolbar's magnet (Ctrl inverts it). World axes snap the position onto the grid; local axes
     // snap the distance moved.
     bool sn = editor::snapping(a, ctrl);
@@ -392,6 +509,7 @@ bool handleKey(App& a, int key, bool ctrl) {
         case GLFW_KEY_Q: st.mode = Mode::Select; return true;
         case GLFW_KEY_W: st.mode = Mode::Move; return true;
         case GLFW_KEY_E: st.mode = Mode::Rotate; return true;
+        case GLFW_KEY_R: st.mode = Mode::Scale; return true;
         default: return false;
     }
 }
@@ -457,6 +575,35 @@ void draw(App& a) {
             } else {
                 snprintf(buf, sizeof(buf), "D  %+.3f  %+.3f  %+.3f m", st.delta.x, st.delta.y, st.delta.z);
             }
+            label(dl, mouse, buf);
+        }
+        return;
+    }
+
+    if (st.mode == Mode::Scale) {
+        for (int i = 0; i < 3; i++) {  // axis lines ending in squares
+            int h = kScale + i;
+            if (!g.showAxis[i] || (st.active != kNone && st.active != h)) continue;
+            float k = st.active == h ? std::clamp(st.factor, 0.2f, 3.0f) : 1.0f;
+            glm::vec2 tip;
+            if (!proj(a, g.c + g.axes[i] * g.L * k, tip)) continue;
+            glm::vec2 dir = tip - g.pc;
+            float len = glm::length(dir);
+            if (len < 1.0f) continue;
+            dir /= len;
+            ImU32 col = handleCol(h, i, 1.0f);
+            float hs = 5.5f * dpi;
+            dl->AddLine(iv(g.pc + dir * 10.0f * dpi), iv(tip - dir * hs), col, 3.0f * dpi);
+            dl->AddRectFilled(ImVec2(tip.x - hs, tip.y - hs), ImVec2(tip.x + hs, tip.y + hs), col);
+        }
+        if (st.active == kNone || st.active == kScaleAll) {  // centre ring: uniform
+            bool hot = st.active == kScaleAll || st.hot == kScaleAll;
+            float r = 11.0f * dpi * (st.active == kScaleAll ? std::clamp(st.factor, 0.3f, 3.0f) : 1.0f);
+            dl->AddCircle(iv(g.pc), r, hot ? kHot : IM_COL32(240, 240, 245, 230), 0, 2.5f * dpi);
+        }
+        if (st.active != kNone) {
+            if (st.active == kScaleAll) snprintf(buf, sizeof(buf), "Scale  %.2fx", st.factor);
+            else snprintf(buf, sizeof(buf), "Scale %c  %.2fx", "XYZ"[st.active - kScale], st.factor);
             label(dl, mouse, buf);
         }
         return;

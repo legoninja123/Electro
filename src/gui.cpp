@@ -2895,6 +2895,29 @@ void contactOverlay(App& app) {
 // Selection box, grab line and crosshair drawn over the viewport.
 void physicsOverlay(App& app) {
     PhysicsWorld& w = app.physics;
+    {  // 3D cursor (Blender's red / white ring) and the box selection
+        ImDrawList* bl = ImGui::GetBackgroundDrawList();
+        glm::vec2 c;
+        if (physapp::project(app, app.cursor3d, c)) {
+            const int seg = 16;
+            float r = 11.0f;
+            for (int k = 0; k < seg; k++) {
+                float a0 = 6.2831853f * k / seg, a1 = 6.2831853f * (k + 1) / seg;
+                bl->PathArcTo(ImVec2(c.x, c.y), r, a0, a1, 3);
+                bl->PathStroke(k % 2 ? IM_COL32(255, 255, 255, 230) : IM_COL32(230, 40, 40, 230), 0, 2.0f);
+            }
+            for (int k = 0; k < 4; k++) {
+                glm::vec2 d(k == 0 ? 1 : k == 1 ? -1 : 0, k == 2 ? 1 : k == 3 ? -1 : 0);
+                bl->AddLine(ImVec2(c.x + d.x * (r + 3), c.y + d.y * (r + 3)), ImVec2(c.x + d.x * (r + 9), c.y + d.y * (r + 9)),
+                            IM_COL32(20, 20, 20, 220), 1.5f);
+            }
+        }
+        if (app.boxSel.active) {
+            glm::vec2 lo = glm::min(app.boxSel.a, app.boxSel.b), hi = glm::max(app.boxSel.a, app.boxSel.b);
+            bl->AddRectFilled(ImVec2(lo.x, lo.y), ImVec2(hi.x, hi.y), col32(kAccent, 0.15f));
+            bl->AddRect(ImVec2(lo.x, lo.y), ImVec2(hi.x, hi.y), col32(kAccent, 0.9f), 0.0f, 0, 1.5f);
+        }
+    }
     collisionOverlay(app);
     contactOverlay(app);
     tgizmo::draw(app);
@@ -3867,11 +3890,12 @@ void viewportToolbar(App& app) {
     struct Tool {
         uint32_t icon;
         const char* tip;
-    } tools[3] = {{ic::Pointer, "Select (Q)\nClick picks, Shift+click adds, drag moves"},
+    } tools[4] = {{ic::Pointer, "Select (Q)\nClick picks, Shift+click adds, drag on empty space: box select"},
                   {ic::Move, "Move (W)\nDrag an arrow, a square or the centre"},
-                  {ic::Rotate, "Rotate (E)\nDrag a ring"}};
+                  {ic::Rotate, "Rotate (E)\nDrag a ring"},
+                  {0xe0a2 /*arrows-out*/, "Scale (R)\nDrag an axis square, or the centre ring for all axes (Ctrl: 0.1x steps)"}};
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         ImGui::PushID(i);
         ImVec2 p = ImGui::GetCursorScreenPos();
         if (ImGui::InvisibleButton("##tool", ImVec2(bs, bs))) st.mode = (tgizmo::Mode)i;
@@ -4299,6 +4323,63 @@ void build(App& app) {
             drawGizmo(app, ImVec2(g_viewMax.x - radius - 22, g_viewMin.y + g_vpHeaderH + radius + 16), radius);
         }
     }
+    // ---- the viewport's right-click menu
+    if (app.contextMenu) {
+        ImGui::OpenPopup("##vpctx");
+        app.contextMenu = false;
+    }
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, kAccent);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 7));
+    if (ImGui::BeginPopup("##vpctx")) {
+        bool any = editor::selectionCount(app) > 0;
+        bool clip = !app.editor.clipObjects.empty() || !app.editor.clipRobots.empty();
+        if (any) ImGui::TextDisabled("%d selected", editor::selectionCount(app));
+        if (ImGui::BeginMenu("Add")) {
+            glm::vec3 keep = app.cursor3d;
+            app.cursor3d = app.contextPoint;  // (added where the menu was opened)
+            addMenuItems(app);
+            app.cursor3d = keep;
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Paste", "Ctrl+V", false, clip)) editor::paste(app);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, any)) editor::duplicateSelection(app);
+        if (ImGui::MenuItem("Copy", "Ctrl+C", false, any)) editor::copySelection(app);
+        if (ImGui::MenuItem("Group", "Ctrl+G", false, any)) editor::groupSelection(app);
+        if (ImGui::MenuItem("Hide", "H", false, any)) {
+            editor::setHidden(app, true);
+            editor::clearSelection(app);
+        }
+        if (ImGui::MenuItem("Frame selected", "F", false, any)) editor::focusSelection(app);
+        if (ImGui::MenuItem("Delete", "Del", false, any)) editor::deleteSelection(app);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Place 3D cursor here", "Shift+RMB")) app.cursor3d = app.contextPoint;
+        if (ImGui::MenuItem("Cursor to selected", nullptr, false, any)) {
+            glm::vec3 c(0.0f);
+            int n = 0;
+            for (uint32_t id : app.editor.bodies)
+                if (const PhysicsObject* o = app.physics.find(id)) c += o->position, n++;
+            for (uint32_t id : app.editor.robots)
+                if (const RobotDesc* r = app.physics.findRobot(id)) c += r->position, n++;
+            if (n) app.cursor3d = c / (float)n;
+        }
+        if (ImGui::MenuItem("Selection to cursor", nullptr, false, any)) {
+            editor::beginGroup(app);
+            glm::vec3 from = app.physics.find(app.selectedBody) ? app.physics.find(app.selectedBody)->position
+                             : app.physics.findRobot(app.selectedRobot) ? app.physics.findRobot(app.selectedRobot)->position : app.cursor3d;
+            if (PhysicsObject* o = app.physics.find(app.selectedBody)) o->position = app.cursor3d;
+            else if (RobotDesc* r = app.physics.findRobot(app.selectedRobot)) r->position = app.cursor3d;
+            editor::moveGroup(app, from, app.cursor3d - from, glm::quat(1, 0, 0, 0));
+            app.physics.changed();
+        }
+        if (ImGui::MenuItem("Cursor to world origin")) app.cursor3d = glm::vec3(0.0f);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Select all", "Ctrl+A")) editor::selectAll(app);
+        if (ImGui::MenuItem("Select none", "Esc", false, any)) editor::clearSelection(app);
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
     unsavedModal(app);
     ImGui::Render();
 }

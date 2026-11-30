@@ -6,11 +6,11 @@
 struct App;
 
 namespace tgizmo {
-enum class Mode { Select, Move, Rotate };
+enum class Mode { Select, Move, Rotate, Scale };
 
 // Handles: 0..2 move along X/Y/Z, 3..5 move in the plane facing X/Y/Z, 6 move in the view plane,
-// 7..9 rotate around X/Y/Z.
-constexpr int kNone = -1, kAxis = 0, kPlane = 3, kCenter = 6, kRing = 7;
+// 7..9 rotate around X/Y/Z, 10..12 scale along the object's X/Y/Z, 13 scale uniformly.
+constexpr int kNone = -1, kAxis = 0, kPlane = 3, kCenter = 6, kRing = 7, kScale = 10, kScaleAll = 13;
 
 struct State {
     Mode mode = Mode::Move;
@@ -23,6 +23,7 @@ struct State {
     float startYaw = 0.0f, startParam = 0.0f, startAngle = 0.0f, prevAngle = 0.0f, angle = 0.0f;
     bool screenAngle = false;  // rotation measured around the projected centre (ring seen edge-on)
     glm::vec3 delta{0.0f};     // current move (for the readout)
+    float factor = 1.0f;       // current scale (for the readout)
 };
 
 // Mouse handling; returns true while the gizmo owns the left button (hovered press or drag).
