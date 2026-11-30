@@ -1,5 +1,5 @@
-"""The go2_cube task's own building blocks (listed in its "code"). Any public function here can be used by name in the
-task file, like a built-in block: a reward returns one value per robot, a termination one True / False per robot.
+"""An example of a task's own building blocks in Python, for what no built-in block covers (list the file in the
+task's "code": ["own_code_example.py"]). Any public function here can be used by name in the task, like a built-in block: a reward returns one value per robot, a termination one True / False per robot.
 
 What a block can read from env (tools/train/brt_env.py): base_pos(), base_height(), base_lin_vel(), base_ang_vel(),
 projected_gravity(), joint_pos(), joint_vel(), actions, last_actions, torque, command(name), contacts(part, against),

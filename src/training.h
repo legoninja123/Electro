@@ -4,6 +4,7 @@
 // over a local TCP link (protocol in tools/train/stream.py) and shows a few of the training robots in the scene.
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <cstdint>
 #include <deque>
@@ -73,6 +74,23 @@ public:
     bool loadTask(int index, std::string& err);
     bool saveTask(const std::string& fileName, std::string& err);  // writes tasks/<fileName> (name = its stem)
     std::string taskPath() const;
+
+    // ---- task editor (format-2 tasks): the task file as JSON, the building-block catalogue, checks
+    // The editor changes doc() and calls markEdited(); Save / Start write it. The catalogue (every block with its
+    // settings, tools/train/catalog.py) is read once per task in the background; a check builds the edited task for
+    // two robots the same way (also in the background, a moment after the last edit) and gives the names its
+    // settings can refer to (parts, groups, bodies, objects, commands...).
+    nlohmann::ordered_json& doc();
+    void markEdited(bool check = true);
+    const nlohmann::ordered_json& catalog() const;  // null until ready
+    const nlohmann::ordered_json& checkResult() const;  // {"ok", "error" | "names", "sizes"}; null before the first
+    bool checkRunning() const;
+    void requestCheck(double delayS = 0.0);
+    // A new format-2 task: blank (templateFile empty) or a copy of a task file with its robot replaced.
+    bool newTask(const std::string& fileName, const std::string& robot, const std::string& templateFile, std::string& err);
+    // While training: a reward's weight from now on (the trainer applies it at once; the run's task.json keeps the
+    // last value). False when there is no live link.
+    bool sendWeight(const std::string& key, float weight);
 
     // ---- run settings
     int envs = 1024;

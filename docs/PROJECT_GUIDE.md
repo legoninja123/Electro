@@ -376,9 +376,39 @@ by the task's name patterns, joints by the action's pattern, the base by the fre
   engine knows (`export_policy.ENGINE_OBS`); export refuses others with a clear message for now.
 - Format 1 (the first go2_walk layout, runs before 2026-11-30) is upgraded on load (`task_format.upgrade`): same
   parts as its name rules, its `termination` reward weight / dt (format 1 added it once per step, not times dt).
+#### Task editor in the Training tab (2026-11-30)
+
+- Every part of a format-2 task is edited in Electro (Training tab > Task settings, `src/gui_task_editor.inc`, included
+  by gui.cpp to share its widgets): About (description, robot file), Goal (commands), Rewards (weight on each term's
+  row), End conditions (success / failure, hold time), Scene objects, Control (action groups), Senses (policy and
+  critic inputs), Randomization, Curriculum, Simulation accuracy (episode length, control rate; physics rate and
+  solver iterations: Electro's own settings when "Train with Electro's physics" is on, else the task's), Learning
+  (network and PPO settings; dimmed = default, right-click resets). Terms are added from a menu of blocks with what
+  each does, removed, renamed (Enter), opened for their settings. "+ New task": blank or a copy of a task, for a robot
+  of the scene, the current task's or one in robots/.
+- The forms come from the block catalogue (`tools/train/catalog.py`, run in the background once per task into
+  runs/_catalog.json): each block's settings with kind (number, range, bool, part, object, body, group, command,
+  enum...), default, required flag and explanation (docstring lines, else catalog.PARAM_DOCS), the reserved settings
+  per kind (weight, scale / noise, success / hold_s), objects, curriculum and learning settings (train.py's defaults),
+  the task's own code blocks (`custom`). A block added to tools/train/mdp shows up with no UI work.
+- Checks: a moment (1.2 s) after the last edit the edited document is written to tasks/.editor_check.tmp and built for
+  two robots (`catalog.py --check`, into runs/_check.json): "Task checks out: n sensor values, n actions, floating /
+  fixed base", or the error, shown at the top and on the term it names (`reward 'bad' (on_object): no part 'nope'`).
+  The check's names (parts, groups, bodies, objects, commands) fill the drop-downs.
+- Saving: Training::doc() is the task as JSON; the editor changes it and calls markEdited() (the summary flags are
+  parsed again); saveTask writes it as it is (format 1 files keep the fixed settings of before).
+- Live weights: while training, reward weights stay editable; a change is sent over the link (`WEIGHT <key> <value>`,
+  stream.py), applied at once (rsl_env), logged, and written into the run's task.json when training stops.
+- The cube task's own rewards became built-in blocks: `above_object` (share of a part's shapes, optionally some of
+  them, above an object's top + margin) and `steady_on_object` (on the object x calm body). go2_cube.json uses only
+  built-in blocks; `tasks/own_code_example.py` is the example of own code (test_env checks both give the same).
+- Tests: `--editor-test go2_cube.json` (new blank balancer task checked, catalogue, check, weight edit + added reward
+  checked, a reward naming a missing part reported); `--train-test` edits through the document; live weight checked
+  with a short run. UI captures: BRT_EDITOR_OPEN=all / terms, BRT_EDITOR_ONLY=<section title>.
+
 #### Your own code, objects, success, curriculum, learning (2026-11-30)
 
-- **Own blocks** (`"code": ["go2_cube_terms.py"]`, files next to the task; `mdp.load_code`): every public function or
+- **Own blocks** (`"code": ["own_code_example.py"]`, files next to the task; `mdp.load_code`): every public function or
   class defined in them is a block usable by name in any section, like a built-in one (same signatures; an event
   gives `"mode"` in the task or as an attribute). A name that is already a built-in block is refused. Errors name
   the term, the file and the line: import errors (`bad.py: SyntaxError ... line 3`), errors when the term is first
@@ -419,7 +449,7 @@ by the task's name patterns, joints by the action's pattern, the base by the fre
   it and above its top - tolerance); terminations on_object (share), base_too_far; event reset_object (offsets and
   turn per episode).
 - Tasks: `balancer_balance.json` (torque on the wheels, 100 Hz, alive + speed / turn tracking + upright),
-  `arm_reach.json` (fixed-base arm, target_position for the profile's hand), `go2_cube.json` + `go2_cube_terms.py`
+  `arm_reach.json` (fixed-base arm, target_position for the profile's hand), `go2_cube.json`
   (walk to a cube and climb on it: approach, front feet up, feet on cube, body over cube, own steady_landing reward;
   success = 4 feet on top for 1 s; the cube grows 5 -> 30 cm by curriculum). Policies using objects or target
   points train but do not export for the engine yet (step 4).

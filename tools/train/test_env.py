@@ -11,7 +11,7 @@
 6. Robot profiles (profiles/): tasks for other robots built from their profiles' groups and parts: the H1 humanoid
    (legs + upper body), Electro's arm (fixed base: base readings, gripper group), the balancer (wheels driven by
    speed and by torque: it falls over when nothing balances it).
-7. Your own code, objects, success, curriculum, learning (tasks/go2_cube.json and its go2_cube_terms.py): the
+7. Your own code, objects, success, curriculum, learning (tasks/go2_cube.json, tasks/own_code_example.py): the
    code's blocks load (and its mistakes are reported with the file and line), a Go2 put on the cube succeeds after
    holding 1 s, the cube moves between robots, curriculum steps change the cube in every model copy and a command's
    ranges, the "learning" section becomes rsl_rl's settings.
@@ -246,7 +246,10 @@ def main():
     import tempfile
 
     cube_task = os.path.join(ROOT, "tasks", "go2_cube.json")
-    env = BrtEnv(cube_task, num_envs=8, seed=0, threads=2)
+    t = load_task(cube_task)  # (plus the example of own code: its reward next to the built-in ones)
+    t["code"] = ["own_code_example.py"]
+    t["rewards"]["own_landing"] = {"type": "steady_landing", "weight": 0.0}
+    env = BrtEnv(t, num_envs=8, seed=0, threads=2)
     check("steady_landing" in [r.type for r in env.reward_list], "own reward steady_landing loaded")
     env.reset()
     cube = env.object("cube")
@@ -269,6 +272,10 @@ def main():
         if k == 30:
             from mdp.rewards import on_object_share
             on = float(on_object_share(env, "feet", "cube").mean())
+            terms = {r.key: r for r in env.reward_list}
+            own, built = terms["own_landing"].call(env), terms["steady_landing"].call(env)
+            print(f"on the cube: own steady_landing {np.round(own[:3], 3)}, built-in steady_on_object {np.round(built[:3], 3)}")
+            check(np.allclose(own, built) and built.min() > 0.5, "built-in steady_on_object = the example's own block")
         first[np.isnan(first) & info["success"]] = (k + 1) * env.dt
     t_success = (float(np.min(first)), float(np.max(first))) if not np.isnan(first).any() else None
     print(f"Go2 put on the cube: feet on it {on:.2f}, the 8 robots succeeded between {t_success} s (hold 1 s)")
@@ -306,6 +313,7 @@ def main():
                 f.write(src)
             t = load_task(cube_task)
             t["code"] = ["bad.py"]
+            t["rewards"]["mine"] = {"type": "steady_landing", "weight": 1.0}
             t["_dir"] = tmp
             try:
                 BrtEnv(t, num_envs=2, seed=0, threads=1).close()

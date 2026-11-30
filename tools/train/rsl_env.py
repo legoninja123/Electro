@@ -38,6 +38,7 @@ class RslEnv(VecEnv):
     # ------------------------------------------------------------------ live link to the engine
     def attach_stream(self, stream: Stream, view: int, steps_per_iteration: int, robot: str):
         self.stream, self.view, self.steps_per_iteration = stream, min(view, self.num_envs), steps_per_iteration
+        self.weight_changes: dict[str, float] = {}  # reward weights changed while training (written to task.json)
         m = self.env.model
         types = {0: "free", 1: "ball", 2: "slide", 3: "hinge"}
         import mujoco
@@ -67,6 +68,13 @@ class RslEnv(VecEnv):
         s.poll()
         if s.stop_requested:
             raise TimeUp()
+        for key, w in s.weights:  # (weights are read every step: the change applies at once)
+            for r in self.env.reward_list:
+                if r.key == key:
+                    r.cfg["weight"] = w
+                    self.weight_changes[key] = w
+                    s.send(f"LOG weight {key} = {fmt(w)}")
+        s.weights.clear()
         for k in range(self.view):
             s.send(f"POSE {k} " + " ".join(fmt(v) for v in self.env.qpos[k]))
         self._calls += 1

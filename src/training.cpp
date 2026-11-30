@@ -141,6 +141,10 @@ int countTerms(const json& d, const char* section) {
 
 struct Training::Impl {
     json doc;  // the loaded task file (fields not edited here are kept)
+    json catalog, check;                     // tools/train/catalog.py's outputs
+    HANDLE catalogProc = nullptr, checkProc = nullptr;
+    std::string catalogFor;                  // the task file the catalogue was made for
+    double checkAt = 0.0;                    // when to run the next check (0: none scheduled)
     SOCKET listenSock = INVALID_SOCKET, client = INVALID_SOCKET;
     std::string rx;
     HANDLE proc = nullptr, clipProc = nullptr, tbProc = nullptr, exportProc = nullptr;
@@ -175,6 +179,8 @@ Training::~Training() {
 }
 
 // ------------------------------------------------------------------ tasks
+TaskSettings parseTask(const json& d, const std::string& fallbackName);
+
 void Training::scanTasks() {
     taskFiles.clear();
     std::error_code ec;
@@ -202,8 +208,22 @@ bool Training::loadTask(int index, std::string& err) {
         err = taskFiles[index] + ": " + e.what();
         return false;
     }
+    TaskSettings t = parseTask(d, fs::path(taskFiles[index]).stem().string());
+    impl_->doc = std::move(d);
+    task = std::move(t);
+    if (task.learningEnvs > 0) envs = task.learningEnvs;  // (the task's own robot count; the slider still changes it)
+    taskIndex = index;
+    taskDirty = false;
+    impl_->check = json();
+    if (impl_->catalogFor != taskPath()) impl_->catalog = json();  // (its own code may add blocks)
+    requestCheck();
+    return true;
+}
+
+TaskSettings parseTask(const json& dIn, const std::string& fallbackName) {
+    json d = dIn;  // (findTerm takes a mutable document)
     TaskSettings t;
-    t.name = d.value("name", fs::path(taskFiles[index]).stem().string());
+    t.name = d.value("name", fallbackName);
     t.description = d.value("description", "");
     t.robot = d.value("robot", "");
     if (d.contains("physics")) t.physicsDt = jf(d["physics"], "timestep", t.physicsDt);
@@ -284,12 +304,7 @@ bool Training::loadTask(int index, std::string& err) {
         jr(c, "push_interval_s", t.pushInterval);
         t.pushSpeed = jf(c, "push_speed", t.pushSpeed);
     }
-    impl_->doc = std::move(d);
-    task = std::move(t);
-    if (task.learningEnvs > 0) envs = task.learningEnvs;  // (the task's own robot count; the slider still changes it)
-    taskIndex = index;
-    taskDirty = false;
-    return true;
+    return t;
 }
 
 bool Training::saveTask(const std::string& fileName, std::string& err) {
@@ -297,43 +312,12 @@ bool Training::saveTask(const std::string& fileName, std::string& err) {
     const TaskSettings& t = task;
     std::string stem = fs::path(fileName).stem().string();
     d["name"] = stem;
-    d["physics"]["timestep"] = r6(t.physicsDt);
-    d["control"]["dt"] = r6(t.controlDt);
-    for (const auto& [k, w] : t.rewardWeights) d["rewards"][k]["weight"] = r6(w);
-    if (t.format >= 2) {  // (only the blocks the task has; random pushes can be switched on and off)
-        d["episode_s"] = r6(t.episodeS);
-        if (json* a = findTerm(d, "actions", "joint_position")) {
-            (*a)["kp"] = r6(t.kp);
-            (*a)["kd"] = r6(t.kd);
-            (*a)["scale"] = r6(t.actionScale);
-        }
-        if (json* c = findTerm(d, "commands", "base_velocity")) {
-            (*c)["lin_vel_x"] = {r6(t.velX[0]), r6(t.velX[1])};
-            (*c)["lin_vel_y"] = {r6(t.velY[0]), r6(t.velY[1])};
-            (*c)["ang_vel_z"] = {r6(t.yawRate[0]), r6(t.yawRate[1])};
-            (*c)["zero_prob"] = r6(t.zeroProb);
-            (*c)["resample_s"] = r6(t.resampleS);
-        }
-        if (json* c = findTerm(d, "terminations", "bad_orientation")) (*c)["max_deg"] = r6(t.maxTiltDeg);
-        if (json* c = findTerm(d, "terminations", "base_height_below")) (*c)["min_height"] = r6(t.minBaseHeight);
-        if (json* c = findTerm(d, "events", "friction")) (*c)["range"] = {r6(t.friction[0]), r6(t.friction[1])};
-        if (json* c = findTerm(d, "events", "add_mass")) (*c)["range"] = {r6(t.addedMass[0]), r6(t.addedMass[1])};
-        json* push = findTerm(d, "events", "push");
-        if (t.pushes) {
-            if (!push) {
-                push = &d["events"]["push"];
-                *push = json{{"type", "push"}};
-            }
-            (*push)["interval_s"] = {r6(t.pushInterval[0]), r6(t.pushInterval[1])};
-            (*push)["speed"] = r6(t.pushSpeed);
-        } else if (push) {
-            for (auto it = d["events"].begin(); it != d["events"].end(); ++it)
-                if (&it.value() == push) {
-                    d["events"].erase(it);
-                    break;
-                }
-        }
+    if (t.format >= 2) {
+        // The task editor changed the document itself: nothing to copy in.
     } else {  // format 1
+        d["physics"]["timestep"] = r6(t.physicsDt);
+        d["control"]["dt"] = r6(t.controlDt);
+        for (const auto& [k, w] : t.rewardWeights) d["rewards"][k]["weight"] = r6(w);
         d["control"]["kp"] = r6(t.kp);
         d["control"]["kd"] = r6(t.kd);
         d["control"]["action_scale"] = r6(t.actionScale);
@@ -368,6 +352,88 @@ bool Training::saveTask(const std::string& fileName, std::string& err) {
         if (taskFiles[i] == stem + ".json") taskIndex = i;
     taskDirty = false;
     return true;
+}
+
+// ------------------------------------------------------------------ task editor
+json& Training::doc() { return impl_->doc; }
+const json& Training::catalog() const { return impl_->catalog; }
+const json& Training::checkResult() const { return impl_->check; }
+bool Training::checkRunning() const { return impl_->checkProc != nullptr || impl_->checkAt > 0.0; }
+
+void Training::markEdited(bool check) {
+    taskDirty = true;
+    std::string name = task.name;
+    task = parseTask(impl_->doc, name);
+    task.name = name;
+    if (check) requestCheck(1.2);  // (a moment after the last change)
+}
+
+void Training::requestCheck(double delayS) { impl_->checkAt = now() + delayS; }
+
+bool Training::sendWeight(const std::string& key, float weight) {
+    if (impl_->client == INVALID_SOCKET) return false;
+    char line[160];
+    snprintf(line, sizeof(line), "WEIGHT %s %.6g\n", key.c_str(), weight);
+    impl_->send(line);
+    return true;
+}
+
+bool Training::newTask(const std::string& fileName, const std::string& robot, const std::string& templateFile, std::string& err) {
+    std::string stem = fs::path(fileName).stem().string();
+    if (stem.empty()) {
+        err = "give the task a name";
+        return false;
+    }
+    if (fs::exists(fs::path(root) / "tasks" / (stem + ".json"))) {
+        err = "tasks/" + stem + ".json already exists";
+        return false;
+    }
+    json d;
+    if (!templateFile.empty()) {
+        std::ifstream f(fs::path(root) / "tasks" / templateFile);
+        try {
+            d = json::parse(f);
+        } catch (const std::exception& e) {
+            err = templateFile + ": " + e.what();
+            return false;
+        }
+        if (d.value("format", 1) < 2) {
+            err = templateFile + " is an old-format task: start from another one";
+            return false;
+        }
+        d.erase("model");
+    } else {  // a blank task: the robot's motors driven as position servos, a few senses, a smoothness penalty
+        d = json::parse(R"({
+  "format": 2, "name": "", "description": "", "robot": "", "profile": "auto",
+  "control": {"dt": 0.02}, "episode_s": 10.0,
+  "actions": {"joints": {"type": "joint_position", "scale": 0.25}},
+  "commands": {},
+  "observations": {
+    "policy": {"base_ang_vel": {"scale": 0.25, "noise": 0.2}, "projected_gravity": {"noise": 0.05},
+               "joint_pos": {"noise": 0.01}, "joint_vel": {"scale": 0.05, "noise": 1.5}, "last_action": {}},
+    "critic": {}
+  },
+  "rewards": {"action_rate": {"type": "action_rate_l2", "weight": -0.01}},
+  "terminations": {},
+  "events": {"start_pose": {"type": "reset_joints_offset", "range": 0.1}}
+})");
+    }
+    d["name"] = stem;
+    d["robot"] = robot;
+    if (!templateFile.empty()) d["description"] = "Made from " + templateFile + ": " + d.value("description", std::string());
+    std::error_code ec;
+    fs::create_directories(fs::path(root) / "tasks", ec);
+    std::ofstream f(fs::path(root) / "tasks" / (stem + ".json"));
+    if (!f) {
+        err = "cannot write tasks/" + stem + ".json";
+        return false;
+    }
+    f << d.dump(2) << "\n";
+    f.close();
+    scanTasks();
+    for (int i = 0; i < (int)taskFiles.size(); i++)
+        if (taskFiles[i] == stem + ".json") return loadTask(i, err);
+    return false;
 }
 
 // ------------------------------------------------------------------ training run
@@ -460,7 +526,7 @@ void Training::shutdown(App* app) {
         I.send("STOP\n");
         if (WaitForSingleObject(I.proc, 15000) != WAIT_OBJECT_0) TerminateProcess(I.proc, 1);
     }
-    for (HANDLE* h : {&I.proc, &I.clipProc, &I.tbProc, &I.exportProc}) {
+    for (HANDLE* h : {&I.proc, &I.clipProc, &I.tbProc, &I.exportProc, &I.catalogProc, &I.checkProc}) {
         if (*h) {
             if (h != &I.proc && !exited(*h)) TerminateProcess(*h, 0);
             CloseHandle(*h);
@@ -547,6 +613,51 @@ void Training::update(App& app) {
             }
             logTail_ = std::move(lines);
         }
+    }
+    // ---- task editor: the building-block catalogue (once per task) and checks of the edited task
+    fs::path py = paths::python();
+    bool havePy = !py.empty() && fs::exists(py);
+    if (I.catalogProc && exited(I.catalogProc)) {
+        CloseHandle(I.catalogProc);
+        I.catalogProc = nullptr;
+        std::ifstream f(fs::path(root) / "runs" / "_catalog.json");
+        try {
+            I.catalog = json::parse(f);
+        } catch (const std::exception&) {
+            I.catalog = json::object();  // (an empty catalogue: the editor still shows the task's settings)
+        }
+    }
+    if (havePy && !I.catalogProc && taskIndex >= 0 && I.catalog.is_null()) {
+        std::string err;
+        I.catalogFor = taskPath();
+        std::error_code ec;
+        fs::create_directories(fs::path(root) / "runs", ec);
+        I.catalogProc = launch(quote(py.string()) + " -I tools\\train\\catalog.py --task " + quote(I.catalogFor) +
+                                   " --out " + quote((fs::path(root) / "runs" / "_catalog.json").string()),
+                               root, (fs::path(root) / "runs" / "_catalog.log").string(), err);
+        if (!I.catalogProc) I.catalog = json::object();
+    }
+    if (I.checkProc && exited(I.checkProc)) {
+        CloseHandle(I.checkProc);
+        I.checkProc = nullptr;
+        std::ifstream f(fs::path(root) / "runs" / "_check.json");
+        try {
+            I.check = json::parse(f);
+        } catch (const std::exception&) {
+            I.check = json{{"ok", false}, {"error", "the check did not finish (runs/_check.log)"}};
+        }
+    }
+    if (havePy && I.checkAt > 0.0 && t >= I.checkAt && !I.checkProc && taskIndex >= 0) {
+        I.checkAt = 0.0;
+        fs::path tmp = fs::path(root) / "tasks" / ".editor_check.tmp";  // (next to the task: its code files resolve)
+        std::ofstream f(tmp);
+        f << I.doc.dump(2);
+        f.close();
+        std::string err;
+        I.checkProc = launch(quote(py.string()) + " -I tools\\train\\catalog.py --check " + quote(tmp.string()) + " --out " +
+                                 quote((fs::path(root) / "runs" / "_check.json").string()),
+                             root, (fs::path(root) / "runs" / "_check.log").string(), err);
+        if (!I.checkProc) I.check = json{{"ok", false}, {"error", err}};
     }
     // ---- clip rendering, TensorBoard
     if (I.clipProc && exited(I.clipProc)) {

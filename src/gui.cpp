@@ -21,6 +21,7 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
 #include <glm/gtc/quaternion.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -559,7 +560,8 @@ constexpr uint32_t Play = 0xe3d0, Pause = 0xe39e, Step = 0xe5a6 /*skip-forward*/
 constexpr uint32_t Magnet = 0xe680, Eye = 0xe220, EyeSlash = 0xe224, PopOut = 0xe5de /*arrow-square-out*/,
                    Outliner = 0xe67c /*tree-structure*/, Undo = 0xe038 /*arrow-counter-clockwise*/,
                    Search = 0xe30c /*magnifying-glass*/, WorldTab = 0xe28c /*globe-hemisphere-west*/,
-                   RigidBody = 0xe724 /*basketball*/, Folder = 0xe24a /*folder*/;
+                   RigidBody = 0xe724 /*basketball*/, Folder = 0xe24a /*folder*/, Check = 0xe184 /*check-circle*/,
+                   Warning = 0xe4e0 /*warning*/;
 }  // namespace ic
 
 // Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
@@ -2705,6 +2707,8 @@ void hardwarePage(App& app) {
                "simulating, its position motor does.");
 }
 
+#include "gui_task_editor.inc"
+
 void trainingPage(App& app) {
     train::Training& tr = app.training;
     static bool scanned = false;
@@ -2736,15 +2740,69 @@ void trainingPage(App& app) {
         snprintf(saveName, sizeof(saveName), "%s", tr.task.name.c_str());
     }
     ImGui::EndDisabled();
-    if (!t.description.empty()) ImGui::TextWrapped("%s", t.description.c_str());
+    {  // a new task: blank or a copy of another, for a robot of the scene or a robot file
+        static char newName[64] = "";
+        static int robotPick = 0, fromPick = 0;
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button("+  New task", ImVec2(-FLT_MIN, 0))) {
+            ImGui::OpenPopup("newtask");
+            snprintf(newName, sizeof(newName), "my_task");
+        }
+        ImGui::EndDisabled();
+        helpMarker("Make a task for any robot: start blank or from a copy of another task, then shape its behaviour below.");
+        if (ImGui::BeginPopup("newtask")) {
+            std::vector<std::string> robots;  // robot files: the scene's, the tasks', the project's robots folder
+            auto addRobot = [&](std::string r) {
+                std::error_code ec;
+                std::filesystem::path rel = std::filesystem::relative(r, tr.root, ec);
+                if (!ec && !rel.empty() && rel.string().rfind("..", 0) != 0) r = rel.string();
+                std::replace(r.begin(), r.end(), '\\', '/');
+                if (!r.empty() && std::find(robots.begin(), robots.end(), r) == robots.end()) robots.push_back(r);
+            };
+            for (const RobotDesc& r : app.physics.robots())
+                if (!r.transient && !r.path.empty()) addRobot(r.path);
+            if (!t.robot.empty()) addRobot(t.robot);
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(tr.root) / "robots", ec))
+                if (e.path().extension() == ".xml" || e.path().extension() == ".urdf") addRobot(e.path().string());
+            std::vector<const char*> rn, fn{"Blank"};
+            for (const std::string& r : robots) rn.push_back(r.c_str());
+            for (const std::string& f : tr.taskFiles) fn.push_back(f.c_str());
+            robotPick = std::clamp(robotPick, 0, std::max(0, (int)rn.size() - 1));
+            fromPick = std::clamp(fromPick, 0, (int)fn.size() - 1);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+            ImGui::InputText("Name", newName, sizeof(newName));
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+            if (!rn.empty()) ImGui::Combo("Robot", &robotPick, rn.data(), (int)rn.size());
+            else ImGui::TextDisabled("No robot: add one to the scene first.");
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+            ImGui::Combo("Start from", &fromPick, fn.data(), (int)fn.size());
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Blank: the robot's motors as position servos, its basic senses and a smoothness penalty.\n"
+                                  "A task: a copy of its rewards, goals and settings for this robot (parts and groups the "
+                                  "robot does not have show as errors to fix).");
+            ImGui::BeginDisabled(rn.empty() || !newName[0]);
+            if (ImGui::Button("Create", ImVec2(ImGui::GetFontSize() * 8, 0))) {
+                std::string err;
+                if (tr.newTask(std::string(newName) + ".json", robots[robotPick], fromPick ? tr.taskFiles[fromPick - 1] : "", err)) {
+                    snprintf(saveName, sizeof(saveName), "%s", tr.task.name.c_str());
+                    message = "Made tasks/" + std::string(newName) + ".json";
+                    ImGui::CloseCurrentPopup();
+                } else
+                    message = err;
+            }
+            ImGui::EndDisabled();
+            ImGui::EndPopup();
+        }
+    }
+    if (!t.description.empty() && t.format < 2) ImGui::TextWrapped("%s", t.description.c_str());
     ImGui::TextDisabled("Robot: %s", t.robot.c_str());
     if (!t.blocks.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         ImGui::TextWrapped("Building blocks: %s", t.blocks.c_str());
         ImGui::PopStyleColor();
         helpMarker("The task is made of building blocks (observations, actions, commands, rewards, end conditions, "
-                   "randomization events), listed in its file under tasks\\. The settings below edit the common ones; "
-                   "the file holds them all.");
+                   "randomization events), all editable below in Task settings.");
     }
 
     // ---- run
@@ -2826,8 +2884,12 @@ void trainingPage(App& app) {
 
     // ---- task settings (collapsible; locked while training)
     sectionLabel(tr.taskDirty ? "Task settings (changed)" : "Task settings");
-    ImGui::BeginDisabled(busy);
     bool ch = false;
+    if (t.format >= 2) {
+        taskEditor(app, busy);
+        ImGui::BeginDisabled(busy);
+    } else {
+    ImGui::BeginDisabled(busy);
     if (t.hasVelocity && subHeader("Commands")) {
         helpMarker("What the robot is asked to do. Every few seconds each robot gets a new random target speed from these "
                    "ranges; it learns to follow any of them.");
@@ -2874,6 +2936,7 @@ void trainingPage(App& app) {
             ch |= ui::DragFloat("Push strength", &t.pushSpeed, 0.01f, 0.0f, 3.0f, "%.2f m/s");
         }
     }
+    }  // (format 1)
     if (ch) tr.taskDirty = true;
     if (saveName[0] == 0) snprintf(saveName, sizeof(saveName), "%s", t.name.c_str());
     ImGui::BeginDisabled(!tr.taskDirty);

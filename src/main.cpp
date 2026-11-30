@@ -1,5 +1,6 @@
 #include "app.h"
 #ifdef _WIN32
+#include <nlohmann/json.hpp>
 #include <windows.h>  // (GetStdHandle / AttachConsole)
 #endif
 #include "policy.h"
@@ -540,6 +541,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--policy") o.policy = next();
         else if (a == "--drive-run") o.driveRun = next();
         else if (a == "--tools-test") o.toolsTest = true;
+        else if (a == "--editor-test") o.editorTest = next();
         else if (a == "--hw-test") o.hwTest = true;
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
@@ -744,11 +746,17 @@ int main(int argc, char** argv) {
                     trainStarted = true;
                     std::string e;
                     app.training.scanTasks();
-                    if (!app.training.loadTask(0, e)) printf("TRAIN load failed: %s%c", e.c_str(), 10);
-                    // Round trip: save the task under a new name (with an edit), reload it, and train from that file.
+                    int walk = 0;  // (go2_walk: a task with pushes)
+                    for (int i = 0; i < (int)app.training.taskFiles.size(); i++)
+                        if (app.training.taskFiles[i] == "go2_walk.json") walk = i;
+                    if (!app.training.loadTask(walk, e)) printf("TRAIN load failed: %s%c", e.c_str(), 10);
+                    // Round trip: save the task under a new name (with an edit made as the task editor makes it: in
+                    // the document), reload it, and train from that file.
                     float kp = app.training.task.kp;
                     size_t nw = app.training.task.rewardWeights.size();
-                    app.training.task.kp = kp + 1.0f;
+                    for (auto& [k, a] : app.training.doc()["actions"].items())
+                        if (a.value("type", k) == "joint_position") a["kp"] = kp + 1.0f;
+                    app.training.markEdited(false);
                     if (!app.training.saveTask("_roundtrip_test.json", e)) printf("TRAIN save failed: %s%c", e.c_str(), 10);
                     int idx = -1;
                     for (int i = 0; i < (int)app.training.taskFiles.size(); i++)
@@ -757,14 +765,18 @@ int main(int argc, char** argv) {
                     printf("TRAIN task roundtrip: kp %.2f -> %.2f, reward terms %zu -> %zu, name %s, format %d (%s)%c", kp,
                            app.training.task.kp, nw, app.training.task.rewardWeights.size(), app.training.task.name.c_str(),
                            app.training.task.format, app.training.task.blocks.c_str(), 10);
-                    {  // random pushes off and on again (format 2: the push event is removed / added back)
+                    {  // random pushes off and on again (the editor removes the push event / adds it back)
                         train::TaskSettings& t = app.training.task;
                         float every = t.pushInterval[1];
-                        t.pushes = false;
+                        auto& ev = app.training.doc()["events"];
+                        nlohmann::ordered_json push = ev["push"];
+                        ev.erase("push");
+                        app.training.markEdited(false);
                         app.training.saveTask("_roundtrip_test.json", e);
                         app.training.loadTask(idx, e);
                         bool off = !app.training.task.pushes;
-                        app.training.task.pushes = true;
+                        app.training.doc()["events"]["push"] = push;
+                        app.training.markEdited(false);
                         app.training.saveTask("_roundtrip_test.json", e);
                         app.training.loadTask(idx, e);
                         printf("TRAIN pushes off %s, on again %s (every up to %.1f s)%c", off ? "ok" : "FAILED",
@@ -786,6 +798,72 @@ int main(int argc, char** argv) {
                     printf("TRAIN failed: %s%c", app.training.statusText().c_str(), 10);
                     for (const std::string& l : app.training.logTail()) printf("  %s%c", l.c_str(), 10);
                     app.renderer.requestCapture(app.opt.capture);
+                }
+            }
+            // --editor-test <task file>: the Training tab's task editor without the mouse: a new blank task (checked),
+            // then the given task: the catalogue, a check, a weight changed and a reward added (checked), a reward with
+            // a mistake (the check names it), then a capture of the Training tab (BRT_PAGE=10, BRT_EDITOR_OPEN).
+            if (!app.opt.editorTest.empty()) {
+                static int stage = 0;
+                static double t0 = 0.0;
+                train::Training& tr = app.training;
+                auto checked = [&]() { return !tr.checkRunning() && tr.checkResult().is_object(); };
+                auto report = [&](const char* what) {
+                    const auto& r = tr.checkResult();
+                    printf("EDITOR %s: ok=%d %s (%.1f s)%c", what, (int)r.value("ok", false),
+                           r.value("ok", false) ? r["sizes"].dump().c_str() : r.value("error", std::string("?")).c_str(), glfwGetTime() - t0, 10);
+                    fflush(stdout);
+                };
+                std::string e;
+                auto load = [&](const std::string& f) {
+                    tr.scanTasks();
+                    for (int i = 0; i < (int)tr.taskFiles.size(); i++)
+                        if (tr.taskFiles[i] == f && !tr.loadTask(i, e)) printf("EDITOR load %s failed: %s%c", f.c_str(), e.c_str(), 10);
+                    t0 = glfwGetTime();
+                };
+                if (stage == 0) {
+                    if (!tr.newTask("_editor_test.json", "robots/electro_balancer.xml", "", e)) printf("EDITOR new task failed: %s%c", e.c_str(), 10);
+                    t0 = glfwGetTime();
+                    stage = 1;
+                } else if (stage == 1 && checked()) {
+                    report("new blank task (balancer)");
+                    std::error_code ec;
+                    std::filesystem::remove(std::filesystem::path(tr.root) / "tasks" / "_editor_test.json", ec);
+                    load(app.opt.editorTest);
+                    stage = 2;
+                } else if (stage == 2 && checked() && tr.catalog().is_object()) {
+                    const auto& c = tr.catalog();
+                    int n = 0;
+                    for (auto& [k, v] : c["kinds"].items()) n += (int)v.size();
+                    printf("EDITOR catalogue: %d blocks, %d own; names %s%c", n, (int)c["custom"].size(),
+                           tr.checkResult().contains("names") ? tr.checkResult()["names"]["parts"].dump().c_str() : "-", 10);
+                    report("loaded");
+                    auto& d = tr.doc();
+                    auto& rw = d["rewards"];
+                    std::string first = rw.begin().key();
+                    float w = rw[first]["weight"].get<float>();
+                    rw[first]["weight"] = w * 2.0f;
+                    rw["stay_alive"] = {{"type", "alive"}, {"weight", 0.5}};
+                    tr.markEdited();
+                    tr.requestCheck();
+                    printf("EDITOR edit: %s weight %.3g -> %.3g, added stay_alive; dirty=%d%c", first.c_str(), w,
+                           rw[first]["weight"].get<float>(), (int)tr.taskDirty, 10);
+                    t0 = glfwGetTime();
+                    stage = 3;
+                } else if (stage == 3 && checked()) {
+                    report("after the edit");
+                    tr.doc()["rewards"]["bad"] = {{"type", "on_object"}, {"part", "nope"}, {"object", "cube"}, {"weight", 1.0}};
+                    tr.markEdited();
+                    tr.requestCheck();
+                    t0 = glfwGetTime();
+                    stage = 4;
+                } else if (stage == 4 && checked()) {
+                    report("a reward with a mistake");
+                    stage = 5;
+                    t0 = glfwGetTime();
+                } else if (stage == 5 && glfwGetTime() - t0 > 1.0) {
+                    stage = 6;
+                    if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
                 }
             }
             // --tools-test: the Training tab's Render clip (newest run with a policy) and TensorBoard, as the buttons do

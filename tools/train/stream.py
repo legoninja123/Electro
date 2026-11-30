@@ -10,6 +10,7 @@ Trainer -> engine:
     DONE <checkpoint path>
 Engine -> trainer:
     STOP                                            (save and stop)
+    WEIGHT <reward key> <value>                     (a reward's weight from now on: tuning while it trains)
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ class Stream:
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(2.0)
         self.stop_requested = False
+        self.weights: list[tuple[str, float]] = []  # received, not applied yet
         self.alive = True
         self._rx = b""
 
@@ -51,8 +53,14 @@ class Stream:
             return
         while b"\n" in self._rx:
             line, self._rx = self._rx.split(b"\n", 1)
-            if line.strip() == b"STOP":
+            parts = line.decode("utf-8", "replace").split()
+            if parts == ["STOP"]:
                 self.stop_requested = True
+            elif len(parts) == 3 and parts[0] == "WEIGHT":
+                try:
+                    self.weights.append((parts[1], float(parts[2])))
+                except ValueError:
+                    pass
 
     def close(self):
         try:

@@ -184,3 +184,26 @@ def on_object_share(env, part, object, tolerance=0.01):
 def on_object(env, part, object, tolerance=0.01):
     """Share (0-1) of a part's shapes (e.g. the feet) standing on top of an object."""
     return on_object_share(env, part, object, tolerance)
+
+
+@register("reward")
+def above_object(env, part, object, margin=0.02, shapes=None):
+    """Share (0-1) of a part's shapes held above an object's top (e.g. the front feet lifted over a step: the first
+    move of climbing).
+
+    margin   how far above the top (m)
+    shapes   which of the part's shapes count, by their place in the part (e.g. [0, 1]: the first two, a Go2's
+             front feet); empty: all"""
+    geoms = env.part(part)
+    if shapes:
+        geoms = geoms[list(shapes)]
+    z = env.geom_pos(geoms)[:, :, 2]
+    return np.mean(z > env.object_top(object)[:, None] + margin, axis=1)
+
+
+@register("reward")
+def steady_on_object(env, part, object, sigma=1.0):
+    """While a part stands on an object: 1 when the body is calm (not spinning), less when it wobbles (a steady
+    landing). Share of the part on the object x exp(-|base angular velocity|^2 / sigma)."""
+    on = (env.contacts(part, object) > 0).mean(axis=1)
+    return on * np.exp(-np.sum(env.base_ang_vel() ** 2, axis=1) / sigma)

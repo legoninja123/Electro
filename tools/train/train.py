@@ -136,6 +136,13 @@ def main():
     if env.env.curriculum.terms:  # (the level reached: evaluate.py and later runs start from it)
         with open(os.path.join(log_dir, "curriculum.json"), "w", encoding="utf-8") as f:
             json.dump(env.env.curriculum.values(), f, indent=2)
+    changed = getattr(env, "weight_changes", {})
+    if changed:  # (weights tuned from the engine while it trained: the run's task.json gets the last ones)
+        for k, w in changed.items():
+            saved["rewards"][k]["weight"] = w
+        with open(os.path.join(log_dir, "task.json"), "w", encoding="utf-8") as f:
+            json.dump(saved, f, indent=2)
+        print("reward weights changed while training:", changed)
     done_its = runner.current_learning_iteration + 1
     path = os.path.join(log_dir, f"model_{runner.current_learning_iteration}.pt")
     runner.save(path)
