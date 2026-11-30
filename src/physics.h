@@ -212,6 +212,30 @@ struct RobotInfo {
     std::vector<RobotActuator> actuators;
     std::vector<RobotSensor> sensors;
 };
+// What a robot is, for training (profiles/*.json, read by tools/train/robot_profile.py): its base, its actuated
+// joints in groups with how they are best driven, named parts (groups of collision shapes) and its default pose.
+// PhysicsWorld::guessProfile makes one from the robot file; the Robot tab edits it; robot_profile.h saves it.
+// Shapes: "<geom name>", or "<body>#<k>" for the k-th collision shape of a body (geoms without a name).
+struct RobotProfile {
+    bool floating = true;                 // moves freely (free joint on the base) or fixed to the world
+    std::string baseBody;
+    std::string keyframe;                 // default pose: a keyframe of the file ("": the joint values below)
+    std::vector<std::pair<std::string, float>> poseJoints;
+    struct Group {
+        std::string name, control = "position";  // position, velocity, torque, gripper
+        std::vector<std::string> joints;
+    };
+    struct Part {
+        std::string name;
+        std::vector<std::string> bodies, geoms, exclude;
+        std::string bodiesPattern, geomsPattern;  // (hand-written regular expressions, kept as they are)
+    };
+    std::vector<Group> groups;
+    std::vector<Part> parts;
+    // From the file (not saved): what the editor offers.
+    std::vector<std::string> keyframes, bodies, actuatedJoints;
+};
+
 namespace policy { struct Policy; }
 // What a policy-driven robot saw and did at its last control step (debugging, Python/C++ parity tests).
 struct PolicyProbe {
@@ -255,6 +279,7 @@ struct RayHit {
     uint32_t objectId = 0;   // 0 = ground / nothing we own
     uint32_t robotId = 0;    // a robot part
     int body = -1;           // MuJoCo body that was hit
+    int geom = -1;           // and geom
     bool ground = false;
     bool scene = false;      // static scene geometry
     float distance = 0.0f;
@@ -401,6 +426,19 @@ public:
     // The robot file as Electro simulates it (its fixes, servos and collision pieces; Electro's floor, time step,
     // solver and contact settings) written as MJCF for the trainer: the same physics in both.
     bool exportRobotModel(const std::string& robotPath, const std::string& outPath, std::string& err) const;
+    // ---- training profiles (RobotProfile)
+    // A profile guessed from the robot file (loaded and compiled on its own, at its default pose): base, joint groups
+    // (wheels, gripper, legs: the branches reaching the ground, arm / upper body), feet (each leg's lowest shapes),
+    // hand, default pose.
+    bool guessProfile(const std::string& robotPath, RobotProfile& out, std::string& err) const;
+    // A robot's collision shape in profile terms: "<geom name>" or "<body>#<k>" ("" if not a robot's collision shape)
+    // and its body's name.
+    std::string shapeRef(int geom, std::string* body = nullptr) const;
+    // The geoms of a robot (in the current model) that a profile part names (its bodies' and its shapes').
+    void profileShapes(uint32_t robotId, const RobotProfile::Part& part, std::vector<int>& geoms) const;
+    // The collision shape under a ray on a robot: the hit shape, or when the ray hits a visual part, the collision
+    // shape of that body nearest to the hit point. -1: none.
+    int pickShape(const glm::vec3& origin, const glm::vec3& dir, uint32_t robotId);
     // Collision shapes (debug view): the geoms that collide (not the ground plane or the walker), and one geom's
     // outline as line segments (pairs of points) in its own frame (place it with geomPose). Meshes: the convex hull
     // MuJoCo collides with, only its sharp edges.

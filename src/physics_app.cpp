@@ -1061,6 +1061,14 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     if (!w.simulating() && haveRay && a.showUi && !g.active &&
         tgizmo::input(a, mx, my, ro, rd, pressed, lmb, rmb, ctrl, uiMouse))
         return consumedScroll;
+    if (pressed && haveRay && !uiMouse && a.profilePick.active && !w.simulating() && !(a.emulate3Button && alt)) {
+        int geom = w.pickShape(ro, rd, a.profilePick.robot);  // (training profile: a click picks a shape)
+        if (geom >= 0) {
+            a.profilePick.geom = geom;
+            a.profilePick.wholeBody = shift;
+            return consumedScroll;
+        }
+    }
     if (pressed && haveRay && !uiMouse && !(a.emulate3Button && alt)) {
         RayHit h;
         bool hit = w.raycast(ro, rd, 5000.0f, h);

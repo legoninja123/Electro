@@ -3,6 +3,7 @@
   "name": "go2_walk",
   "description": "Unitree Go2 follows commanded forward / sideways / turning speeds on flat ground.",
   "robot": "third_party/menagerie/unitree_go2/scene.xml",
+  "profile": "auto",
   "keyframe": "home",
 
   "physics": {
@@ -17,17 +18,15 @@
   "episode_s": 20.0,
 
   "parts": {
-    "comment": "Named groups of collision shapes the terms below use. geoms / bodies: regular expressions searched in shape / body names; root: the base body's shapes; exclude: minus other parts' shapes.",
+    "comment": "Named groups of collision shapes the terms below use. The robot profile (profiles/, found by the robot's file: \"profile\": \"auto\") gives base, feet and legs; parts here add to them or replace them. geoms / bodies: names, or regular expressions searched in shape / body names; exclude: minus other parts' shapes.",
     "ground": {"geoms": "^floor$"},
-    "feet": {"geoms": "^(FL|FR|RL|RR)$|(?i:foot)"},
-    "base": {"root": true, "exclude": ["feet"]},
-    "legs": {"bodies": "thigh|calf", "exclude": ["feet", "base"]}
+    "legs": {"bodies": "thigh|calf", "exclude": ["feet", "base"], "comment": "Thighs and shins only (the profile's legs include the hips)."}
   },
 
   "actions": {
-    "joints": {
-      "type": "joint_position", "joints": ".*", "scale": 0.25, "clip": 10.0, "kp": 35.0, "kd": 0.5,
-      "comment": "Joint-angle offsets (rad / scale) around the keyframe pose for every motor. The motors become PD servos (kp, kd) limited to the file's torque range, run by MuJoCo at every physics step."
+    "legs": {
+      "type": "joint_position", "group": "legs", "scale": 0.25, "clip": 10.0, "kp": 35.0, "kd": 0.5,
+      "comment": "Joint-angle offsets (rad / scale) around the keyframe pose for the profile's leg joints. The motors become PD servos (kp, kd) limited to the file's torque range, run by MuJoCo at every physics step."
     }
   },
 

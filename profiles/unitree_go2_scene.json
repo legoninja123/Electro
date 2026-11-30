@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "robot": "third_party/menagerie/unitree_go2/scene.xml",
+  "base": {
+    "body": "base",
+    "floating": true
+  },
+  "default_pose": {
+    "keyframe": "home"
+  },
+  "groups": {
+    "legs": {
+      "control": "position",
+      "joints": [
+        "FL_hip_joint",
+        "FL_thigh_joint",
+        "FL_calf_joint",
+        "FR_hip_joint",
+        "FR_thigh_joint",
+        "FR_calf_joint",
+        "RL_hip_joint",
+        "RL_thigh_joint",
+        "RL_calf_joint",
+        "RR_hip_joint",
+        "RR_thigh_joint",
+        "RR_calf_joint"
+      ]
+    }
+  },
+  "parts": {
+    "base": {
+      "bodies": [
+        "base"
+      ]
+    },
+    "feet": {
+      "geoms": [
+        "FL",
+        "FR",
+        "RL",
+        "RR"
+      ]
+    },
+    "legs": {
+      "bodies": [
+        "FL_hip",
+        "FL_thigh",
+        "FL_calf",
+        "FR_hip",
+        "FR_thigh",
+        "FR_calf",
+        "RL_hip",
+        "RL_thigh",
+        "RL_calf",
+        "RR_hip",
+        "RR_thigh",
+        "RR_calf"
+      ],
+      "exclude": [
+        "feet"
+      ]
+    }
+  }
+}

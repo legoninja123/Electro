@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "robot": "robots/electro_arm.xml",
+  "base": {
+    "body": "base",
+    "floating": false
+  },
+  "default_pose": {
+    "keyframe": "home"
+  },
+  "groups": {
+    "arm": {
+      "control": "position",
+      "joints": [
+        "base_yaw",
+        "shoulder",
+        "elbow",
+        "wrist_pitch"
+      ]
+    },
+    "gripper": {
+      "control": "gripper",
+      "joints": [
+        "finger_left_joint",
+        "finger_right_joint"
+      ]
+    }
+  },
+  "parts": {
+    "base": {
+      "bodies": [
+        "base"
+      ]
+    },
+    "fingers": {
+      "bodies": [
+        "finger_left",
+        "finger_right"
+      ]
+    },
+    "hand": {
+      "bodies": [
+        "wrist"
+      ]
+    }
+  }
+}

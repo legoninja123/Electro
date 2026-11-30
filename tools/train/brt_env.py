@@ -30,6 +30,7 @@ import numpy as np
 
 from mdp import Term, TaskError, lookup, section, settings
 from mdp.parts import resolve as resolve_parts
+from robot_profile import ProfileError, profile_for_task
 from task_format import load_task, upgrade
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -44,7 +45,7 @@ def quat_rotate_inverse(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     return v + w * t + np.cross(u, t)
 
 
-def build_model(task: dict) -> tuple[mujoco.MjModel, dict]:
+def build_model(task: dict, groups: dict | None = None) -> tuple[mujoco.MjModel, dict]:
     """The training model: visual-only geoms removed, the action terms' motors turned into their servos."""
     # "model": the robot as Electro simulates it (its floor, time step and solver; written by the engine). Else the
     # robot file with the task's own physics settings.
@@ -61,7 +62,7 @@ def build_model(task: dict) -> tuple[mujoco.MjModel, dict]:
     for key, cfg in section(task, "actions"):
         cls = lookup("action", cfg.get("type", key), f"action '{key}'")
         try:
-            cls.edit_spec(spec, src, **settings(cfg))
+            cls.edit_spec(spec, src, groups or {}, **settings(cfg))
         except TaskError as e:
             raise TaskError(f"action '{key}': {e}") from None
     m = spec.compile()
@@ -82,7 +83,13 @@ class BrtEnv:
         t = self.task
         self.num_envs = n = num_envs
         self.rng = np.random.default_rng(seed)
-        self.model, self.model_info = build_model(t)
+        try:
+            self.profile = profile_for_task(t)
+        except ProfileError as e:
+            raise TaskError(str(e)) from None
+        prof = self.profile or {}
+        self.groups = prof.get("groups", {})
+        self.model, self.model_info = build_model(t, self.groups)
         m = self.model
 
         # ---- timing
@@ -91,27 +98,52 @@ class BrtEnv:
         self.dt = self.decimation * m.opt.timestep
         self.max_episode_length = int(round(float(t["episode_s"]) / self.dt))
 
-        # ---- the robot: its base (free joint), actuated joints and default pose
-        key = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, t.get("keyframe", "home"))
+        # ---- the robot: its base, actuated joints and default pose (the task's keyframe, else the profile's pose,
+        # else the keyframe "home", else the file's zero pose)
+        pose = prof.get("default_pose", {})
+        key_name = t["keyframe"] if "keyframe" in t else pose.get("keyframe", "home" if "joints" not in pose else None)
+        key = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, key_name) if key_name else -1
+        if "keyframe" in t and key < 0 and t["keyframe"] != "home":
+            raise TaskError(f"the robot file has no keyframe '{t['keyframe']}'")
         self.key = key
         self.default_qpos = m.key_qpos[key].copy() if key >= 0 else m.qpos0.copy()
-        free = np.nonzero(m.jnt_type == mujoco.mjtJoint.mjJNT_FREE)[0]
-        if not len(free):
-            raise TaskError("the robot has no free joint: only free-moving robots can be trained so far")
-        self.base_body = int(m.jnt_bodyid[free[0]])
-        self.base_qadr, self.base_dadr = int(m.jnt_qposadr[free[0]]), int(m.jnt_dofadr[free[0]])
+        if key < 0:
+            for jn, v in pose.get("joints", {}).items():
+                j = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, jn)
+                if j < 0:
+                    raise TaskError(f"robot profile: default pose names unknown joint '{jn}'")
+                self.default_qpos[m.jnt_qposadr[j]] = float(v)
+        free = [j for j in range(m.njnt) if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE]
+        base = prof.get("base", {})
+        if base.get("body"):
+            b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, base["body"])
+            if b < 0:
+                raise TaskError(f"robot profile: no base body '{base['body']}'")
+            free = [j for j in free if m.jnt_bodyid[j] == b]
+            self.base_body = b
+        else:
+            self.base_body = int(m.jnt_bodyid[free[0]]) if free else 1
+        self.floating = bool(free)
+        if self.profile and bool(base.get("floating")) != self.floating:
+            raise TaskError(f"robot profile says the base is {'floating' if base.get('floating') else 'fixed'}, "
+                            f"but in the model it is {'floating' if self.floating else 'fixed'}")
+        # (free base: its position / orientation / velocity from its free joint; fixed: from the body's frame)
+        self.base_qadr = int(m.jnt_qposadr[free[0]]) if free else None
+        self.base_dadr = int(m.jnt_dofadr[free[0]]) if free else None
         jnt = m.actuator_trnid[:, 0]
         self.act_qadr = m.jnt_qposadr[jnt].copy()
         self.act_dadr = m.jnt_dofadr[jnt].copy()
         self.default_joint = self.default_qpos[self.act_qadr].copy()
         self.joint_lo, self.joint_hi = m.jnt_range[jnt, 0].copy(), m.jnt_range[jnt, 1].copy()
-        self.parts = resolve_parts(m, t.get("parts", {}), self.base_body)
+        self.parts = resolve_parts(m, {**prof.get("parts", {}), **t.get("parts", {})}, self.base_body)
         self._contact_queries: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
         self._contacts: dict[tuple[str, str], np.ndarray] = {}
 
         # ---- state buffers (filled from the simulation by _gather)
         self.qpos = np.zeros((n, m.nq))
         self.qvel = np.zeros((n, m.nv))
+        self.base_xpos = np.zeros((n, 3))
+        self.base_xquat = np.tile([1.0, 0.0, 0.0, 0.0], (n, 1))
         self.torque = np.zeros((n, m.nu))
         self.last_joint_vel = np.zeros((n, m.nu))
         self.episode_length = np.zeros(n, dtype=np.int64)
@@ -179,18 +211,32 @@ class BrtEnv:
 
     # ------------------------------------------------------------------ what terms read
     def base_quat(self) -> np.ndarray:
+        if self.base_qadr is None:
+            return self.base_xquat
         return self.qpos[:, self.base_qadr + 3:self.base_qadr + 7]
 
     def base_height(self) -> np.ndarray:
+        if self.base_qadr is None:
+            return self.base_xpos[:, 2]
         return self.qpos[:, self.base_qadr + 2]
 
     def base_lin_vel(self) -> np.ndarray:
-        """In the base frame."""
+        """In the base frame (a fixed base: zero)."""
+        if self.base_dadr is None:
+            return np.zeros((self.num_envs, 3))
         return quat_rotate_inverse(self.base_quat(), self.qvel[:, self.base_dadr:self.base_dadr + 3])
 
     def base_ang_vel(self) -> np.ndarray:
-        """In the base frame (a free joint's angular velocity already is)."""
+        """In the base frame (a free joint's angular velocity already is; a fixed base: zero)."""
+        if self.base_dadr is None:
+            return np.zeros((self.num_envs, 3))
         return self.qvel[:, self.base_dadr + 3:self.base_dadr + 6]
+
+    def free_base_dofs(self) -> int:
+        """The base's first velocity index (for events that push it): only for a free-moving base."""
+        if self.base_dadr is None:
+            raise TaskError("this needs a free-moving base (the robot profile's base is fixed)")
+        return self.base_dadr
 
     def projected_gravity(self) -> np.ndarray:
         return quat_rotate_inverse(self.base_quat(), np.tile(_DOWN, (self.num_envs, 1)))
@@ -366,6 +412,9 @@ class BrtEnv:
             self.qpos[i] = d.qpos
             self.qvel[i] = d.qvel
             self.torque[i] = d.actuator_force
+            if self.base_qadr is None:
+                self.base_xpos[i] = d.xpos[self.base_body]
+                self.base_xquat[i] = d.xquat[self.base_body]
         if self._contact_queries:
             self._gather_contacts(rng, list(self._contact_queries))
 
@@ -400,6 +449,7 @@ class BrtEnv:
                 mujoco.mj_resetDataKeyframe(mk, d, self.key)
             else:
                 mujoco.mj_resetData(mk, d)
+                d.qpos[:] = self.default_qpos
             for e in self.reset_events:  # (robot by robot, in task order)
                 e.call(self, [i])
             d.ctrl[:] = self.default_ctrl

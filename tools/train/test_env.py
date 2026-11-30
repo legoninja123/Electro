@@ -8,6 +8,9 @@
 4. Speed: environment steps per second for several batch sizes, 1 thread vs all cores.
 5. Task files: mistakes give clear errors (unknown building block or setting, missing weight, empty part), and a
    format-1 task is upgraded to the same task.
+6. Robot profiles (profiles/): tasks for other robots built from their profiles' groups and parts: the H1 humanoid
+   (legs + upper body), Electro's arm (fixed base: base readings, gripper group), the balancer (wheels driven by
+   speed and by torque: it falls over when nothing balances it).
 """
 import os
 import sys
@@ -140,7 +143,10 @@ def main():
         ("missing setting", lambda t: t["terminations"]["low_base"].pop("min_height"), "missing setting min_height"),
         ("empty part", lambda t: t["parts"].update(feet={"geoms": "^nothing$"}), "part 'feet' matches no collision shape"),
         ("unknown part", lambda t: t["rewards"]["collision"].update(part="wings"), "no part 'wings'"),
-        ("no actuated joint", lambda t: t["actions"]["joints"].update(joints="arm_.*"), "no actuated joint matches"),
+        ("no actuated joint", lambda t: (t["actions"]["legs"].pop("group"), t["actions"]["legs"].update(joints="arm_.*")),
+         "no actuated joint matches"),
+        ("unknown group", lambda t: t["actions"]["legs"].update(group="wings"), "no joint group 'wings'"),
+        ("profile part typo", lambda t: t["parts"].update(feet={"geoms": ["FL", "XX"]}), "no collision shape 'XX'"),
         ("unknown command", lambda t: t["observations"]["policy"]["command"].update(command="goal"), "no command 'goal'"),
     ]
     for name, edit, expect in cases:
@@ -159,6 +165,75 @@ def main():
     env.reset()
     check(env.num_obs == 45 and env.num_actions == 12, "upgraded format-1 task")
     env.close()
+
+    # ---- 6. other robots, through their profiles
+    def robot_task(robot, actions, policy_obs, extra=None):
+        t = {"format": 2, "name": "profile_test", "robot": robot, "control": {"dt": 0.02}, "episode_s": 5.0,
+             "actions": actions, "observations": {"policy": policy_obs},
+             "rewards": {"action_rate": {"type": "action_rate_l2", "weight": -0.01}},
+             "terminations": {}, "events": {}}
+        t.update(extra or {})
+        return t
+
+    h1 = robot_task("third_party/menagerie/unitree_h1/scene.xml",
+                    {"legs": {"type": "joint_position", "group": "legs", "kp": 150, "kd": 5},
+                     "upper": {"type": "joint_position", "group": "upper_body", "kp": 100, "kd": 4}},
+                    {"projected_gravity": {}, "joint_pos": {}, "joint_vel": {}},
+                    {"rewards": {"air": {"type": "feet_air_time", "weight": 1.0}},
+                     "terminations": {"low": {"type": "base_height_below", "min_height": 0.5}}})
+    env = BrtEnv(h1, num_envs=4, seed=0, threads=1)
+    env.reset()
+    for _ in range(25):
+        obs, rew, done, info = env.step(np.zeros((4, env.num_actions)))
+    print(f"H1 via profile: floating={env.floating} actions={env.num_actions} feet shapes={len(env.part('feet'))} "
+          f"base z={env.base_height().mean():.2f} m, obs {obs.shape}")
+    check(env.floating and env.num_actions == 19 and len(env.part("feet")) == 6, "H1 profile task")
+    check(np.isfinite(obs).all() and env.base_height().mean() > 0.8, "H1 stands for 0.5 s")
+    env.close()
+
+    arm = robot_task("robots/electro_arm.xml",
+                     {"arm": {"type": "joint_position", "group": "arm", "kp": 40, "kd": 2},
+                      "grip": {"type": "joint_position", "group": "gripper", "scale": 0.01, "kp": 300, "kd": 10}},
+                     {"joint_pos": {}, "joint_vel": {}, "projected_gravity": {}, "base_lin_vel": {}})
+    env = BrtEnv(arm, num_envs=4, seed=0, threads=1)
+    obs0 = env.reset()
+    q0 = env.joint_pos().copy()
+    for _ in range(50):
+        obs, rew, done, info = env.step(np.full((4, env.num_actions), 0.5))
+    moved = np.abs(env.joint_pos() - q0).max()
+    print(f"arm via profile: floating={env.floating} actions={env.num_actions} base z={env.base_height()[0]:.3f} "
+          f"gravity in base frame={env.projected_gravity()[0].round(3)} joints moved up to {moved:.2f}")
+    check(not env.floating and env.num_actions == 6, "arm profile: fixed base, 4 + 2 motors")
+    check(np.allclose(env.projected_gravity(), [0, 0, -1]) and np.allclose(env.base_lin_vel(), 0), "fixed base readings")
+    check(moved > 0.05 and np.isfinite(obs).all(), "the arm moves with its actions")
+    bad = robot_task("robots/electro_arm.xml", {"arm": {"type": "joint_position", "group": "arm"}}, {"joint_pos": {}},
+                     {"events": {"push": {"type": "push"}}})
+    try:
+        BrtEnv(bad, num_envs=2, seed=0, threads=1).close()
+        msg = ""
+    except TaskError as e:
+        msg = str(e)
+    print(f"task error, push on a fixed base: {msg or 'NO ERROR'}")
+    check("free-moving base" in msg, "pushing a fixed base must be refused")
+    env.close()
+
+    for kind, act in (("speed", {"type": "joint_velocity", "group": "wheels", "scale": 10.0}),
+                      ("torque", {"type": "joint_torque", "group": "wheels", "scale": 1.0})):
+        bal = robot_task("robots/electro_balancer.xml", {"wheels": act}, {"projected_gravity": {}, "base_ang_vel": {}, "joint_vel": {}},
+                         {"terminations": {"tilt": {"type": "bad_orientation", "max_deg": 45}}, "episode_s": 10.0,
+                          "events": {"nudge": {"type": "reset_base_velocity", "speed": 0.3}}})
+        env = BrtEnv(bal, num_envs=8, seed=1, threads=1)
+        env.reset()
+        env.episode_length[:] = 0
+        fell_at = None
+        for k in range(250):
+            obs, rew, done, info = env.step(np.zeros((8, env.num_actions)))
+            if fell_at is None and info["fell"].any():
+                fell_at = k * env.dt
+        print(f"balancer ({kind} control) via profile: actions={env.num_actions}, with zero action it falls after "
+              f"{fell_at if fell_at is not None else 'never'} s")
+        check(env.floating and env.num_actions == 2 and fell_at is not None, f"balancer ({kind}) falls without control")
+        env.close()
 
     print(f"{fails} FAILED" if fails else "all environment checks passed")
     return 1 if fails else 0

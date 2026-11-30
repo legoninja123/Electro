@@ -53,7 +53,7 @@ def reset_joints_offset(env, ids, range=0.1):
 @register("event", mode="reset")
 def reset_base_velocity(env, ids, speed=0.2):
     """Starts the base sliding along the ground at up to +-speed (m/s) in x and y."""
-    d0 = env.base_dadr
+    d0 = env.free_base_dofs()
     for i in ids:
         env.datas[i].qvel[d0:d0 + 2] = env.rng.uniform(-speed, speed, 2)
 
@@ -66,12 +66,13 @@ class push:
 
     def __init__(self, env, interval_s=(5.0, 8.0), speed=0.5):
         self.env = env
+        env.free_base_dofs()  # (a fixed base cannot be pushed)
         self.interval, self.speed = tuple(interval_s), float(speed)
         self.timer = np.zeros(env.num_envs)
 
     def step(self, env):
         self.timer -= env.dt
-        d0 = env.base_dadr
+        d0 = env.free_base_dofs()
         for i in np.nonzero(self.timer <= 0.0)[0]:
             env.datas[i].qvel[d0:d0 + 2] += env.rng.uniform(-self.speed, self.speed, 2)
             self.timer[i] = env.rng.uniform(*self.interval)

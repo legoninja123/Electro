@@ -1,0 +1,33 @@
+{
+  "format": 1,
+  "robot": "robots/electro_balancer.xml",
+  "base": {
+    "body": "chassis",
+    "floating": true
+  },
+  "default_pose": {
+    "keyframe": "home"
+  },
+  "groups": {
+    "wheels": {
+      "control": "velocity",
+      "joints": [
+        "left_wheel_joint",
+        "right_wheel_joint"
+      ]
+    }
+  },
+  "parts": {
+    "base": {
+      "bodies": [
+        "chassis"
+      ]
+    },
+    "wheels": {
+      "bodies": [
+        "left_wheel",
+        "right_wheel"
+      ]
+    }
+  }
+}

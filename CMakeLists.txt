@@ -143,6 +143,7 @@ add_executable(blender_rt WIN32 ${ELECTRO_RC}
   src/physics_io.cpp
   src/transform_gizmo.cpp
   src/training.cpp
+  src/robot_profile.cpp
   src/policy.cpp
   src/urdf_fix.cpp
   src/hardware.cpp

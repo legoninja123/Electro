@@ -6,6 +6,8 @@
 #     assets\             fonts, icons
 #     tools\              Python tools (training, export, URDF mesh conversion)
 #     tasks\              training tasks
+#     profiles\           robots' training profiles (base, motor groups, parts, default pose)
+#     robots\             Electro's own example robots (arm with gripper, two-wheel balancer)
 #     third_party\        MuJoCo's example models and the Menagerie robots (Go2, H1), with their licenses
 #     python\             a portable Python 3.11 with everything training needs (torch, mujoco, gymnasium, ...)
 #     docs\, blender_addon\, README.md
@@ -74,6 +76,8 @@ Copy-Tree (Join-Path $root "tools\train") (Join-Path $Out "tools\train") @("*.py
 Copy-Files (Join-Path $root "tools") (Join-Path $Out "tools") @("xacro_expand.py", "dae_to_obj.py")
 Copy-Files (Join-Path $root "tools\tests") (Join-Path $Out "tools\tests") @("grip_test.urdf")
 Copy-Tree (Join-Path $root "tasks") (Join-Path $Out "tasks")
+Copy-Tree (Join-Path $root "profiles") (Join-Path $Out "profiles")
+Copy-Tree (Join-Path $root "robots") (Join-Path $Out "robots")
 New-Item -ItemType Directory -Force (Join-Path $Out "runs") | Out-Null
 
 # ---- robots and example models

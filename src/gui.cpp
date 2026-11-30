@@ -3,6 +3,7 @@
 #include "app.h"
 #include "physics_app.h"
 #include "policy.h"
+#include "robot_profile.h"
 #include "settings.h"
 #include "servo_library.h"
 #include "urdf_fix.h"
@@ -1958,6 +1959,287 @@ void physicsPage(App& app) {
     if (changed) w.changed();
 }
 
+// ------------------------------------------------------------------ training profile (Robot tab)
+// What the robot is for training (profiles/*.json): guessed from its file the first time its card is opened, edited
+// here, saved for the trainer. Parts are picked by clicking the robot in the viewport (App::profilePick).
+struct ProfileEdit {
+    RobotProfile p;
+    std::string file, status;  // file: where it is saved ("" = only guessed)
+    bool loaded = false, dirty = false;
+    int pickPart = -1;         // part whose shapes viewport clicks add / remove
+};
+std::unordered_map<std::string, ProfileEdit> g_profiles;  // by robot file (profiles::robotKey)
+struct ProfileHighlight {
+    uint32_t robot = 0;
+    RobotProfile profile;
+    int part = -1;
+    int frame = -1;
+} g_profileHi;
+
+const char* kControls[] = {"position", "velocity", "torque", "gripper"};
+const char* kControlNames[] = {"Position", "Speed", "Torque", "Gripper (open / close)"};
+
+ProfileEdit& profileFor(App& app, const RobotDesc& rd) {
+    ProfileEdit& E = g_profiles[profiles::robotKey(rd.path)];
+    if (!E.loaded) {
+        E.loaded = true;
+        std::string err;
+        if (!app.physics.guessProfile(rd.path, E.p, err)) E.status = "Could not read the robot file: " + err;
+        std::string lerr;
+        if (profiles::load(rd.path, E.p, E.file, lerr)) E.status.clear();
+        else if (!lerr.empty()) E.status = lerr;
+    }
+    return E;
+}
+
+void toggleIn(std::vector<std::string>& v, const std::string& s) {
+    auto it = std::find(v.begin(), v.end(), s);
+    if (it != v.end()) v.erase(it);
+    else v.push_back(s);
+}
+
+void profileSection(App& app, RobotDesc& rd, const RobotInfo* info) {
+    static const char* openPart = std::getenv("BRT_PROFILE_OPEN");  // (UI captures: the card open, this part shown)
+    sectionLabel("Training profile", openPart != nullptr);
+    if (g_card.collapsed) {
+        if (app.profilePick.robot == rd.id) app.profilePick = {};
+        return;
+    }
+    PhysicsWorld& w = app.physics;
+    ProfileEdit& E = profileFor(app, rd);
+    RobotProfile& P = E.p;
+    // a shape clicked in the viewport (physics_app): into the part being picked
+    if (app.profilePick.robot == rd.id && app.profilePick.geom >= 0) {
+        if (E.pickPart >= 0 && E.pickPart < (int)P.parts.size()) {
+            std::string body, ref = w.shapeRef(app.profilePick.geom, &body);
+            RobotProfile::Part& pt = P.parts[E.pickPart];
+            if (app.profilePick.wholeBody && !body.empty()) toggleIn(pt.bodies, body);
+            else if (!ref.empty()) toggleIn(pt.geoms, ref);
+            E.dirty = true;
+        }
+        app.profilePick.geom = -1;
+    }
+    bool picking = app.profilePick.active && app.profilePick.robot == rd.id && E.pickPart >= 0;
+    if (picking && (w.simulating() || ImGui::IsKeyPressed(ImGuiKey_Escape))) app.profilePick = {}, picking = false;
+
+    if (!E.status.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.4f, 1.0f));
+        ImGui::TextWrapped("%s", E.status.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (E.file.empty()) note("Guessed from the robot file. Check it, then Save: training tasks use the saved profile.");
+    else infoRow("Saved in", "%s%s", std::filesystem::path(E.file).filename().string().c_str(), E.dirty ? " (changed)" : "");
+    helpMarker("What this robot is, for training: its base, its motors in groups (legs, arm, wheels, gripper) with how "
+               "each is best driven, named parts (feet, hand, base: groups of collision shapes) and the pose it starts "
+               "in. Tasks then name a group or a part instead of joints and shapes, so they work for any robot.");
+    bool ch = false;
+
+    // ---- base and default pose
+    infoRow("Base", "%s", P.floating ? "Moves freely (legs or wheels)" : "Fixed to the world (arm)");
+    if (P.floating || P.bodies.empty()) infoRow("Base part", "%s", P.baseBody.c_str());
+    else {
+        int sel = 0;
+        std::vector<const char*> names;
+        for (size_t i = 0; i < P.bodies.size(); i++) {
+            names.push_back(P.bodies[i].c_str());
+            if (P.bodies[i] == P.baseBody) sel = (int)i;
+        }
+        if (ui::Combo("Base part", &sel, names.data(), (int)names.size())) P.baseBody = P.bodies[sel], ch = true;
+        helpMarker("The part the task measures the robot from (its frame).");
+    }
+    {
+        std::vector<std::string> items = P.keyframes;
+        char jv[64];
+        snprintf(jv, sizeof(jv), "Joint values (%zu set)", P.poseJoints.size());
+        items.push_back(jv);
+        int sel = (int)items.size() - 1;
+        for (size_t i = 0; i < P.keyframes.size(); i++)
+            if (P.keyframes[i] == P.keyframe) sel = (int)i;
+        std::vector<const char*> names;
+        for (const std::string& s : items) names.push_back(s.c_str());
+        if (ui::Combo("Default pose", &sel, names.data(), (int)names.size())) {
+            P.keyframe = sel < (int)P.keyframes.size() ? P.keyframes[sel] : "";
+            ch = true;
+        }
+        helpMarker("The pose every training episode starts from, and the one joint-position actions move around: a "
+                   "keyframe of the robot file, or joint values (Use the current pose).");
+        if (ImGui::Button("Use the current pose", ImVec2(-FLT_MIN, 0)) && info) {
+            P.keyframe.clear();
+            P.poseJoints.clear();
+            for (const RobotJoint& j : info->joints)
+                if (j.type == 2 || j.type == 3) P.poseJoints.push_back({j.name, w.jointPosition(j)});
+            ch = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The joint values the robot has now (pose it with the Robot tab's joints)");
+    }
+
+    // ---- joint groups
+    ImGui::Spacing();
+    ImGui::TextDisabled("Motor groups");
+    int removeGroup = -1;
+    for (size_t gi = 0; gi < P.groups.size(); gi++) {
+        RobotProfile::Group& g = P.groups[gi];
+        int ci = 0;
+        for (int k = 0; k < 4; k++)
+            if (g.control == kControls[k]) ci = k;
+        char label[160];
+        snprintf(label, sizeof(label), "%s  (%zu, %s)###group%zu", g.name.c_str(), g.joints.size(), kControlNames[ci], gi);
+        if (!subHeader(label)) continue;
+        ImGui::PushID((int)gi);
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%s", g.name.c_str());
+        if (ui::InputText("Name", nm, sizeof(nm)) && nm[0]) g.name = nm, ch = true;
+        if (ui::Combo("Driven by", &ci, kControlNames, 4)) g.control = kControls[ci], ch = true;
+        helpMarker("How the policy drives these motors: Position (servo targets: legs, arms), Speed (wheels), Torque "
+                   "(direct force), Gripper (open / close).");
+        for (const std::string& j : P.actuatedJoints) {
+            bool in = std::find(g.joints.begin(), g.joints.end(), j) != g.joints.end();
+            if (ImGui::Checkbox(j.c_str(), &in)) {
+                for (RobotProfile::Group& o : P.groups)  // (a motor is in one group)
+                    o.joints.erase(std::remove(o.joints.begin(), o.joints.end(), j), o.joints.end());
+                if (in) g.joints.push_back(j);
+                ch = true;
+            }
+        }
+        if (ImGui::SmallButton("Remove group")) removeGroup = (int)gi;
+        ImGui::PopID();
+    }
+    if (removeGroup >= 0) P.groups.erase(P.groups.begin() + removeGroup), ch = true;
+    if (ImGui::Button("Add group")) {
+        RobotProfile::Group g;
+        g.name = "group" + std::to_string(P.groups.size() + 1);
+        P.groups.push_back(g);
+        ch = true;
+    }
+    {
+        size_t grouped = 0;
+        for (const RobotProfile::Group& g : P.groups) grouped += g.joints.size();
+        if (grouped < P.actuatedJoints.size()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu motor(s) in no group", P.actuatedJoints.size() - grouped);
+        }
+    }
+
+    // ---- parts
+    ImGui::Spacing();
+    ImGui::TextDisabled("Parts");
+    int removePart = -1, shownPart = -1;
+    for (size_t pi = 0; pi < P.parts.size(); pi++) {
+        RobotProfile::Part& pt = P.parts[pi];
+        std::vector<int> geoms;
+        w.profileShapes(rd.id, pt, geoms);
+        char label[160];
+        snprintf(label, sizeof(label), "%s  (%zu shape%s)###part%zu", pt.name.c_str(), geoms.size(), geoms.size() == 1 ? "" : "s", pi);
+        static bool partOpened = false;
+        if (openPart && pt.name == openPart && !partOpened) ImGui::SetNextItemOpen(true), partOpened = true;
+        if (!subHeader(label)) {
+            if (E.pickPart == (int)pi && picking) app.profilePick = {}, picking = false;
+            continue;
+        }
+        shownPart = (int)pi;
+        ImGui::PushID(1000 + (int)pi);
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%s", pt.name.c_str());
+        if (ui::InputText("Name", nm, sizeof(nm)) && nm[0]) {
+            for (RobotProfile::Part& o : P.parts)  // (other parts' exclusions follow the rename)
+                for (std::string& e : o.exclude)
+                    if (e == pt.name) e = nm;
+            pt.name = nm, ch = true;
+        }
+        bool active = picking && E.pickPart == (int)pi;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+        if (ImGui::Button(active ? "Picking: click the robot (Esc stops)" : "Pick in the viewport", ImVec2(-FLT_MIN, 0))) {
+            if (active) app.profilePick = {};
+            else {
+                app.profilePick = {};
+                app.profilePick.robot = rd.id;
+                app.profilePick.active = true;
+                E.pickPart = (int)pi;
+            }
+        }
+        if (active) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Click a shape on the robot to add or remove it; Shift+click adds or removes its whole body.\n"
+                              "The part's shapes are outlined in orange.");
+        int removeBody = -1, removeGeom = -1;
+        for (size_t k = 0; k < pt.bodies.size(); k++) {
+            ImGui::PushID((int)k);
+            if (ImGui::SmallButton("x")) removeBody = (int)k;
+            ImGui::SameLine();
+            ImGui::Text("%s (whole body)", pt.bodies[k].c_str());
+            ImGui::PopID();
+        }
+        for (size_t k = 0; k < pt.geoms.size(); k++) {
+            ImGui::PushID(500 + (int)k);
+            if (ImGui::SmallButton("x")) removeGeom = (int)k;
+            ImGui::SameLine();
+            ImGui::Text("%s", pt.geoms[k].c_str());
+            ImGui::PopID();
+        }
+        if (!pt.bodiesPattern.empty()) ImGui::TextDisabled("bodies matching %s", pt.bodiesPattern.c_str());
+        if (!pt.geomsPattern.empty()) ImGui::TextDisabled("shapes matching %s", pt.geomsPattern.c_str());
+        if (removeBody >= 0) pt.bodies.erase(pt.bodies.begin() + removeBody), ch = true;
+        if (removeGeom >= 0) pt.geoms.erase(pt.geoms.begin() + removeGeom), ch = true;
+        if (P.parts.size() > 1) {
+            ImGui::TextDisabled("Leave out the shapes of");
+            for (size_t o = 0; o < P.parts.size(); o++) {
+                if (o == pi) continue;
+                bool ex = std::find(pt.exclude.begin(), pt.exclude.end(), P.parts[o].name) != pt.exclude.end();
+                if (ImGui::Checkbox(P.parts[o].name.c_str(), &ex)) toggleIn(pt.exclude, P.parts[o].name), ch = true;
+                ImGui::SameLine();
+            }
+            ImGui::NewLine();
+        }
+        if (ImGui::SmallButton("Remove part")) removePart = (int)pi;
+        ImGui::PopID();
+    }
+    if (removePart >= 0) {
+        if (E.pickPart == removePart) app.profilePick = {};
+        for (RobotProfile::Part& o : P.parts)
+            o.exclude.erase(std::remove(o.exclude.begin(), o.exclude.end(), P.parts[removePart].name), o.exclude.end());
+        P.parts.erase(P.parts.begin() + removePart);
+        E.pickPart = -1;
+        ch = true;
+        shownPart = -1;
+    }
+    if (ImGui::Button("Add part")) {
+        RobotProfile::Part pt;
+        pt.name = "part" + std::to_string(P.parts.size() + 1);
+        P.parts.push_back(pt);
+        ch = true;
+    }
+    // outline: the part being picked, else the open one
+    int hi = picking ? E.pickPart : shownPart;
+    if (hi >= 0 && hi < (int)P.parts.size()) {
+        g_profileHi.robot = rd.id;
+        g_profileHi.profile = P;
+        g_profileHi.part = hi;
+        g_profileHi.frame = ImGui::GetFrameCount();
+    }
+
+    // ---- save / guess again
+    ImGui::Spacing();
+    if (ch) E.dirty = true;
+    ImGui::BeginDisabled(!E.dirty && !E.file.empty());
+    if (ImGui::Button(E.file.empty() ? "Save profile" : E.dirty ? "Save changes" : "Saved")) {
+        std::string err;
+        if (profiles::save(rd.path, P, E.file, err)) {
+            E.dirty = false;
+            E.status.clear();
+            app.toast("Saved the training profile: " + std::filesystem::path(E.file).filename().string());
+        } else E.status = err;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Guess again")) {
+        std::string err;
+        RobotProfile q;
+        if (w.guessProfile(rd.path, q, err)) P = q, E.dirty = true, E.pickPart = -1, app.profilePick = {};
+        else E.status = err;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Replace the profile with a new guess from the robot file (Save keeps it)");
+}
+
 // Selection > Robot: its servos, policy, motors, joints, loads and sensors.
 void robotPage(App& app) {
     PhysicsWorld& w = app.physics;
@@ -2159,6 +2441,7 @@ void robotPage(App& app) {
             ImGui::TextUnformatted(buf);
         }
     }
+    profileSection(app, *rd, info);
 }
 
 // ------------------------------------------------------------------ training
@@ -3174,6 +3457,46 @@ void collisionOverlay(App& app) {
     dl->PopClipRect();
 }
 
+// The shapes of the training-profile part being edited, outlined in orange over the viewport.
+void profileOverlay(App& app) {
+    if (g_profileHi.frame < ImGui::GetFrameCount() - 1 || g_profileHi.part < 0) return;
+    PhysicsWorld& w = app.physics;
+    const RobotProfile& P = g_profileHi.profile;
+    const RobotProfile::Part& pt = P.parts[g_profileHi.part];
+    std::vector<int> geoms, ex;
+    w.profileShapes(g_profileHi.robot, pt, geoms);
+    for (const std::string& e : pt.exclude)
+        for (const RobotProfile::Part& o : P.parts)
+            if (o.name == e) {
+                w.profileShapes(g_profileHi.robot, o, ex);
+                for (int g : ex) geoms.erase(std::remove(geoms.begin(), geoms.end(), g), geoms.end());
+            }
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    dl->PushClipRect(g_viewMin, g_viewMax, true);
+    const ImU32 col = IM_COL32(255, 150, 40, 235);
+    static uint64_t gen = ~0ull;
+    static std::unordered_map<int, std::vector<glm::vec3>> wires;  // (mesh outlines are slow: once per model)
+    if (gen != w.modelGeneration()) gen = w.modelGeneration(), wires.clear();
+    for (int g : geoms) {
+        glm::mat4 M;
+        auto it = wires.find(g);
+        if (it == wires.end()) {
+            std::vector<glm::vec3> v;
+            w.geomWire(g, v);
+            it = wires.emplace(g, std::move(v)).first;
+        }
+        const std::vector<glm::vec3>& wire = it->second;
+        if (wire.empty() || !w.geomPose(g, M)) continue;
+        for (size_t i = 0; i + 1 < wire.size(); i += 2) {
+            glm::vec2 a, b;
+            if (physapp::project(app, glm::vec3(M * glm::vec4(wire[i], 1.0f)), a) &&
+                physapp::project(app, glm::vec3(M * glm::vec4(wire[i + 1], 1.0f)), b))
+                dl->AddLine(ImVec2(a.x, a.y), ImVec2(b.x, b.y), col, 1.6f);
+        }
+    }
+    dl->PopClipRect();
+}
+
 // Contacts while simulating: a dot at each contact and an arrow along the push (on the thing a robot presses, or on
 // the second body), its length growing with the force; robot contacts orange with their force in newtons on a dark tag,
 // others blue, overlaps deeper than 6 mm red. Everything has a dark outline so it reads on any background.
@@ -3336,6 +3659,7 @@ void physicsOverlay(App& app) {
         }
     }
     collisionOverlay(app);
+    profileOverlay(app);
     contactOverlay(app);
     tgizmo::draw(app);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();  // (under the panels)

@@ -82,18 +82,22 @@ class joint_pos_limits:
 # ---- contacts
 @register("reward")
 class feet_air_time:
-    """Rewards long steps: when a foot lands, (time it was in the air - target_s). Only while the command asks to
-    move faster than min_command (standing still is not penalized)."""
+    """Rewards long steps: when a foot lands, (time it was in the air - target_s). With a command: only while it
+    asks to move faster than min_command (standing still is not penalized); without one: always."""
 
     def __init__(self, env, part="feet", target_s=0.5, min_command=0.1, command=None):
         self.part, self.target_s, self.min_command, self.command = part, float(target_s), float(min_command), command
         self.air_time = np.zeros((env.num_envs, len(env.part(part))))
+        self.use_command = command is not None or bool(env.command_terms)
+        if self.use_command:
+            env.command(command)  # (an unknown command shows when the task loads)
 
     def __call__(self, env):
         contact = env.contacts(self.part) > 0
         first = contact & (self.air_time > 0.0)
         self.air_time += env.dt
-        moving = np.linalg.norm(env.command(self.command).value[:, :2], axis=1) > self.min_command
+        moving = (np.linalg.norm(env.command(self.command).value[:, :2], axis=1) > self.min_command
+                  if self.use_command else True)
         r = np.sum((self.air_time - self.target_s) * first, axis=1) * moving
         self.air_time *= ~contact
         return r

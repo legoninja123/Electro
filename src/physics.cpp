@@ -28,6 +28,7 @@
 #include <thread>
 #include <limits>
 #include <memory>
+#include <regex>
 #include <unordered_map>
 #include <set>
 
@@ -2001,6 +2002,7 @@ bool PhysicsWorld::raycast(const glm::vec3& origin, const glm::vec3& dir, float 
     hit.objectId = geom < (int)I.geomObject.size() ? I.geomObject[geom] : 0;
     hit.robotId = geom < (int)I.geomRobot.size() ? I.geomRobot[geom] : 0;
     hit.body = I.m->geom_bodyid[geom];
+    hit.geom = geom;
     hit.ground = geom == I.groundGeom;
     hit.scene = geom >= I.sceneGeomBegin && geom < I.sceneGeomEnd;
     return hit.objectId != 0 || hit.robotId != 0 || hit.ground || hit.scene;
@@ -2695,6 +2697,302 @@ bool PhysicsWorld::exportRobotModel(const std::string& robotPath, const std::str
     mj_deleteModel(m);
     mj_deleteSpec(c);
     return ok;
+}
+
+// ------------------------------------------------------------------ training profiles
+namespace {
+
+std::string lowerCase(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+bool hasWord(const std::string& lowered, std::initializer_list<const char*> words) {
+    for (const char* w : words)
+        if (lowered.find(w) != std::string::npos) return true;
+    return false;
+}
+
+// Lowest world height of a geom (its local bounding box, rotated).
+double geomLowZ(const mjModel* m, const mjData* d, int g) {
+    const mjtNum* R = d->geom_xmat + 9 * g;
+    const mjtNum* a = m->geom_aabb + 6 * g;  // local centre, half sizes
+    return d->geom_xpos[3 * g + 2] + R[6] * a[0] + R[7] * a[1] + R[8] * a[2] -
+           (std::fabs(R[6]) * a[3] + std::fabs(R[7]) * a[4] + std::fabs(R[8]) * a[5]);
+}
+
+std::string nameOf(const mjModel* m, mjtObj type, int id, const std::string& prefix = "") {
+    const char* n = mj_id2name(m, type, id);
+    if (!n) return "";
+    if (!prefix.empty() && strncmp(n, prefix.c_str(), prefix.size()) == 0) return n + prefix.size();
+    return n;
+}
+
+// "<geom name>" or "<body>#<k>" (k-th collision shape of its body). collides(g): whether g is a collision shape.
+template <class F>
+std::string shapeRefOf(const mjModel* m, int g, const std::string& prefix, F collides) {
+    std::string gn = nameOf(m, mjOBJ_GEOM, g, prefix);
+    if (!gn.empty()) return gn;
+    int b = m->geom_bodyid[g], k = 0;
+    for (int h = m->body_geomadr[b]; h < g; h++) k += collides(h) ? 1 : 0;
+    return nameOf(m, mjOBJ_BODY, b, prefix) + "#" + std::to_string(k);
+}
+
+}  // namespace
+
+bool PhysicsWorld::guessProfile(const std::string& path, RobotProfile& P, std::string& err) const {
+    urdf::setCollisionDetail(settings.collisionDetail);
+    g_useUrdfLimits = settings.urdfLimits;
+    std::unordered_map<std::string, float> startPose;
+    mjSpec* s = loadRobotSpec(path, err, nullptr, &startPose);
+    if (!s) return false;
+    mjModel* m = mj_compile(s, nullptr);
+    if (!m) {
+        err = mjs_getError(s);
+        mj_deleteSpec(s);
+        return false;
+    }
+    mjData* d = mj_makeData(m);
+    P = RobotProfile();
+    auto collides = [&](int g) {
+        return (m->geom_contype[g] != 0 || m->geom_conaffinity[g] != 0) && m->geom_type[g] != mjGEOM_PLANE;
+    };
+
+    // default pose: the file's first keyframe, else Electro's starting pose (joints at mid-range when their zero is at
+    // a limit), else the file's zero pose
+    for (int k = 0; k < m->nkey; k++) {
+        std::string kn = nameOf(m, mjOBJ_KEY, k);
+        if (!kn.empty()) P.keyframes.push_back(kn);
+    }
+    if (m->nkey > 0) {
+        mj_resetDataKeyframe(m, d, 0);
+        P.keyframe = nameOf(m, mjOBJ_KEY, 0);
+    } else {
+        for (int j = 0; j < m->njnt; j++) {
+            std::string jn = nameOf(m, mjOBJ_JOINT, j);
+            auto it = startPose.find(jn);
+            if (it != startPose.end()) d->qpos[m->jnt_qposadr[j]] = it->second;
+        }
+    }
+    mj_kinematics(m, d);
+    if (P.keyframe.empty())
+        for (int j = 0; j < m->njnt; j++)
+            if ((m->jnt_type[j] == mjJNT_HINGE || m->jnt_type[j] == mjJNT_SLIDE) && d->qpos[m->jnt_qposadr[j]] != 0.0)
+                P.poseJoints.push_back({nameOf(m, mjOBJ_JOINT, j), (float)d->qpos[m->jnt_qposadr[j]]});
+
+    // the base: the world's child with the most bodies under it
+    int root = -1, most = 0;
+    for (int b = 1; b < m->nbody; b++) {
+        if (m->body_parentid[b] != 0) continue;
+        int n = 0;
+        for (int c = 1; c < m->nbody; c++) n += m->body_rootid[c] == b;
+        if (n > most) most = n, root = b;
+    }
+    if (root < 0) {
+        err = "the robot has no bodies";
+        mj_deleteData(d);
+        mj_deleteModel(m);
+        mj_deleteSpec(s);
+        return false;
+    }
+    P.baseBody = nameOf(m, mjOBJ_BODY, root);
+    P.floating = false;
+    for (int j = 0; j < m->njnt; j++)
+        if (m->jnt_bodyid[j] == root && m->jnt_type[j] == mjJNT_FREE) P.floating = true;
+    for (int b = 1; b < m->nbody; b++)
+        if (m->body_rootid[b] == root) P.bodies.push_back(nameOf(m, mjOBJ_BODY, b));
+
+    // actuated joints, in actuator order
+    std::vector<int> joints;
+    for (int a = 0; a < m->nu; a++) {
+        int j = m->actuator_trnid[2 * a];
+        if (m->actuator_trntype[a] != mjTRN_JOINT || j < 0) continue;
+        if (m->jnt_type[j] != mjJNT_HINGE && m->jnt_type[j] != mjJNT_SLIDE) continue;
+        if (m->body_rootid[m->jnt_bodyid[j]] != root || std::find(joints.begin(), joints.end(), j) != joints.end()) continue;
+        joints.push_back(j);
+        P.actuatedJoints.push_back(nameOf(m, mjOBJ_JOINT, j));
+    }
+
+    // branches: each body's ancestor right below the base; the lowest point of each branch's collision shapes
+    auto branchOf = [&](int b) {
+        while (b != root && b > 0 && m->body_parentid[b] != root && m->body_parentid[b] != 0) b = m->body_parentid[b];
+        return b;
+    };
+    std::unordered_map<int, double> branchLow;
+    double robotLow = 1e30;
+    for (int g = 0; g < m->ngeom; g++) {
+        int b = m->geom_bodyid[g];
+        if (b == 0 || m->body_rootid[b] != root || !collides(g)) continue;
+        double z = geomLowZ(m, d, g);
+        robotLow = std::min(robotLow, z);
+        int br = branchOf(b);
+        auto it = branchLow.find(br);
+        if (it == branchLow.end() || z < it->second) branchLow[br] = z;
+    }
+
+    // joint groups: wheels and gripper by name; legs: free-moving robots' branches that reach the ground; the rest is
+    // the arm (or the upper body of a legged robot)
+    std::vector<int> legs, wheels, gripper, rest, legBranches;
+    for (int j : joints) {
+        std::string n = lowerCase(nameOf(m, mjOBJ_JOINT, j));
+        int br = branchOf(m->jnt_bodyid[j]);
+        if (m->jnt_type[j] == mjJNT_HINGE && hasWord(n, {"wheel"})) wheels.push_back(j);
+        else if (hasWord(n, {"finger", "gripper", "grip", "claw", "jaw", "thumb", "pinch"})) gripper.push_back(j);
+        else if (P.floating && br != root && branchLow.count(br) && branchLow[br] - robotLow < 0.04) {
+            legs.push_back(j);
+            if (std::find(legBranches.begin(), legBranches.end(), br) == legBranches.end()) legBranches.push_back(br);
+        } else rest.push_back(j);
+    }
+    auto addGroup = [&](const char* name, const char* control, const std::vector<int>& js) {
+        if (js.empty()) return;
+        RobotProfile::Group g;
+        g.name = name, g.control = control;
+        for (int j : js) g.joints.push_back(nameOf(m, mjOBJ_JOINT, j));
+        P.groups.push_back(g);
+    };
+    addGroup("legs", "position", legs);
+    addGroup(legs.empty() ? "arm" : "upper_body", "position", rest);
+    addGroup("wheels", "velocity", wheels);
+    addGroup("gripper", "gripper", gripper);
+
+    // parts
+    bool baseCollides = false;  // (some bases have no collision shape of their own, e.g. the H1's pelvis)
+    for (int g = m->body_geomadr[root]; g < m->body_geomadr[root] + m->body_geomnum[root]; g++) baseCollides |= collides(g);
+    if (baseCollides) {
+        RobotProfile::Part base;
+        base.name = "base";
+        base.bodies = {P.baseBody};
+        P.parts.push_back(base);
+    }
+    if (!legBranches.empty()) {
+        RobotProfile::Part feet, legPart;
+        feet.name = "feet", legPart.name = "legs";
+        for (int br : legBranches)
+            for (int g = 0; g < m->ngeom; g++) {
+                int b = m->geom_bodyid[g];
+                if (b == 0 || m->body_rootid[b] != root || !collides(g) || branchOf(b) != br) continue;
+                if (geomLowZ(m, d, g) - branchLow[br] < 0.015) feet.geoms.push_back(shapeRefOf(m, g, "", collides));
+            }
+        for (int b = 1; b < m->nbody; b++)
+            if (b != root && m->body_rootid[b] == root &&
+                std::find(legBranches.begin(), legBranches.end(), branchOf(b)) != legBranches.end())
+                legPart.bodies.push_back(nameOf(m, mjOBJ_BODY, b));
+        legPart.exclude = {"feet"};
+        P.parts.push_back(feet);
+        P.parts.push_back(legPart);
+    }
+    if (!wheels.empty()) {
+        RobotProfile::Part wp;
+        wp.name = "wheels";
+        for (int j : wheels) wp.bodies.push_back(nameOf(m, mjOBJ_BODY, m->jnt_bodyid[j]));
+        P.parts.push_back(wp);
+    }
+    auto depth = [&](int b) {
+        int n = 0;
+        while (b > 0) b = m->body_parentid[b], n++;
+        return n;
+    };
+    int hand = -1;
+    if (!gripper.empty()) {
+        RobotProfile::Part fingers;
+        fingers.name = "fingers";
+        for (int b = 1; b < m->nbody; b++) {
+            bool under = false;  // the body of a gripper joint, or below one
+            for (int j : gripper)
+                for (int c = b; c > 0 && !under; c = m->body_parentid[c]) under = c == m->jnt_bodyid[j];
+            if (under) fingers.bodies.push_back(nameOf(m, mjOBJ_BODY, b));
+        }
+        hand = m->body_parentid[m->jnt_bodyid[gripper.front()]];
+        P.parts.push_back(fingers);
+    } else if (!rest.empty() && legs.empty()) {  // an arm without a gripper: its deepest body
+        for (int b = 1; b < m->nbody; b++) {
+            if (m->body_rootid[b] != root) continue;
+            bool onArm = false;
+            for (int j : rest) onArm |= branchOf(b) == branchOf(m->jnt_bodyid[j]);
+            if (onArm && (hand < 0 || depth(b) > depth(hand))) hand = b;
+        }
+    }
+    if (hand > 0) {
+        RobotProfile::Part hp;
+        hp.name = "hand";
+        hp.bodies = {nameOf(m, mjOBJ_BODY, hand)};
+        P.parts.push_back(hp);
+    }
+    mj_deleteData(d);
+    mj_deleteModel(m);
+    mj_deleteSpec(s);
+    return true;
+}
+
+// Whether a geom of the current model is a collision shape as the file made it (Electro may switch a robot's
+// collisions off: the profile still names its shapes).
+static bool originalCollision(const mjModel* m, const std::vector<int>& type0, const std::vector<int>& aff0, int g) {
+    if (m->geom_type[g] == mjGEOM_PLANE) return false;
+    if ((int)type0.size() == m->ngeom) return type0[g] != 0 || aff0[g] != 0;
+    return m->geom_contype[g] != 0 || m->geom_conaffinity[g] != 0;
+}
+
+std::string PhysicsWorld::shapeRef(int g, std::string* body) const {
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    if (!m || g < 0 || g >= m->ngeom || g >= (int)I.geomRobot.size() || !I.geomRobot[g]) return "";
+    auto collides = [&](int h) { return originalCollision(m, I.geomType0, I.geomAff0, h); };
+    if (!collides(g)) return "";
+    std::string prefix = robotPrefix(I.geomRobot[g]);
+    if (body) *body = nameOf(m, mjOBJ_BODY, m->geom_bodyid[g], prefix);
+    return shapeRefOf(m, g, prefix, collides);
+}
+
+void PhysicsWorld::profileShapes(uint32_t robotId, const RobotProfile::Part& part, std::vector<int>& out) const {
+    out.clear();
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    if (!m || (int)I.geomRobot.size() != m->ngeom) return;
+    std::string prefix = robotPrefix(robotId);
+    auto collides = [&](int h) { return originalCollision(m, I.geomType0, I.geomAff0, h); };
+    std::regex bodyRe, geomRe;
+    bool useBodyRe = false, useGeomRe = false;
+    try {
+        if (!part.bodiesPattern.empty()) bodyRe = std::regex(part.bodiesPattern), useBodyRe = true;
+        if (!part.geomsPattern.empty()) geomRe = std::regex(part.geomsPattern), useGeomRe = true;
+    } catch (const std::regex_error&) {
+    }
+    for (int g = 0; g < m->ngeom; g++) {
+        if (I.geomRobot[g] != robotId || !collides(g)) continue;
+        std::string bn = nameOf(m, mjOBJ_BODY, m->geom_bodyid[g], prefix);
+        std::string ref = shapeRefOf(m, g, prefix, collides);
+        bool in = std::find(part.bodies.begin(), part.bodies.end(), bn) != part.bodies.end() ||
+                  std::find(part.geoms.begin(), part.geoms.end(), ref) != part.geoms.end() ||
+                  (useBodyRe && std::regex_search(bn, bodyRe)) ||
+                  (useGeomRe && std::regex_search(nameOf(m, mjOBJ_GEOM, g, prefix), geomRe));
+        if (in) out.push_back(g);
+    }
+}
+
+int PhysicsWorld::pickShape(const glm::vec3& origin, const glm::vec3& dir, uint32_t robotId) {
+    RayHit h;
+    if (!raycast(origin, dir, 5000.0f, h) || h.robotId != robotId || h.geom < 0) return -1;
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    const mjData* d = I.d;
+    auto collides = [&](int g) { return originalCollision(m, I.geomType0, I.geomAff0, g); };
+    if (collides(h.geom)) return h.geom;
+    int b = m->geom_bodyid[h.geom], best = -1;
+    double bestD = 1e30;
+    for (int g = m->body_geomadr[b]; g < m->body_geomadr[b] + m->body_geomnum[b]; g++) {
+        if (!collides(g)) continue;
+        const mjtNum* R = d->geom_xmat + 9 * g;
+        const mjtNum* a = m->geom_aabb + 6 * g;
+        double rel[3] = {h.point.x - d->geom_xpos[3 * g], h.point.y - d->geom_xpos[3 * g + 1], h.point.z - d->geom_xpos[3 * g + 2]};
+        double dist2 = 0.0;
+        for (int k = 0; k < 3; k++) {  // distance from the point to the shape's box, in the shape's frame
+            double local = R[k] * rel[0] + R[3 + k] * rel[1] + R[6 + k] * rel[2] - a[k];
+            double out = std::max(std::fabs(local) - a[3 + k], 0.0);
+            dist2 += out * out;
+        }
+        if (dist2 < bestD) bestD = dist2, best = g;
+    }
+    return best;
 }
 
 float RobotActuator::maxForce() const {

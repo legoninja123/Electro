@@ -6,6 +6,7 @@
 #include "gui.h"
 #include "editor.h"
 #include "paths.h"
+#include "robot_profile.h"
 #include "urdf_fix.h"
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -1396,6 +1397,83 @@ int main(int argc, char** argv) {
             // "robotcheck" (with --robot <file>): the robot test set's checks, one robot per run: it loads, every part is
             // found (urdf::report), its joints / motors / sensors, and 10 s of simulation without blowing up (no
             // "unstable" warning, nothing flies off or turns NaN). Prints ROBOTCHECK lines.
+            // "profile": the first robot's training profile: guessed (printed), saved and read back (BRT_PROFILES=<temp
+            // folder>), its parts found in the scene's model, and a ray at a foot picks that foot's shape
+            if (app.opt.physScript == "profile") {
+                static int stage = 0;
+                static uint64_t f0 = 0;
+                PhysicsWorld& w = app.physics;
+                if (!f0) f0 = frameIndex;
+                const RobotDesc* r = w.robots().empty() ? nullptr : &w.robots().front();
+                const RobotInfo* info = r ? w.robotInfo(r->id) : nullptr;
+                if (stage == 0 && info && !w.compiling()) {
+                    stage = 1;
+                    int fails = 0;
+                    auto check = [&](bool ok, const std::string& what) {
+                        if (!ok) fails++, printf("PROFILE FAIL: %s%c", what.c_str(), 10);
+                    };
+                    RobotProfile P;
+                    std::string err;
+                    check(w.guessProfile(r->path, P, err), "guess: " + err);
+                    printf("PROFILE %s: base %s (%s), default pose %s%s%c", r->name.c_str(), P.baseBody.c_str(),
+                           P.floating ? "floating" : "fixed", P.keyframe.empty() ? "joint values: " : "keyframe ",
+                           P.keyframe.empty() ? std::to_string(P.poseJoints.size()).c_str() : P.keyframe.c_str(), 10);
+                    for (const RobotProfile::Group& g : P.groups) {
+                        std::string js;
+                        for (const std::string& j : g.joints) js += " " + j;
+                        printf("PROFILE group %s (%s, %zu):%s%c", g.name.c_str(), g.control.c_str(), g.joints.size(), js.c_str(), 10);
+                    }
+                    for (const RobotProfile::Part& pt : P.parts) {
+                        std::string ls;
+                        for (const std::string& b : pt.bodies) ls += " body:" + b;
+                        for (const std::string& g : pt.geoms) ls += " " + g;
+                        for (const std::string& e : pt.exclude) ls += " -" + e;
+                        std::vector<int> gs;
+                        w.profileShapes(r->id, pt, gs);
+                        printf("PROFILE part %s: %zu shapes in the scene:%s%c", pt.name.c_str(), gs.size(), ls.c_str(), 10);
+                        check(!gs.empty(), "part " + pt.name + " has no shapes in the scene");
+                    }
+                    std::string file, file2;
+                    check(profiles::save(r->path, P, file, err), "save: " + err);
+                    RobotProfile Q;
+                    check(profiles::load(r->path, Q, file2, err) && file2 == file, "load back: " + err);
+                    bool same = Q.floating == P.floating && Q.baseBody == P.baseBody && Q.keyframe == P.keyframe &&
+                                Q.poseJoints.size() == P.poseJoints.size() && Q.groups.size() == P.groups.size() &&
+                                Q.parts.size() == P.parts.size();
+                    for (size_t i = 0; same && i < P.groups.size(); i++)
+                        same = Q.groups[i].name == P.groups[i].name && Q.groups[i].control == P.groups[i].control &&
+                               Q.groups[i].joints == P.groups[i].joints;
+                    for (size_t i = 0; same && i < P.parts.size(); i++)
+                        same = Q.parts[i].name == P.parts[i].name && Q.parts[i].bodies == P.parts[i].bodies &&
+                               Q.parts[i].geoms == P.parts[i].geoms && Q.parts[i].exclude == P.parts[i].exclude;
+                    check(same, "the saved profile reads back different");
+                    printf("PROFILE saved %s, read back %s%c", file.c_str(), same ? "the same" : "DIFFERENT", 10);
+                    for (const RobotProfile::Part& pt : P.parts) {  // a ray at a foot (from outside the robot) picks it
+                        if (pt.name != "feet" || pt.geoms.empty()) continue;
+                        std::vector<int> gs;
+                        w.profileShapes(r->id, pt, gs);
+                        glm::mat4 M;
+                        glm::vec3 base, c;
+                        glm::quat q;
+                        if (gs.empty() || !w.geomPose(gs[0], M) || !w.robotBase(r->id, base, q)) continue;
+                        c = glm::vec3(M[3]);
+                        glm::vec3 out = c - base;
+                        out.z = 0.0f;
+                        out = glm::normalize(out);
+                        int picked = w.pickShape(c + out * 2.0f, -out, r->id);
+                        std::string want = w.shapeRef(gs[0]), got = picked >= 0 ? w.shapeRef(picked) : "nothing";
+                        printf("PROFILE pick at foot %s: %s%c", want.c_str(), got.c_str(), 10);
+                        check(got == want, "picking the foot gave " + got);
+                    }
+                    printf("PROFILE %s%c", fails ? "FAILED" : "PASSED", 10);
+                    fflush(stdout);
+                    if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
+                } else if (stage == 0 && frameIndex > f0 + 900) {
+                    stage = 1;
+                    printf("PROFILE FAILED: the robot did not load: %s%c", w.error().c_str(), 10);
+                    if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
+                }
+            }
             if (app.opt.physScript == "robotcheck") {
                 static int stage = 0;
                 static uint64_t f0 = 0;

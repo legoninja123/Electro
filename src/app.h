@@ -141,6 +141,14 @@ struct App {
     float flyRamp = 0.0f;  // arrow-key flight: 0..1 while the keys are held (smooth start)
     bool emulate3Button = false;
     bool emulateNumpad = false;
+    // Robot tab > Training profile > Pick in the viewport: clicks on that robot pick a collision shape (geom, read
+    // and cleared by the tab; wholeBody: Shift+click) instead of selecting.
+    struct ProfilePick {
+        uint32_t robot = 0;
+        bool active = false;
+        int geom = -1;
+        bool wholeBody = false;
+    } profilePick;
     float zoomSpeed = 1.0f;          // Preferences > Navigation
     bool invertZoom = false;
     std::string screenshotDir;       // Preferences > File Paths ("" = Pictures\Electro)
