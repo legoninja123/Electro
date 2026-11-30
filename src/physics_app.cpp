@@ -246,8 +246,45 @@ bool project(const App& a, const glm::vec3& p, glm::vec2& out) {
 }
 
 // ------------------------------------------------------------------ simulation control
+// The recorded frame nearest simulation time t.
+size_t frameNear(const PhysicsWorld& w, double t) {
+    size_t n = w.recordedFrames(), lo = 0, hi = n ? n - 1 : 0;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (w.recordedTime(mid) < t) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo > 0 && std::fabs(w.recordedTime(lo - 1) - t) <= std::fabs(w.recordedTime(lo) - t)) lo--;
+    return lo;
+}
+
+bool isPlaying(const App& a) { return a.physics.state() == SimState::Playing || a.replayDir != 0; }
+
+void playReverse(App& a) {
+    PhysicsWorld& w = a.physics;
+    size_t n = w.recordedFrames();
+    if (!w.simulating() || n == 0) return;
+    if (w.cursor() < 0) w.seek(n - 1);
+    a.replayDir = -1;
+    a.replayTime = w.recordedTime((size_t)std::max(w.cursor(), 0LL));
+}
+
+void simulateFromHere(App& a) {
+    a.replayDir = 0;
+    if (a.physics.state() == SimState::Paused) {
+        a.physics.play();  // (paused after a seek: the recording after this moment is dropped)
+        a.renderer.resetHistory();
+    }
+}
+
 void play(App& a, bool firstPerson) {
     PhysicsWorld& w = a.physics;
+    if (w.state() == SimState::Paused && w.cursor() >= 0 && !firstPerson) {  // an earlier moment: replay the recording
+        a.replayDir = 1;
+        a.replayTime = w.recordedTime((size_t)w.cursor());
+        return;
+    }
+    a.replayDir = 0;
     if (w.state() == SimState::Edit) {
         if (firstPerson) {
             a.physSavedCamera = a.camera;
@@ -302,9 +339,13 @@ void play(App& a, bool firstPerson) {
     a.renderer.resetHistory();
 }
 
-void pause(App& a) { a.physics.pause(); }
+void pause(App& a) {
+    a.replayDir = 0;
+    a.physics.pause();
+}
 
 void stop(App& a) {
+    a.replayDir = 0;
     a.physics.reset();
     for (const RobotDesc& r : a.physics.robots())  // (joints held from the Robots page let go)
         if (RobotDesc* d = a.physics.findRobot(r.id)) d->jointTarget.clear();
@@ -318,6 +359,14 @@ void stop(App& a) {
 }
 
 void stepFrame(App& a) {
+    PhysicsWorld& w = a.physics;
+    if (w.cursor() >= 0) {  // in the recording: its next frame (the newest: back to live)
+        a.replayDir = 0;
+        if ((size_t)w.cursor() + 1 < w.recordedFrames()) w.seek((size_t)w.cursor() + 1);
+        else w.live();
+        return;
+    }
+    a.replayDir = 0;
     if (a.physics.state() == SimState::Edit) {
         play(a);
         a.physics.pause();
@@ -429,6 +478,41 @@ void stepEnd(App& a) {
 void update(App& a, float dt) {
     editor::tick(a);  // (records an undo step when an edit has finished)
     PhysicsWorld& w = a.physics;
+
+    // ---- timeline: replaying the recording (real time x the time scale), then live again at its newest moment
+    if (a.replayDir != 0) {
+        size_t n = w.recordedFrames();
+        if (!w.simulating() || n == 0 || w.cursor() < 0) {
+            a.replayDir = 0;
+        } else {
+            a.replayTime += a.replayDir * (double)std::min(dt, 0.1f) * std::max(w.settings.timeScale, 0.01f);
+            double endT = a.frameEnd / 60.0, startT = std::max(a.frameStart / 60.0, w.recordedTime(0));
+            if (a.replayDir > 0 && a.stopAtEnd && a.replayTime >= endT && w.recordedTime((size_t)w.cursor()) < endT) {
+                w.seek(frameNear(w, endT));  // (the End frame: playback stops there, like Blender's)
+                a.replayDir = 0;
+            } else if (a.replayDir > 0 && a.replayTime >= w.recordedTime(n - 1)) {
+                a.replayDir = 0;
+                w.live();
+                w.play();  // (the newest moment: simulating continues)
+            } else if (a.replayDir < 0 && a.replayTime <= startT) {
+                w.seek(frameNear(w, startT));
+                a.replayDir = 0;
+            } else {
+                size_t i = frameNear(w, a.replayTime);
+                if ((long long)i != w.cursor()) w.seek(i);
+            }
+        }
+    }
+    // ---- the End frame: live simulation pauses when it gets there (Play again carries on past it)
+    {
+        static double lastT = 0.0;
+        double t = w.simulating() ? w.simTime() : 0.0, endT = a.frameEnd / 60.0;
+        if (a.stopAtEnd && w.state() == SimState::Playing && w.cursor() < 0 && lastT < endT && t >= endT && a.opt.physScript.empty()) {
+            w.pause();
+            a.toast("End frame reached: the simulation paused (Play continues, Timeline > Playback to change it)");
+        }
+        lastT = t;
+    }
 
     // ---- static scene colliders (rebuilt once the scene has stopped changing for a moment)
     double now = glfwGetTime();
@@ -694,7 +778,7 @@ bool handleKey(App& a, int key, int mods) {
     switch (key) {
         case GLFW_KEY_P:
             if (ctrl) return false;
-            if (w.state() == SimState::Playing) pause(a);
+            if (isPlaying(a)) pause(a);
             else play(a, shift && w.state() == SimState::Edit);  // (Shift+P: first person)
             return true;
         case GLFW_KEY_ESCAPE:
@@ -786,7 +870,7 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
         }
         glm::vec2 fwd(std::cos(c.yaw), std::sin(c.yaw)), right(fwd.y, -fwd.x);
         if (a.opt.physScript.empty()) w.walkerInput(fwd * move.y + right * move.x, shift, jump);  // (tests drive it)
-    } else if (!uiKeys) {
+    } else if (!uiKeys && !gui::timelineHovered()) {  // (over the timeline the arrows step frames)
         // ---- editor camera: arrows fly (Shift faster), Page Up / Down rise and sink
         // Level with the ground (looking down does not dive into the floor), Page Up / Down rise and sink; the speed
         // follows the zoom (close up: slow) and builds up over a quarter of a second; Shift is 3x.

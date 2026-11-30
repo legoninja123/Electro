@@ -962,7 +962,8 @@ void simButtons(App& app, bool compact) {
         dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw2 * 5, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
         bool ultra = app.perfMode;
         struct B { uint32_t ic; const char* tip; bool on; ImVec4 col; int action; } bs[5] = {
-            {ic::Play, "Play from this view (P)   ·   Shift+P: play in first person", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
+            {ic::Play, "Play from this view (P)   ·   Shift+P: play in first person", st == SimState::Playing || app.replayDir > 0,
+             ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
             {ic::Pause, "Pause (P)", st == SimState::Paused, ImVec4(1.0f, 0.78f, 0.30f, 1), 1},
             {ic::Step, "Step one frame", false, ImVec4(), 2},
             {ic::Stop, "Stop and reset (Esc)", false, ImVec4(), 3},
@@ -2859,6 +2860,8 @@ void outlinerWindow(App& app) {
 
 // Training curves on their own (dock it under the viewport while a run trains).
 bool g_showCurves = false;
+bool g_showTimeline = true;  // the Timeline area under the viewport
+int g_layoutVersion = 0;     // ui.ini's layout: older ones (no Timeline) are laid out again
 void curvesWindow(App& app) {
     float scale = ImGui::GetStyle().FontScaleDpi;
     ImGui::SetNextWindowSize(ImVec2(420 * scale, 520 * scale), ImGuiCond_FirstUseEver);
@@ -3071,7 +3074,7 @@ void physicsOverlay(App& app) {
             for (int k = 0; k < seg; k++) {
                 float a0 = 6.2831853f * k / seg, a1 = 6.2831853f * (k + 1) / seg;
                 bl->PathArcTo(ImVec2(c.x, c.y), r, a0, a1, 3);
-                bl->PathStroke(k % 2 ? IM_COL32(255, 255, 255, 230) : IM_COL32(230, 40, 40, 230), 0, 2.0f);
+                bl->PathStroke(k % 2 ? IM_COL32(255, 255, 255, 230) : IM_COL32(230, 40, 40, 230), 2.0f);
             }
             for (int k = 0; k < 4; k++) {
                 glm::vec2 d(k == 0 ? 1 : k == 1 ? -1 : 0, k == 2 ? 1 : k == 3 ? -1 : 0);
@@ -3082,7 +3085,7 @@ void physicsOverlay(App& app) {
         if (app.boxSel.active) {
             glm::vec2 lo = glm::min(app.boxSel.a, app.boxSel.b), hi = glm::max(app.boxSel.a, app.boxSel.b);
             bl->AddRectFilled(ImVec2(lo.x, lo.y), ImVec2(hi.x, hi.y), col32(kAccent, 0.15f));
-            bl->AddRect(ImVec2(lo.x, lo.y), ImVec2(hi.x, hi.y), col32(kAccent, 0.9f), 0.0f, 0, 1.5f);
+            bl->AddRect(ImVec2(lo.x, lo.y), ImVec2(hi.x, hi.y), col32(kAccent, 0.9f), 0.0f, 1.5f);
         }
     }
     collisionOverlay(app);
@@ -3262,7 +3265,12 @@ void dockLayout(App& app, ImGuiID id, ImVec2 pos, ImVec2 size) {
     ImGui::DockBuilderDockWindow("Properties", rightBottom);
     for (int i = 0; i < CAT_COUNT; i++) ImGui::DockBuilderDockWindow(pageTitle(i).c_str(), rightBottom);
     ImGui::DockBuilderDockWindow("Training Curves", rightBottom);
+    // the Timeline under the viewport (Blender's Layout workspace): header + scrubbing strip + a few rows
+    float tlFrac = std::clamp(ImGui::GetFrameHeight() * 5.4f / std::max(size.y, 1.0f), 0.06f, 0.3f);
+    ImGuiID bottom = ImGui::DockBuilderSplitNode(main, ImGuiDir_Down, tlFrac, nullptr, &main);
+    ImGui::DockBuilderDockWindow("Timeline", bottom);
     ImGui::DockBuilderFinish(id);
+    g_layoutVersion = 2;
     (void)app;
 }
 
@@ -3281,8 +3289,8 @@ void dockHost(App& app) {
                      ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar);
     ImGui::PopStyleVar(3);
     ImGuiID id = ImGui::GetID("ElectroDock");
-    if (app.resetLayout || !ImGui::DockBuilderGetNode(id)) {
-        if (app.resetLayout) app.showOutliner = app.showProperties = true;
+    if (app.resetLayout || !ImGui::DockBuilderGetNode(id) || g_layoutVersion < 2) {
+        if (app.resetLayout) app.showOutliner = app.showProperties = g_showTimeline = true;
         dockLayout(app, id, vp->WorkPos, size);
         app.resetLayout = false;
     }
@@ -3306,14 +3314,17 @@ void panelsReadLine(ImGuiContext*, ImGuiSettingsHandler* h, void*, const char* l
     if (sscanf(line, "Outliner=%d", &v) == 1) app.showOutliner = v != 0;
     else if (sscanf(line, "Properties=%d", &v) == 1) app.showProperties = v != 0;
     else if (sscanf(line, "Curves=%d", &v) == 1) g_showCurves = v != 0;
+    else if (sscanf(line, "Timeline=%d", &v) == 1) g_showTimeline = v != 0;
+    else if (sscanf(line, "Layout=%d", &v) == 1) g_layoutVersion = v;
     else if (sscanf(line, "Page=%d", &v) == 1) g_category = std::clamp(v, 0, (int)CAT_COUNT - 1);
     else if (sscanf(line, "Workspace=%d", &v) == 1) g_workspace = std::clamp(v, 0, 4);
     else if (sscanf(line, "Popped%d=%d", &i, &v) == 2 && i >= 0 && i < CAT_COUNT) g_popped[i] = v != 0;
 }
 void panelsWriteAll(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* buf) {
     App& app = *(App*)h->UserData;
-    buf->appendf("[Electro][Panels]\nOutliner=%d\nProperties=%d\nCurves=%d\nPage=%d\nWorkspace=%d\n", (int)app.showOutliner,
-                 (int)app.showProperties, (int)g_showCurves, g_category, g_workspace);
+    buf->appendf("[Electro][Panels]\nOutliner=%d\nProperties=%d\nCurves=%d\nPage=%d\nWorkspace=%d\nTimeline=%d\nLayout=%d\n",
+                 (int)app.showOutliner, (int)app.showProperties, (int)g_showCurves, g_category, g_workspace, (int)g_showTimeline,
+                 g_layoutVersion);
     for (int i = 0; i < CAT_COUNT; i++)
         if (g_popped[i]) buf->appendf("Popped%d=1\n", i);
     buf->append("\n");
@@ -3334,7 +3345,7 @@ void toasts(App& app) {
         ImVec2 p2(p1.x + ts.x + pad.x * 2, y);
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         dl->AddRectFilled(p1, p2, IM_COL32(25, 28, 36, (int)(235 * alpha)), 8.0f);
-        dl->AddRect(p1, p2, IM_COL32(75, 143, 255, (int)(200 * alpha)), 8.0f, 0, 1.5f);
+        dl->AddRect(p1, p2, IM_COL32(75, 143, 255, (int)(200 * alpha)), 8.0f, 1.5f);
         dl->AddText(ImVec2(p1.x + pad.x, p1.y + pad.y), IM_COL32(235, 238, 245, (int)(255 * alpha)), app.toasts[i].first.c_str());
         y = p1.y - 6;
     }
@@ -3475,6 +3486,7 @@ bool saveSceneView(App& app, const std::string& path) {
     f << b;
     snprintf(b, sizeof(b), "cursor3d %.9g %.9g %.9g\n", app.cursor3d.x, app.cursor3d.y, app.cursor3d.z);
     f << b;
+    f << "timeline " << app.frameStart << " " << app.frameEnd << " " << (app.stopAtEnd ? 1 : 0) << "\n";
     for (const SettingRef& s : settingRegistry(app)) f << "render " << s.key << " " << formatSetting(s) << "\n";
     return (bool)f;
 }
@@ -3495,6 +3507,9 @@ void loadSceneView(App& app, const std::string& path) {
                 if (c.walking()) c.endWalk(true);
                 c.pivot = p, c.distance = dist, c.yaw = yaw, c.pitch = pitch, c.fovY = fov, c.ortho = ortho != 0;
             }
+        } else if (tag == "timeline") {
+            int s0 = 0, s1 = 0, stop = 1;
+            if (ls >> s0 >> s1 >> stop && s1 > s0) app.frameStart = s0, app.frameEnd = s1, app.stopAtEnd = stop != 0;
         } else if (tag == "cursor3d") {
             glm::vec3 p;
             if (ls >> p.x >> p.y >> p.z) app.cursor3d = p;
@@ -3830,7 +3845,7 @@ void topBar(App& app) {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Simulation")) {
-        bool playing = w.state() == SimState::Playing;
+        bool playing = physapp::isPlaying(app);
         if (ImGui::MenuItem(playing ? "Pause" : "Play", "P")) {
             if (playing) physapp::pause(app);
             else physapp::play(app);
@@ -3870,6 +3885,7 @@ void topBar(App& app) {
     }
     if (ImGui::BeginMenu("View")) {
         ImGui::MenuItem("Outliner", nullptr, &app.showOutliner);
+        ImGui::MenuItem("Timeline", nullptr, &g_showTimeline);
         ImGui::MenuItem("Properties", "N", &app.showProperties);
         ImGui::MenuItem("Training Curves", nullptr, &g_showCurves);
         if (ImGui::BeginMenu("Pages as panels")) {
@@ -4255,105 +4271,543 @@ void healthPanel(App& app) {
     ImGui::PopStyleColor();
 }
 
-// Timeline (bottom of the viewport while simulating): the recording of this run. Drag along it to see any moment
-// exactly (the simulation pauses there); Play continues from the moment shown. Warning events are marked on it.
-void timelineBar(App& app) {
+// ---------------------------------------------------------------- Timeline (Blender's Timeline editor)
+// An area docked under the viewport, laid out and coloured like Blender 5.2's (its factory theme): a header (editor
+// type, Playback / Recording / View / Marker menus, the record toggle, the six transport buttons, the current frame,
+// Start / End) over the region: the frame numbers on the dark scrubbing strip, the playhead (blue box + line), the
+// darkened outside of the frame range, physics warnings as markers and the recording as a cache strip (rigid-body
+// orange). Frames are 1/60 s of simulation time. Click / drag scrubs, the wheel zooms, Ctrl+wheel or the middle
+// button pans, Home frames all; over it: arrows step frames, Shift+arrows jump to the ends, Up / Down to markers,
+// Space plays, Shift+Ctrl+Space plays backwards.
+namespace tl {
+const ImU32 kScrub = IM_COL32(0x1D, 0x1D, 0x1D, 255);      // regions.scrubbing.back
+const ImU32 kScrubText = IM_COL32(0x80, 0x80, 0x80, 255);  // regions.scrubbing.text
+const ImU32 kGridMajor = IM_COL32(0x16, 0x16, 0x16, 150);  // dopesheet grid
+const ImU32 kGridMinor = IM_COL32(0x16, 0x16, 0x16, 60);
+const ImU32 kPlayhead = IM_COL32(0x47, 0x72, 0xB3, 255);   // common.anim.playhead
+const ImU32 kOutside = IM_COL32(0x17, 0x17, 0x17, 155);    // outside the frame range (back -25, alpha -100)
+const ImU32 kMarkerText = IM_COL32(255, 255, 255, 128);    // scrubbing.time_marker
+const ImU32 kWidget = IM_COL32(0x54, 0x54, 0x54, 255), kWidgetHover = IM_COL32(0x65, 0x65, 0x65, 255);
+const ImU32 kWidgetText = IM_COL32(0xE6, 0xE6, 0xE6, 255), kOutline = IM_COL32(0x3D, 0x3D, 0x3D, 255);
+const ImU32 kSel = IM_COL32(0x47, 0x72, 0xB3, 255);       // wcol inner_sel
+constexpr double kFps = 60.0;
+struct State {
+    double v0 = -25.0, v1 = 625.0;  // visible frames
+    bool autoFit = true;            // until the view is zoomed / panned (Home: back)
+    bool seconds = false, markers = true, cache = true, follow = true;
+    bool hovered = false, scrubbing = false, wasPlaying = false;
+    int selMarker = -1;
+};
+State g;
+
+int frameOfTime(double t) { return (int)std::lround(t * kFps); }
+double currentFrame(App& app) {
+    PhysicsWorld& w = app.physics;
+    if (!w.simulating()) return 0.0;
+    return (w.cursor() >= 0 ? w.recordedTime((size_t)w.cursor()) : w.simTime()) * kFps;
+}
+void seekFrame(App& app, double f) {
+    PhysicsWorld& w = app.physics;
+    if (!w.simulating() || w.recordedFrames() == 0) return;
+    app.replayDir = 0;
+    w.seek(physapp::frameNear(w, f / kFps));
+}
+void stepFrames(App& app, int d) {
     PhysicsWorld& w = app.physics;
     size_t n = w.recordedFrames();
-    if (!w.simulating() || n == 0) {
-        g_timelineH = 0.0f;
+    if (!w.simulating() || n == 0) return;
+    app.replayDir = 0;
+    long long i = w.cursor() >= 0 ? w.cursor() : (long long)n - 1;
+    if (d > 0 && (w.cursor() < 0 || i + 1 >= (long long)n)) {  // past the newest: simulate one more frame
+        if (w.state() != SimState::Playing) physapp::stepFrame(app);
         return;
     }
-    float fh = ImGui::GetFrameHeight();
-    float h = fh + 14.0f;
-    g_timelineH = h;
-    ImGui::SetNextWindowPos(ImVec2(g_viewMin.x, g_viewMax.y - h));
-    ImGui::SetNextWindowSize(ImVec2(g_viewMax.x - g_viewMin.x, h));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 7));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(kHeaderBg.x, kHeaderBg.y, kHeaderBg.z, 0.96f));
-    ImGui::Begin("##timeline", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
-    ImGui::PopStyleColor();
-    long long cur = w.cursor() >= 0 ? w.cursor() : (long long)n - 1;
-    auto seekTo = [&](long long i) {
-        i = std::clamp(i, 0LL, (long long)n - 1);
-        w.seek((size_t)i);
-    };
-    float bs = fh;
-    if (iconButton("##tlstart", 0xe5a4 /*skip-back*/, ImVec2(bs, bs), "First recorded moment", true)) seekTo(0);
-    ImGui::SameLine(0, 2);
-    if (iconButton("##tlprev", 0xe138 /*caret-left*/, ImVec2(bs, bs), "One frame back (1/60 s)", true)) seekTo(cur - 1);
-    ImGui::SameLine(0, 2);
-    bool playing = w.state() == SimState::Playing;
-    if (iconButton("##tlplay", playing ? ic::Pause : ic::Play, ImVec2(bs, bs),
-                   playing ? "Pause" : w.cursor() >= 0 ? "Continue from this moment (what was recorded after it is replaced)" : "Play", true)) {
-        if (playing) physapp::pause(app);
-        else physapp::play(app);
+    w.seek((size_t)std::clamp(i + d, 0LL, (long long)n - 1));
+}
+void jumpStart(App& app) { seekFrame(app, std::max((double)app.frameStart, app.physics.recordedFrames() ? app.physics.recordedTime(0) * kFps : 0.0)); }
+void jumpEnd(App& app) {
+    PhysicsWorld& w = app.physics;
+    size_t n = w.recordedFrames();
+    if (!w.simulating() || n == 0) return;
+    app.replayDir = 0;
+    if (app.frameEnd < w.recordedTime(n - 1) * kFps) seekFrame(app, app.frameEnd);
+    else w.live();  // (the newest moment, paused)
+}
+void jumpMarker(App& app, int dir) {
+    double cur = currentFrame(app);
+    double best = dir > 0 ? 1e18 : -1e18;
+    for (auto& [t, kind] : g_healthMarks) {
+        double f = t * kFps;
+        if (dir > 0 && f > cur + 0.5 && f < best) best = f;
+        if (dir < 0 && f < cur - 0.5 && f > best) best = f;
     }
-    ImGui::SameLine(0, 2);
-    if (iconButton("##tlnext", 0xe13a /*caret-right*/, ImVec2(bs, bs), "One frame forward", true)) seekTo(cur + 1);
-    ImGui::SameLine(0, 2);
-    if (iconButton("##tlend", ic::Step, ImVec2(bs, bs), "Newest moment", true)) w.live();
-    ImGui::SameLine(0, 10);
-    // ---- the scrub bar
-    double t0 = w.recordedTime(0), t1 = w.recordedTime(n - 1), tc = w.recordedTime((size_t)cur);
-    char label[96];
-    snprintf(label, sizeof(label), "%s  t = %.2f s  (%.1f - %.1f s)   %.1f MB", w.cursor() >= 0 ? "REPLAY" : "LIVE", tc, t0, t1,
-             w.recordingBytes() / 1e6);
-    float lw = ImGui::CalcTextSize(label).x + 16;
+    if (std::fabs(best) < 1e17) seekFrame(app, best);
+}
+void togglePlay(App& app) {
+    if (physapp::isPlaying(app)) physapp::pause(app);
+    else physapp::play(app);
+}
+void frameAll() { g.autoFit = true; }
+const char* markerName(PhysicsIssue::Kind k) {
+    switch (k) {
+        case PhysicsIssue::Overlap: return "overlap";
+        case PhysicsIssue::Slipping: return "slip";
+        case PhysicsIssue::JointLimit: return "joint limit";
+        case PhysicsIssue::ServoBlocked: return "servo blocked";
+        case PhysicsIssue::ForceLimit: return "full force";
+        default: return "unstable";
+    }
+}
+ImU32 markerColor(PhysicsIssue::Kind k) { return k == PhysicsIssue::Slipping || k == PhysicsIssue::ForceLimit ? IM_COL32(255, 180, 60, 255) : IM_COL32(255, 85, 70, 255); }
+
+// Blender's transport icons, drawn: 0 jump to start, 1 previous marker, 2 play reverse, 3 play, 4 next marker,
+// 5 jump to end, 6 pause.
+void transportIcon(ImDrawList* dl, ImVec2 c, int kind, ImU32 col, float s) {
+    float h = s * 0.5f;  // triangle half height
+    auto triR = [&](float x, float y, float hh) { dl->AddTriangleFilled(ImVec2(x - hh * 0.85f, y - hh), ImVec2(x - hh * 0.85f, y + hh), ImVec2(x + hh * 0.85f, y), col); };
+    auto triL = [&](float x, float y, float hh) { dl->AddTriangleFilled(ImVec2(x + hh * 0.85f, y - hh), ImVec2(x - hh * 0.85f, y), ImVec2(x + hh * 0.85f, y + hh), col); };
+    auto diamond = [&](float x, float y, float r) {
+        dl->AddQuadFilled(ImVec2(x, y - r), ImVec2(x + r, y), ImVec2(x, y + r), ImVec2(x - r, y), col);
+    };
+    switch (kind) {
+        case 0: dl->AddRectFilled(ImVec2(c.x - h * 1.1f, c.y - h), ImVec2(c.x - h * 0.7f, c.y + h), col); triL(c.x + h * 0.25f, c.y, h); break;
+        case 5: dl->AddRectFilled(ImVec2(c.x + h * 0.7f, c.y - h), ImVec2(c.x + h * 1.1f, c.y + h), col); triR(c.x - h * 0.25f, c.y, h); break;
+        case 1: triL(c.x - h * 0.75f, c.y, h * 0.6f); diamond(c.x + h * 0.55f, c.y, h * 0.72f); break;
+        case 4: diamond(c.x - h * 0.55f, c.y, h * 0.72f); triR(c.x + h * 0.75f, c.y, h * 0.6f); break;
+        case 2: triL(c.x, c.y, h); break;
+        case 3: triR(c.x, c.y, h); break;
+        default:
+            dl->AddRectFilled(ImVec2(c.x - h * 0.75f, c.y - h), ImVec2(c.x - h * 0.2f, c.y + h), col);
+            dl->AddRectFilled(ImVec2(c.x + h * 0.2f, c.y - h), ImVec2(c.x + h * 0.75f, c.y + h), col);
+    }
+}
+
+// A Blender widget background (wcol: inner #545454, outline #3D3D3D, roundness 0.4); corners: ImDrawFlags.
+void widgetBg(ImDrawList* dl, ImVec2 a, ImVec2 b, bool hov, bool on, ImDrawFlags corners) {
+    float r = (b.y - a.y) * 0.2f;
+    dl->AddRectFilled(a, b, on ? kSel : hov ? kWidgetHover : kWidget, r, corners);
+    dl->AddRect(a, b, kOutline, r, 1.0f, corners);  // (1.92.8: thickness before flags)
+}
+
+// One button of a joined row (Blender's aligned buttons). Returns true when clicked.
+bool joinedButton(const char* id, ImVec2 size, ImDrawFlags corners, int iconKind, const char* tip, bool on = false) {
     ImVec2 p = ImGui::GetCursorScreenPos();
-    float bw = std::max(60.0f, ImGui::GetContentRegionAvail().x - lw);
-    ImGui::InvisibleButton("##scrub", ImVec2(bw, bs));
-    bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
-    auto xOf = [&](double t) { return p.x + 6 + (float)((t - t0) / std::max(t1 - t0, 1e-6)) * (bw - 12); };
-    auto timeAtMouse = [&] {
-        float fx = std::clamp((ImGui::GetIO().MousePos.x - p.x - 6) / std::max(bw - 12, 1.0f), 0.0f, 1.0f);
-        return t0 + fx * (t1 - t0);
-    };
-    if (act) {
-        double t = timeAtMouse();
-        long long lo = 0, hi = (long long)n - 1;  // (the frame nearest that time)
-        while (lo < hi) {
-            long long mid = (lo + hi) / 2;
-            if (w.recordedTime((size_t)mid) < t) lo = mid + 1;
-            else hi = mid;
-        }
-        long long best = lo;
-        if (best > 0 && std::fabs(w.recordedTime((size_t)best - 1) - t) < std::fabs(w.recordedTime((size_t)best) - t)) best--;
-        if (best != cur || w.cursor() < 0) seekTo(best);
-    }
+    bool pressed = ImGui::InvisibleButton(id, size);
+    bool hov = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    float cy = p.y + bs * 0.5f;
-    dl->AddRectFilled(ImVec2(p.x, cy - 4), ImVec2(p.x + bw, cy + 4), IM_COL32(20, 20, 20, 255), 4.0f);
-    dl->AddRectFilled(ImVec2(p.x, cy - 4), ImVec2(xOf(tc), cy + 4), col32(kAccent, hov || act ? 1.0f : 0.8f), 4.0f);
-    for (int s = (int)std::ceil(t0); s <= (int)t1; s++) {  // a tick every second, longer every 5
-        float x = xOf(s);
-        dl->AddLine(ImVec2(x, cy + 5), ImVec2(x, cy + (s % 5 == 0 ? 11 : 8)), IM_COL32(255, 255, 255, 60));
+    widgetBg(dl, p, ImVec2(p.x + size.x, p.y + size.y), hov, on, corners);
+    transportIcon(dl, ImVec2(p.x + size.x * 0.5f, p.y + size.y * 0.5f), iconKind, hov ? IM_COL32_WHITE : kWidgetText, size.y * 0.52f);
+    if (hov && tip) ImGui::SetTooltip("%s", tip);
+    return pressed;
+}
+
+// Blender's number field: grey box, the value centred (or a label on the left and the value on the right),
+// arrows at both ends on hover (click: -1 / +1), drag to change, double-click to type.
+bool numberField(const char* id, const char* label, int* v, int lo, int hi, float width, ImDrawFlags corners, const char* tip) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float fh = ImGui::GetFrameHeight();
+    ImGuiID gid = ImGui::GetID(id);
+    bool typing = ImGui::TempInputIsActive(gid);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    if (!typing) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    // (the background goes under the widget: drawn first, with the hover state of the last frame)
+    static ImGuiID lastHov = 0;
+    bool hovPrev = lastHov == gid;
+    if (!typing) widgetBg(dl, p, ImVec2(p.x + width, p.y + fh), hovPrev, false, corners);
+    ImGui::SetNextItemWidth(width);
+    int before = *v;
+    bool changed = ImGui::DragInt(id, v, 0.25f, lo, hi, "%d", ImGuiSliderFlags_AlwaysClamp);
+    bool hov = ImGui::IsItemHovered();
+    if (hov) lastHov = gid;
+    else if (lastHov == gid) lastHov = 0;
+    if (ImGui::IsItemDeactivated() && !typing && ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 9.0f) {  // a click on an arrow
+        float mx = ImGui::GetIO().MousePos.x;
+        if (mx < p.x + 14) *v = std::max(lo, *v - 1);
+        else if (mx > p.x + width - 14) *v = std::min(hi, *v + 1);
     }
-    for (auto& [t, kind] : g_healthMarks) {  // warning events
-        if (t < t0 || t > t1) continue;
-        float x = xOf(t);
-        ImU32 c = kind == PhysicsIssue::Slipping ? IM_COL32(255, 180, 60, 255) : IM_COL32(255, 80, 70, 255);
-        dl->AddTriangleFilled(ImVec2(x, cy - 5), ImVec2(x - 5, cy - 13), ImVec2(x + 5, cy - 13), c);
+    changed |= *v != before;
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(typing ? 3 : 4);
+    if (!typing) {
+        char val[32];
+        snprintf(val, sizeof(val), "%d", *v);
+        ImVec2 vs = ImGui::CalcTextSize(val);
+        float ty = p.y + (fh - vs.y) * 0.5f;
+        if (label) {
+            dl->AddText(ImVec2(p.x + (hov ? 16 : 8), ty), kWidgetText, label);
+            dl->AddText(ImVec2(p.x + width - vs.x - (hov ? 16 : 8), ty), kWidgetText, val);
+        } else {
+            dl->AddText(ImVec2(p.x + (width - vs.x) * 0.5f, ty), kWidgetText, val);
+        }
+        if (hov) {  // ◂ ▸
+            float cy = p.y + fh * 0.5f, ah = fh * 0.17f;
+            ImU32 ac = IM_COL32(0xE6, 0xE6, 0xE6, 200);
+            dl->AddTriangleFilled(ImVec2(p.x + 5, cy), ImVec2(p.x + 5 + ah * 1.2f, cy - ah), ImVec2(p.x + 5 + ah * 1.2f, cy + ah), ac);
+            float rx = p.x + width - 5;
+            dl->AddTriangleFilled(ImVec2(rx, cy), ImVec2(rx - ah * 1.2f, cy + ah), ImVec2(rx - ah * 1.2f, cy - ah), ac);
+            if (tip) ImGui::SetTooltip("%s", tip);
+        }
     }
-    float hx = xOf(tc);
-    dl->AddRectFilled(ImVec2(hx - 2, p.y - 1), ImVec2(hx + 2, p.y + bs + 1), IM_COL32(255, 255, 255, 240), 2.0f);
-    if (hov) {
-        std::string mark;  // (the warning under the mouse)
-        for (auto& [mt, kind] : g_healthMarks)
-            if (std::fabs(xOf(mt) - ImGui::GetIO().MousePos.x) < 6)
-                for (auto& [k, e] : g_healthLog)
-                    if (e.issue.kind == kind) mark = "\n" + e.issue.text;
-        ImGui::SetTooltip("t = %.2f s: drag to see any moment (the simulation pauses there)%s", timeAtMouse(), mark.c_str());
+    return changed;
+}
+}  // namespace tl
+
+void timelinePlaybackMenu(App& app) {
+    PhysicsWorld& w = app.physics;
+    ImGui::TextDisabled("Playback");
+    bool past = w.state() == SimState::Paused && w.cursor() >= 0;
+    if (ImGui::MenuItem("Simulate from this frame", nullptr, false, past)) physapp::simulateFromHere(app);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Paused on an earlier frame: simulate again from it (change a setting first to compare). What was "
+                          "recorded after this frame is replaced. Play only replays the recording.");
+    ImGui::MenuItem("Stop at End frame", nullptr, &app.stopAtEnd);
+    ImGui::MenuItem("Follow current frame", nullptr, &tl::g.follow);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
+    ui::SliderFloat("Speed", &w.settings.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+}
+void timelineRecordingMenu(App& app) {
+    PhysicsWorld& w = app.physics;
+    ImGui::TextDisabled("Recording");
+    ImGui::MenuItem("Record the simulation", nullptr, &w.settings.record);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
+    ui::SliderFloat("Keep last", &w.settings.recordSeconds, 10.0f, 600.0f, "%.0f s", ImGuiSliderFlags_Logarithmic);
+    ImGui::TextDisabled("%zu frames, %.1f MB", w.recordedFrames(), w.recordingBytes() / 1e6);
+}
+void timelineViewMenu(App& app) {
+    (void)app;
+    if (ImGui::MenuItem("Frame All", "Home")) tl::frameAll();
+    if (ImGui::MenuItem("Go to Current Frame", "Numpad .")) {
+        double f = tl::currentFrame(app), half = (tl::g.v1 - tl::g.v0) * 0.5;
+        tl::g.v0 = f - half, tl::g.v1 = f + half, tl::g.autoFit = false;
+    }
+    ImGui::Separator();
+    ImGui::MenuItem("Show Seconds", "Ctrl+T", &tl::g.seconds);
+    ImGui::MenuItem("Show Markers", nullptr, &tl::g.markers);
+    ImGui::MenuItem("Show Cache", nullptr, &tl::g.cache);
+    ImGui::Separator();
+    ImGui::MenuItem("Timeline", nullptr, &g_showTimeline);
+}
+void timelineMarkerMenu(App& app) {
+    if (ImGui::MenuItem("Jump to Next Marker", "Up")) tl::jumpMarker(app, 1);
+    if (ImGui::MenuItem("Jump to Previous Marker", "Down")) tl::jumpMarker(app, -1);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Clear Markers", nullptr, false, !g_healthMarks.empty())) g_healthMarks.clear();
+    ImGui::TextDisabled("Markers are the physics warnings of this run.");
+}
+
+void timelineArea(App& app) {
+    tl::g.hovered = false;
+    if (!g_showTimeline) return;
+    PhysicsWorld& w = app.physics;
+    using namespace tl;
+    ImGuiWindowClass wc;
+    wc.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoTabBar;
+    ImGui::SetNextWindowClass(&wc);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, kHeaderBg);
+    bool open = ImGui::Begin("Timeline", &g_showTimeline,
+                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    if (!open) {
+        ImGui::End();
+        return;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float fh = ImGui::GetFrameHeight();
+    ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+    float hh = fh + 8;  // header height (as the viewport's)
+    size_t n = w.recordedFrames();
+    bool sim = w.simulating();
+    double cur = currentFrame(app);
+
+    // ================= header
+    ImGui::SetCursorPos(ImVec2(6, 4));
+    {  // editor type (Blender's dropdown: here only the Timeline)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.08f));
+        if (ImGui::Button((icon(0xe19a) + " " + icon(0xe136)).c_str())) ImGui::OpenPopup("##tltype");
+        ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Timeline");
+        if (ImGui::BeginPopup("##tltype")) {
+            ImGui::TextDisabled("Editor type");
+            ImGui::MenuItem("Timeline", nullptr, true);
+            if (ImGui::MenuItem("Hide the Timeline")) g_showTimeline = false;
+            ImGui::EndPopup();
+        }
+    }
+    ImGui::SameLine(0, 4);
+    headerMenu((std::string("Playback ") + icon(0xe136)).c_str(), app, timelinePlaybackMenu);
+    ImGui::SameLine(0, 2);
+    headerMenu((std::string("Recording ") + icon(0xe136)).c_str(), app, timelineRecordingMenu);
+    ImGui::SameLine(0, 2);
+    headerMenu("View", app, timelineViewMenu);
+    ImGui::SameLine(0, 2);
+    headerMenu("Marker", app, timelineMarkerMenu);
+    float menusEnd = ImGui::GetCursorPosX() + ImGui::GetItemRectSize().x;
+    menusEnd = ImGui::GetItemRectMax().x - wp.x;
+
+    // ---- centre: record toggle, then the transport (joined)
+    float bw = fh * 1.2f, recW = fh * 1.2f;
+    float groupW = recW + 12 + bw * 6;
+    float gx = std::max(menusEnd + 16, ws.x * 0.5f - groupW * 0.5f);
+    ImGui::SetCursorPos(ImVec2(gx, 4));
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        bool rec = w.settings.record;
+        if (ImGui::InvisibleButton("##tlrec", ImVec2(recW, fh))) w.settings.record = !rec;
+        bool hov = ImGui::IsItemHovered();
+        widgetBg(dl, p, ImVec2(p.x + recW, p.y + fh), hov, rec, ImDrawFlags_RoundCornersAll);
+        dl->AddCircleFilled(ImVec2(p.x + recW * 0.5f, p.y + fh * 0.5f), fh * 0.22f, rec ? IM_COL32(232, 77, 77, 255) : kWidgetText);
+        if (hov)
+            ImGui::SetTooltip(rec ? "Recording the simulation (the timeline can replay any moment). Click: stop recording"
+                                  : "Not recording. Click: record the simulation for the timeline");
     }
     ImGui::SameLine(0, 12);
-    if (w.cursor() >= 0) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.35f, 1), "%s", label);
-    else ImGui::TextDisabled("%s", label);
+    {
+        bool playing = physapp::isPlaying(app);
+        bool rev = app.replayDir < 0, fwd = playing && !rev;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        if (joinedButton("##tl0", ImVec2(bw, fh), ImDrawFlags_RoundCornersLeft, 0, "Jump to Endpoint: the start of the frame range (Shift+Left)"))
+            jumpStart(app);
+        ImGui::SameLine();
+        if (joinedButton("##tl1", ImVec2(bw, fh), ImDrawFlags_RoundCornersNone, 1, "Jump to the previous marker: physics warning (Down)"))
+            jumpMarker(app, -1);
+        ImGui::SameLine();
+        if (joinedButton("##tl2", ImVec2(bw, fh), ImDrawFlags_RoundCornersNone, rev ? 6 : 2,
+                         rev ? "Pause" : "Play Animation in reverse: replays the recording backwards (Shift+Ctrl+Space)")) {
+            if (rev) physapp::pause(app);
+            else physapp::playReverse(app);
+        }
+        ImGui::SameLine();
+        if (joinedButton("##tl3", ImVec2(bw, fh), ImDrawFlags_RoundCornersNone, fwd ? 6 : 3,
+                         fwd ? "Pause (Space)"
+                             : w.cursor() >= 0 ? "Play: replays the recording from here, then simulates on from its newest frame (Space)"
+                                               : "Play the simulation (Space)")) {
+            if (fwd) physapp::pause(app);
+            else physapp::play(app);
+        }
+        ImGui::SameLine();
+        if (joinedButton("##tl4", ImVec2(bw, fh), ImDrawFlags_RoundCornersNone, 4, "Jump to the next marker: physics warning (Up)"))
+            jumpMarker(app, 1);
+        ImGui::SameLine();
+        if (joinedButton("##tl5", ImVec2(bw, fh), ImDrawFlags_RoundCornersRight, 5,
+                         "Jump to Endpoint: the End frame, or the newest recorded frame (Shift+Right)"))
+            jumpEnd(app);
+        ImGui::PopStyleVar();
+    }
+
+    // ---- right: current frame, Start / End
+    {
+        float fw = fh * 2.9f, sw = fh * 4.6f;
+        float rx = ws.x - 8 - sw * 2 - 10 - fw;
+        ImGui::SetCursorPos(ImVec2(std::max(rx, gx + groupW + 16), 4));
+        int cf = (int)std::lround(cur);
+        int lo = n ? frameOfTime(w.recordedTime(0)) : 0, hi = n ? frameOfTime(w.recordedTime(n - 1)) : 0;
+        if (numberField("##tlcur", nullptr, &cf, std::min(lo, cf), std::max(hi, cf), fw, ImDrawFlags_RoundCornersAll,
+                        "Current frame (1/60 s of simulation). Drag or type to go to a recorded frame"))
+            seekFrame(app, cf);
+        ImGui::SameLine(0, 10);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        numberField("##tlstart", "Start", &app.frameStart, 0, std::max(app.frameEnd - 1, 0), sw, ImDrawFlags_RoundCornersLeft,
+                    "First frame of the range: replaying backwards stops here");
+        ImGui::SameLine();
+        numberField("##tlend", "End", &app.frameEnd, app.frameStart + 1, 1000000, sw, ImDrawFlags_RoundCornersRight,
+                     "Last frame of the range: playing stops here (Timeline > Playback > Stop at End frame)");
+        ImGui::PopStyleVar();
+    }
+
+    // ================= region
+    float x0 = wp.x, x1 = wp.x + ws.x, y0 = wp.y + hh, y1 = wp.y + ws.y;
+    if (y1 - y0 < 8.0f) {
+        ImGui::End();
+        return;
+    }
+    float scrubH = fh + 2;
+    float ys = y0 + scrubH;  // main area starts under the scrubbing strip
+    // view: everything recorded (or 10 s), until zoomed / panned
+    double newest = n ? w.recordedTime(n - 1) * kFps : 0.0, first = n ? w.recordedTime(0) * kFps : 0.0;
+    if (g.autoFit) {
+        double lo = std::min((double)app.frameStart, first), hi = std::max({newest, cur, 600.0});
+        double pad = (hi - lo) * 0.04 + 5.0;
+        g.v0 = lo - pad, g.v1 = hi + pad;
+    } else if (g.follow && physapp::isPlaying(app) && (cur > g.v1 || cur < g.v0)) {  // (page on: Follow current frame)
+        double span = g.v1 - g.v0;
+        g.v0 = app.replayDir < 0 ? cur - span * 0.9 : cur - span * 0.1;
+        g.v1 = g.v0 + span;
+    }
+    double span = std::max(g.v1 - g.v0, 1.0);
+    float W = x1 - x0;
+    auto X = [&](double f) { return x0 + (float)((f - g.v0) / span) * W; };
+    auto F = [&](float x) { return g.v0 + (double)(x - x0) / std::max(W, 1.0f) * span; };
+
+    dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
+    // frame range: outside darkened (main area only)
+    if (app.frameStart > g.v0) dl->AddRectFilled(ImVec2(x0, ys), ImVec2(X(app.frameStart), y1), kOutside);
+    if (app.frameEnd < g.v1) dl->AddRectFilled(ImVec2(X(app.frameEnd), ys), ImVec2(x1, y1), kOutside);
+    // grid + frame numbers
+    double ppf = W / span;
+    char sample[32];
+    snprintf(sample, sizeof(sample), g.seconds ? "88:88" : "%d", (int)std::max(std::fabs(g.v0), std::fabs(g.v1)));
+    float minPx = ImGui::CalcTextSize(sample).x + 28.0f;
+    static const double framesSteps[] = {1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000};
+    static const double secSteps[] = {6, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 18000, 36000, 108000, 216000};
+    double step = 0.0;
+    for (double s : g.seconds ? std::vector<double>(std::begin(secSteps), std::end(secSteps))
+                              : std::vector<double>(std::begin(framesSteps), std::end(framesSteps)))
+        if (s * ppf >= minPx) {
+            step = s;
+            break;
+        }
+    if (step == 0.0) step = 1e6;
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, ys), kScrub);
+    if (step * 0.5 * ppf >= 16.0 && step >= 2.0)
+        for (double f = std::floor(g.v0 / (step * 0.5)) * step * 0.5; f <= g.v1; f += step * 0.5)
+            dl->AddLine(ImVec2(X(f), ys), ImVec2(X(f), y1), kGridMinor);
+    for (double f = std::floor(g.v0 / step) * step; f <= g.v1; f += step) {
+        float x = std::floor(X(f)) + 0.5f;
+        dl->AddLine(ImVec2(x, ys), ImVec2(x, y1), kGridMajor);
+        char t[32];
+        if (g.seconds) {
+            double sec = f / kFps;
+            if (std::fabs(sec) < 60.0) snprintf(t, sizeof(t), "%gs", std::round(sec * 10.0) / 10.0);
+            else snprintf(t, sizeof(t), "%d:%02d", (int)(sec / 60.0), (int)std::fmod(std::fabs(sec), 60.0));
+        } else snprintf(t, sizeof(t), "%d", (int)f);
+        ImVec2 ts = ImGui::CalcTextSize(t);
+        dl->AddText(ImVec2(x - ts.x * 0.5f, y0 + (scrubH - ts.y) * 0.5f), kScrubText, t);
+    }
+    // cache strip: the recording (rigid-body cache orange), the frame range faint behind it
+    float cacheH = 4.0f;
+    if (g.cache) {
+        dl->AddRectFilled(ImVec2(X(app.frameStart), y1 - cacheH - 2), ImVec2(X(app.frameEnd), y1 - 2), IM_COL32(255, 153, 0, 26));
+        if (n) dl->AddRectFilled(ImVec2(X(first), y1 - cacheH - 2), ImVec2(std::max(X(newest), X(first) + 1), y1 - 2), IM_COL32(255, 153, 0, 150));
+    }
+    // markers: physics warnings (Blender's marker shape at the bottom, the name beside it, a dashed line up)
+    int hoverMarker = -1;
+    if (g.markers) {
+        float yb = y1 - cacheH - 5, lastRight = -1e9f;
+        for (int k = 0; k < (int)g_healthMarks.size(); k++) {
+            auto& [t, kind] = g_healthMarks[k];
+            double f = t * kFps;
+            if (f < g.v0 || f > g.v1) continue;
+            float x = std::floor(X(f)) + 0.5f;
+            bool sel = k == g.selMarker;
+            for (float y = ys + 2; y < yb - 12; y += 6) dl->AddLine(ImVec2(x, y), ImVec2(x, std::min(y + 3, yb - 12)), sel ? IM_COL32(255, 255, 255, 160) : IM_COL32(255, 255, 255, 55));
+            ImVec2 pts[5] = {ImVec2(x - 4.5f, yb - 11), ImVec2(x + 4.5f, yb - 11), ImVec2(x + 4.5f, yb - 4), ImVec2(x, yb), ImVec2(x - 4.5f, yb - 4)};
+            dl->AddConvexPolyFilled(pts, 5, markerColor(kind));
+            dl->AddPolyline(pts, 5, sel ? IM_COL32_WHITE : IM_COL32(0, 0, 0, 200), 1.0f, ImDrawFlags_Closed);
+            const char* nm = markerName(kind);
+            ImVec2 ts = ImGui::CalcTextSize(nm);
+            bool room = x + 7 > lastRight + 6;  // (the name only where it covers no other marker)
+            for (auto& [t2, k2] : g_healthMarks) {
+                float x2 = X(t2 * kFps);
+                if (x2 > x + 1.0f && x2 - 6.0f < x + 7 + ts.x) room = false;
+            }
+            if (room) {
+                dl->AddText(ImVec2(x + 7, yb - 6 - ts.y), sel ? IM_COL32_WHITE : kMarkerText, nm);
+                lastRight = x + 7 + ts.x;
+            }
+            if (std::fabs(io.MousePos.x - x) < 6 && io.MousePos.y > yb - 16 && io.MousePos.y < y1) hoverMarker = k;
+        }
+    }
+    // playhead: line through the region, the frame number in a blue box on the scrubbing strip
+    if (cur >= g.v0 - 1 && cur <= g.v1 + 1) {
+        float x = std::floor(X(cur)) + 0.5f;
+        dl->AddLine(ImVec2(x, ys), ImVec2(x, y1), kPlayhead, 2.0f);
+        char t[32];
+        if (g.seconds) snprintf(t, sizeof(t), "%.2fs", cur / kFps);
+        else snprintf(t, sizeof(t), "%d", (int)std::lround(cur));
+        ImVec2 ts = ImGui::CalcTextSize(t);
+        float bwid = std::max(ts.x + 12.0f, scrubH * 1.2f);
+        dl->AddRectFilled(ImVec2(x - bwid * 0.5f, y0 + 2), ImVec2(x + bwid * 0.5f, ys - 2), kPlayhead, 4.0f);
+        dl->AddText(ImVec2(x - ts.x * 0.5f, y0 + (scrubH - ts.y) * 0.5f), IM_COL32_WHITE, t);
+    }
+    dl->PopClipRect();
+
+    // ================= input
+    ImGui::SetCursorScreenPos(ImVec2(x0, y0));
+    ImGui::InvisibleButton("##tlregion", ImVec2(W, y1 - y0),
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
+    bool regionHov = ImGui::IsItemHovered();
+    if (ImGui::IsItemActivated() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        g.scrubbing = true;
+        g.wasPlaying = physapp::isPlaying(app);
+        g.selMarker = hoverMarker;
+        if (hoverMarker >= 0) seekFrame(app, g_healthMarks[hoverMarker].first * kFps);
+    }
+    if (g.scrubbing && ImGui::IsMouseDown(ImGuiMouseButton_Left) && hoverMarker < 0) {
+        double f = F(io.MousePos.x);
+        if (n) f = std::clamp(f, first, newest);
+        if (std::fabs(f - currentFrame(app)) >= 0.5 || w.cursor() < 0 || app.replayDir) seekFrame(app, f);
+    }
+    if (g.scrubbing && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        g.scrubbing = false;
+        if (g.wasPlaying) physapp::play(app);  // (Blender: playing carries on from the frame let go on)
+    }
+    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f) && io.MouseDelta.x != 0.0f) {
+        if (io.KeyCtrl) {  // zoom around the middle
+            double c = (g.v0 + g.v1) * 0.5, s = span * std::exp(-io.MouseDelta.x * 0.01);
+            g.v0 = c - s * 0.5, g.v1 = c + s * 0.5;
+        } else {
+            double d = io.MouseDelta.x / ppf;
+            g.v0 -= d, g.v1 -= d;
+        }
+        g.autoFit = false;
+    }
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) ImGui::OpenPopup("##tlctx");
+    if (regionHov && hoverMarker >= 0) {
+        std::string text;
+        for (auto& [key, e] : g_healthLog)
+            if (e.issue.kind == g_healthMarks[hoverMarker].second) text = e.issue.text;
+        ImGui::SetTooltip("Frame %d: %s%s%s", frameOfTime(g_healthMarks[hoverMarker].first), markerName(g_healthMarks[hoverMarker].second),
+                          text.empty() ? "" : "\n", text.c_str());
+    }
+    g.hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+    if (g.hovered && io.MouseWheel != 0.0f) {
+        if (io.KeyCtrl) {
+            double d = span * 0.1 * io.MouseWheel;
+            g.v0 -= d, g.v1 -= d;
+        } else {
+            double c = F(io.MousePos.x), s = std::pow(1.2, -io.MouseWheel);
+            g.v0 = c - (c - g.v0) * s, g.v1 = c + (g.v1 - c) * s;
+        }
+        g.autoFit = false;
+    }
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, kAccent);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 7));
+    if (ImGui::BeginPopup("##tlctx")) {
+        bool past = w.state() == SimState::Paused && w.cursor() >= 0;
+        if (ImGui::MenuItem("Simulate from this frame", nullptr, false, past)) physapp::simulateFromHere(app);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Jump to Start", "Shift+Left", false, sim)) jumpStart(app);
+        if (ImGui::MenuItem("Jump to End", "Shift+Right", false, sim)) jumpEnd(app);
+        if (ImGui::MenuItem("Frame All", "Home")) frameAll();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    // keys over the timeline (Blender's frame keys)
+    if (g.hovered && !io.WantTextInput) {
+        bool shift = io.KeyShift, ctrl = io.KeyCtrl;
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) shift ? jumpStart(app) : stepFrames(app, -1);
+        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) shift ? jumpEnd(app) : stepFrames(app, 1);
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) jumpMarker(app, 1);
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) jumpMarker(app, -1);
+        if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) frameAll();
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_T, false)) g.seconds = !g.seconds;
+        if (ImGui::IsKeyPressed(ImGuiKey_Space, false) && !(ctrl && !shift)) {
+            if (ctrl && shift) {
+                if (app.replayDir < 0) physapp::pause(app);
+                else physapp::playReverse(app);
+            } else togglePlay(app);
+        }
+    }
     ImGui::End();
-    ImGui::PopStyleVar(3);
 }
 
 void aboutWindow() {
@@ -4411,6 +4865,7 @@ bool openSceneFile(App& app, const std::string& path) {
     return app.scenePath == path;
 }
 bool multiEdit(App& app, const PhysicsObject& was, const PhysicsObject& now) { return propagateEdits(app, was, now); }
+bool timelineHovered() { return tl::g.hovered; }
 
 void init(App& app) {
     IMGUI_CHECKVERSION();
@@ -4528,7 +4983,7 @@ void build(App& app) {
         if (g_showCurves) curvesWindow(app);
         viewportHeader(app);
         viewportToolbar(app);
-        timelineBar(app);
+        timelineArea(app);
         healthPanel(app);
         servoLibraryWindow(app);
         if (app.showHelp) helpWindow(app);

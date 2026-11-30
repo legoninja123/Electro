@@ -770,10 +770,31 @@ Caches that depend on scene changes:
   - Recording (`settings.record`, `recordSeconds` = 180): after each step, every ~1/60 s of sim time, the
     `mjSTATE_INTEGRATION` state plus the controllers' memory (`CtrlSnap`: policy last action / phase, servo ramps and
     delay queues, sensor-delay history, RNG) go into a ring buffer (<= 1 GB). `seek(i)` pauses and restores a frame
-    exactly; Play after a seek drops the recorded future and continues (`truncateAtCursor`). Cleared by Play from
+    exactly; `PhysicsWorld::play()` after a seek drops the recorded future and continues (`truncateAtCursor`; the app calls it through `physapp::simulateFromHere`). Cleared by Play from
     the editor, Stop and model rebuilds.
-  - Timeline (`timelineBar`, bottom of the viewport while simulating): first / previous / play-pause / next / newest,
-    a scrub bar with second ticks and warning markers (`g_healthMarks`, events from the warnings panel).
+  - **Timeline (2026-11-30): a replica of Blender's Timeline editor** (`timelineArea`, namespace `tl` in gui.cpp), a
+    window docked under the viewport (`dockLayout` splits the main node down; NoTabBar window class; layout version
+    `Layout=2` in ui.ini lays out older ini files again; View > Timeline). Colours are Blender 5.2's factory theme,
+    read from `blender -b --factory-startup` (region #303030, scrubbing strip #1D1D1D with #808080 numbers, playhead
+    #4772B3, grid #161616, widgets #545454 / outline #3D3D3D / selected #4772B3, markers white 50%). Header: editor
+    type, Playback / Recording (in Keying's place) / View / Marker menus, the record toggle (`settings.record`, in the
+    auto-key button's place), the six joined transport buttons (jump to start, previous marker, play reverse, play,
+    next marker, jump to end; icons drawn), the current-frame field and joined Start / End fields (`tl::numberField`:
+    label left, value right, arrows on hover). Region: frame numbers (steps 1/2/5x10^n; View > Show Seconds), grid,
+    darkened outside Start..End, physics warnings as markers (`g_healthMarks`; name hidden where it would cover
+    another), the recording as a rigid-body-orange cache strip, the playhead box + line. Frames are 1/60 s of sim time.
+    Input: click / drag scrubs (playing carries on from where it is let go), wheel zooms, Ctrl+wheel / middle drag pans,
+    Ctrl+middle drag zooms, Home frames all; while hovered (`gui::timelineHovered`: the arrows then do not fly the
+    camera): Left / Right one frame, Shift+Left / Right the ends, Up / Down markers, Space play / pause, Shift+Ctrl+Space
+    reverse, Ctrl+T seconds; right-click: Simulate from this frame, jumps, Frame All.
+  - Playback like Blender's cache (`App::replayDir / replayTime`, `physapp::update`): Play on an earlier frame replays
+    the recording at real time x time scale (`w.seek` per frame; the recording is unchanged), and at its newest frame
+    simulating carries on live; `playReverse` replays backwards to Start; Step on a recorded frame shows the next one.
+    `physapp::simulateFromHere` (Playback menu, right-click) is the old "continue from this moment": the later frames
+    are dropped and the simulation runs again from it (to compare a changed setting). `App::frameStart / frameEnd`
+    (default 0 / 10800 = 3 min, saved in scene files as `timeline`), `stopAtEnd`: live simulation pauses when it
+    reaches End (not in test scripts). `physapp::isPlaying` = simulating or replaying.
+  - Test: `--no-test-scene --phys-demo 4 --phys-play 20 --phys-script timeline --capture-frames 1200` (`TIMELINE PASSED`).
   - Test: `--robot <go2> --policy <go2 .policy> --phys-demo 4 --phys-script determinism` (run A, run B, rewind to 1 s
     and continue: the state at 3 s is identical each time; `DETERMINISM PASSED`).
 - **Frame rate while simulating:** measured with the user's Blender scene (8078 static colliders) + the Braccio:
@@ -873,6 +894,10 @@ scene bounds.
   - The push descriptor array has 32 entries (asserted).
   - Avoid dynamically indexed local arrays in hot shaders (they spill to local memory; that was the
     `VOX_LV(k)` fix).
+- **ImGui 1.92.8 swapped arguments:** `ImDrawList::AddRect(a, b, col, rounding, thickness, flags)`,
+  `AddPolyline(pts, n, col, thickness, flags)` and `PathStroke(col, thickness, flags)` take the thickness *before*
+  the flags now. Old-order calls still compile (the flags become a thickness: a 240 px outline covered the Timeline
+  header). Pass both explicitly in the new order.
 - **Settings preset:** `performanceSettings()` must stay a pure function: it copies the settings and must never
   write the user's settings.
 - **Commits:** only commit when the user asked or the milestone is done; there's no remote, so no pushing. End

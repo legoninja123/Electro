@@ -156,6 +156,12 @@ struct App {
     bool showGizmo = true;
     bool showCollision = false;  // collision shapes of every object and robot drawn as outlines
     bool showContacts = false;   // contact points and force arrows while simulating
+    // Timeline (Blender's): frames are 1/60 s of simulation time. Playing from a moment in the recording replays it
+    // (like Blender's physics cache) in either direction, then simulating continues from the newest moment.
+    int replayDir = 0;          // +1 replaying forward, -1 in reverse, 0 not replaying
+    double replayTime = 0.0;    // simulation time being shown while replaying
+    int frameStart = 0, frameEnd = 10800;  // the scene's frame range (End: 3 min)
+    bool stopAtEnd = true;      // live simulation pauses when it reaches the End frame
     // Blender's 3D cursor: Shift+right-click places it; new objects / robots go there while it is in view.
     glm::vec3 cursor3d{0.0f};
     // Viewport mouse: box selection (left drag on empty space) and the right-click menu.

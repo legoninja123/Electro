@@ -973,6 +973,8 @@ int main(int argc, char** argv) {
                     w.changed();
                     editor::clearSelection(app);
                     gui::setTestInput([] {
+                        ImGuiIO& io = ImGui::GetIO();  // (the test's mouse stays where it was: not the real cursor)
+                        if (io.MousePos.x > -1e30f) io.AddMousePosEvent(io.MousePos.x, io.MousePos.y);
                         if (frames.empty()) return;
                         auto f = std::move(frames.front());
                         frames.pop_front();
@@ -1183,6 +1185,61 @@ int main(int argc, char** argv) {
                            view ? "ok" : "FAILED", 10);
                     fflush(stdout);
                     std::filesystem::remove(path);
+                }
+            }
+            // "timeline": Blender-style playback of the recording (use with --phys-demo 4): Play on an earlier frame replays
+            // the recording (unchanged), then simulating carries on live; reverse replay; Step through recorded frames;
+            // Simulate from here.
+            if (app.opt.physScript == "timeline") {
+                static int stage = 0, fails = 0;
+                static uint64_t hBefore = 0;
+                static long long f15 = -1;
+                static double tStage = 0.0, tLive = 0.0;
+                PhysicsWorld& w = app.physics;
+                auto check = [&](const char* what, bool ok) {
+                    printf("TIMELINE %-50s %s%c", what, ok ? "ok" : "FAIL", 10);
+                    fails += !ok;
+                };
+                auto frameAt = [&](double t) { return physapp::frameNear(w, t); };
+                double now = glfwGetTime();
+                if (stage == 0 && w.state() == SimState::Playing && w.simTime() > 2.5) {
+                    f15 = (long long)frameAt(1.5);
+                    hBefore = w.recordedHash((size_t)f15);
+                    w.seek(frameAt(1.0));
+                    check("seek pauses on that frame", w.state() == SimState::Paused && w.cursor() >= 0 &&
+                                                           std::fabs(w.recordedTime((size_t)w.cursor()) - 1.0) < 0.02);
+                    physapp::play(app);
+                    check("Play there replays the recording", app.replayDir == 1 && w.state() == SimState::Paused);
+                    tStage = now, stage = 1;
+                } else if (stage == 1 && now - tStage > 0.7) {
+                    double t = w.cursor() >= 0 ? w.recordedTime((size_t)w.cursor()) : -1.0;
+                    printf("TIMELINE   (replaying at t = %.2f after 0.7 s)%c", t, 10);
+                    check("the replay moves forward in real time", t > 1.3 && t < 2.0);
+                    check("replaying leaves the recording as it was", w.recordedHash((size_t)f15) == hBefore);
+                    stage = 2;
+                } else if (stage == 2 && w.cursor() < 0) {
+                    check("at its newest frame: simulating again (live)", w.state() == SimState::Playing && app.replayDir == 0);
+                    tStage = now, stage = 3;
+                } else if (stage == 3 && now - tStage > 0.5) {
+                    tLive = w.simTime();
+                    physapp::playReverse(app);
+                    check("reverse replay starts at the newest frame",
+                          app.replayDir == -1 && w.cursor() == (long long)w.recordedFrames() - 1);
+                    tStage = now, stage = 4;
+                } else if (stage == 4 && now - tStage > 0.6) {
+                    double t = w.recordedTime((size_t)w.cursor());
+                    check("the reverse replay goes back", t < tLive - 0.3);
+                    physapp::pause(app);
+                    long long c = w.cursor();
+                    physapp::stepFrame(app);
+                    check("Step: the next recorded frame", w.cursor() == c + 1);
+                    size_t nBefore = w.recordedFrames();
+                    physapp::simulateFromHere(app);
+                    check("Simulate from here: live, later frames dropped",
+                          w.state() == SimState::Playing && w.cursor() < 0 && w.recordedFrames() < nBefore);
+                    printf("TIMELINE %s (%d failed)%c", fails ? "FAILED" : "PASSED", fails, 10);
+                    fflush(stdout);
+                    stage = 5;
                 }
             }
             // "simjoint": joints held from the Robots page while simulating reach their targets (Go2: torque motors).
@@ -1452,7 +1509,7 @@ int main(int argc, char** argv) {
                         long long f1 = frameAt(1.0);
                         bool ok = f1 >= 0 && w.seek((size_t)f1);
                         printf("DETERMINISM rewind to t=%.4f: %s%c", w.recordedTime((size_t)f1), ok ? "ok" : "FAIL", 10);
-                        physapp::play(app);  // (continues from the shown moment)
+                        physapp::simulateFromHere(app);  // (simulates again from the shown moment)
                         stage = 5;
                     } else {
                         hashC = h;

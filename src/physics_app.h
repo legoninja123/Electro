@@ -26,7 +26,13 @@ bool handleKey(App& app, int key, int mods);  // true if consumed
 
 // Starts (or resumes) the simulation from the current view. firstPerson: you join the scene as a walking body
 // (the camera goes to its eyes; Stop brings the editor view back).
+// Paused on an earlier moment of the recording (the timeline): Play replays the recording from there (Blender's
+// cache playback), then simulating continues from the newest moment.
 void play(App& app, bool firstPerson = false);
+void playReverse(App& app);       // replays the recording backwards from the moment shown
+void simulateFromHere(App& app);  // paused on an earlier moment: simulate again from it (what was recorded after goes)
+bool isPlaying(const App& app);   // simulating or replaying
+size_t frameNear(const PhysicsWorld& w, double t);  // the recorded frame nearest simulation time t
 void pause(App& app);
 void stop(App& app);  // back to the editor poses (and the editor camera)
 void stepFrame(App& app);
