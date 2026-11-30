@@ -1267,8 +1267,13 @@ void robotPage(App& app) {
         const RobotInfo* ri = w.robotInfo(r.id);
         char label[160];
         if (ri) snprintf(label, sizeof(label), "%s   %zu joints, %zu motors##rb%u", r.name.c_str(), ri->joints.size(), ri->actuators.size(), r.id);
-        else snprintf(label, sizeof(label), "%s   loading...##rb%u", r.name.c_str(), r.id);
+        else snprintf(label, sizeof(label), "%s   %s##rb%u", r.name.c_str(), w.compiling() || w.error().empty() ? "loading..." : "failed", r.id);
         if (ImGui::Selectable(label, app.selectedRobot == r.id)) app.selectedRobot = r.id;
+    }
+    if (!w.compiling() && w.error().find("Robot: ") != std::string::npos) {  // (a robot made the scene's model fail)
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.4f, 1.0f));
+        ImGui::TextWrapped("%s", w.error().c_str());
+        ImGui::PopStyleColor();
     }
     RobotDesc* rd = w.findRobot(app.selectedRobot);
     if (!rd) return;

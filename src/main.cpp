@@ -495,12 +495,17 @@ static bool recreateSwapchain(App& a) {
 
 static Options parseArgs(int argc, char** argv) {
     Options o;
+    int testScene = -1;  // -1: only for automated runs (--capture / --grid), 0 / 1: forced
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--validation") o.validation = true;
-        else if (a == "--no-test-scene") o.testScene = false;
-        else if (a == "--grid") o.grid = std::max(1, atoi(next()));
+        else if (a == "--no-test-scene") testScene = 0;
+        else if (a == "--test-scene") testScene = 1;
+        else if (a == "--grid") {
+            o.grid = std::max(1, atoi(next()));
+            if (testScene < 0) testScene = 1;
+        }
         else if (a == "--subdiv") o.subdiv = std::clamp(atoi(next()), 1, 8);
         else if (a == "--width") o.width = atoi(next());
         else if (a == "--height") o.height = atoi(next());
@@ -530,6 +535,8 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--phys-nosleep") o.physNoSleep = true;
         else if (a == "--phys-stress") o.physStress = atoi(next());
     }
+    // A normal launch starts with an empty floor; the procedural rock grid is for tests (or Scene tab > Load test scene).
+    o.testScene = testScene >= 0 ? testScene == 1 : !o.capture.empty();
     return o;
 }
 
@@ -712,7 +719,7 @@ int main(int argc, char** argv) {
                 }
             }
             // --drive-run: the Training tab's "Drive in scene" with the newest run (use with --phys-script drive)
-            if (!app.opt.driveRun.empty() && framedTestScene) {
+            if (!app.opt.driveRun.empty() && (framedTestScene || !app.opt.testScene)) {
                 app.training.scanRuns();
                 const train::Run* run = nullptr;
                 for (const train::Run& r : app.training.runs)
@@ -915,10 +922,12 @@ int main(int argc, char** argv) {
         app.textures.collect(frameIndex);
         app.scene.update(frameIndex);
         // Frame the procedural test scene nicely once it has been built.
-        if (!framedTestScene && !app.bridge.connected() && app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0) {
-            app.camera.pivot = glm::vec3(0.0f, 0.0f, 1.0f);
+        if (!framedTestScene && !app.bridge.connected() && app.scene.pendingBuilds() == 0 &&
+            (app.scene.instanceCount() > 0 || (!app.opt.testScene && !app.opt.waitBridge))) {
+            bool empty = app.scene.instanceCount() == 0;  // (empty floor: a closer start, robot sized)
+            app.camera.pivot = empty ? glm::vec3(0.0f, 0.0f, 0.4f) : glm::vec3(0.0f, 0.0f, 1.0f);
             if (glm::vec3 pv; !app.opt.pivot.empty() && sscanf(app.opt.pivot.c_str(), "%f,%f,%f", &pv.x, &pv.y, &pv.z) == 3) app.camera.pivot = pv;
-            app.camera.distance = 26.0f;
+            app.camera.distance = empty ? 4.0f : 26.0f;
             float yaw, pitch, dist;
             if (!app.opt.view.empty() && sscanf(app.opt.view.c_str(), "%f,%f,%f", &yaw, &pitch, &dist) == 3) {
                 app.camera.yaw = yaw * kDeg;
@@ -976,7 +985,7 @@ int main(int argc, char** argv) {
 
         // capture mode (automated testing)
         if (!app.opt.capture.empty()) {
-            bool ready = app.scene.pendingBuilds() == 0 && app.scene.instanceCount() > 0 &&
+            bool ready = app.scene.pendingBuilds() == 0 && (app.scene.instanceCount() > 0 || (!app.opt.testScene && !app.opt.waitBridge)) &&
                          (!app.opt.waitBridge || app.bridgeHasScene);
             if (ready) readyFrames++;
             if (readyFrames == app.opt.captureFrames) app.renderer.requestCapture(app.opt.capture);

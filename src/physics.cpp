@@ -4,6 +4,7 @@
 // removed or re-tuned live.
 #include "physics.h"
 #include "policy.h"
+#include "urdf_fix.h"
 
 #include <mujoco/mujoco.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <future>
 #include <thread>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 
@@ -82,6 +84,121 @@ struct RobotJob {  // what a background compile needs to know about each robot
     glm::vec3 pos;
     float yaw;
 };
+
+// A robot file as a spec, ready to attach. URDFs are fixed up first (urdf_fix.h); then, from a test compile of
+// the file alone: visual-only geoms carry no mass, collision copies of visible shapes are hidden (group 3), every
+// body gets its computed mass and inertia written in (so they do not depend on the file's compiler options once
+// attached), and a robot without actuators gets a position servo on each hinge / slide joint (stiffness from the
+// joint's inertia for ~8 Hz, critically damped). warnings: what was guessed or dropped.
+static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::string* warnings = nullptr,
+                             std::unordered_map<std::string, float>* startPose = nullptr) {
+    if (urdf::isXacro(path)) {
+        err = "this is a xacro template, not a robot file: expand it to a .urdf first (ROS: xacro file.urdf.xacro > robot.urdf)";
+        return nullptr;
+    }
+    bool isU = urdf::isUrdf(path);
+    std::string file = path, warn;
+    if (isU) {
+        file = urdf::prepare(path, warn, err);
+        if (file.empty()) return nullptr;
+    }
+    char e[1024] = "";
+    mjSpec* s = mj_parseXML(file.c_str(), nullptr, e, sizeof(e));
+    if (!s) {
+        err = e;
+        return nullptr;
+    }
+    if (!isU) return s;
+
+    // visual geoms: no mass; a body that has visuals hides its colliding geoms
+    for (mjsElement* be = mjs_firstElement(s, mjOBJ_BODY); be; be = mjs_nextElement(s, be)) {
+        mjsBody* b = mjs_asBody(be);
+        bool hasVisual = false;
+        for (mjsElement* ge = mjs_firstChild(b, mjOBJ_GEOM, 0); ge; ge = mjs_nextChild(b, ge, 0)) {
+            mjsGeom* g = mjs_asGeom(ge);
+            if (g->contype == 0 && g->conaffinity == 0) {
+                hasVisual = true;
+                g->density = 0.0;
+                g->mass = 0.0;
+            }
+        }
+        if (hasVisual)
+            for (mjsElement* ge = mjs_firstChild(b, mjOBJ_GEOM, 0); ge; ge = mjs_nextChild(b, ge, 0)) {
+                mjsGeom* g = mjs_asGeom(ge);
+                if (g->contype != 0 || g->conaffinity != 0) g->group = 3;
+            }
+    }
+    mjSpec* c = mj_copySpec(s);
+    mjModel* m = c ? mj_compile(c, nullptr) : nullptr;
+    if (!m) {
+        err = c ? mjs_getError(c) : "cannot copy the robot";
+        if (c) mj_deleteSpec(c);
+        mj_deleteSpec(s);
+        return nullptr;
+    }
+    // masses and inertias as compiled
+    int guessed = 0;
+    for (mjsElement* be = mjs_firstElement(s, mjOBJ_BODY); be; be = mjs_nextElement(s, be)) {
+        mjsBody* b = mjs_asBody(be);
+        mjString* nm = mjs_getName(be);
+        int id = nm ? mj_name2id(m, mjOBJ_BODY, mjs_getString(nm)) : -1;
+        if (id <= 0) continue;
+        if (!b->explicitinertial) guessed++;
+        b->mass = m->body_mass[id];
+        for (int k = 0; k < 3; k++) b->ipos[k] = m->body_ipos[3 * id + k], b->inertia[k] = m->body_inertia[3 * id + k];
+        for (int k = 0; k < 4; k++) b->iquat[k] = m->body_iquat[4 * id + k];
+        for (int k = 0; k < 6; k++) b->fullinertia[k] = std::numeric_limits<double>::quiet_NaN();  // (unset: use inertia + iquat)
+        b->explicitinertial = 1;
+    }
+    if (guessed) warn += std::to_string(guessed) + " part(s) had no mass in the file: estimated from their shapes (as solid water density). ";
+    // starting pose: a joint whose zero is on (or outside) the edge of its range starts mid-range (URDF arms such as
+    // the Braccio are drawn upright at the middle of their servo ranges)
+    int centred = 0;
+    if (startPose)
+        for (int j = 0; j < m->njnt; j++) {
+            int t = m->jnt_type[j];
+            const char* jn = mj_id2name(m, mjOBJ_JOINT, j);
+            if ((t != mjJNT_HINGE && t != mjJNT_SLIDE) || !jn || !m->jnt_limited[j]) continue;
+            double lo = m->jnt_range[2 * j], hi = m->jnt_range[2 * j + 1], q0 = m->qpos0[m->jnt_qposadr[j]];
+            if (q0 > lo + 1e-6 && q0 < hi - 1e-6) continue;
+            (*startPose)[jn] = (float)(0.5 * (lo + hi));
+            centred++;
+        }
+    if (centred) warn += std::to_string(centred) + " joint(s) start mid-range (their zero is at a limit). ";
+    // motors
+    if (m->nu == 0) {
+        int added = 0;
+        for (int j = 0; j < m->njnt; j++) {
+            int t = m->jnt_type[j];
+            const char* jn = mj_id2name(m, mjOBJ_JOINT, j);
+            if ((t != mjJNT_HINGE && t != mjJNT_SLIDE) || !jn) continue;
+            double I = std::max(m->dof_M0[m->jnt_dofadr[j]], 1e-5);
+            double w = 2.0 * 3.14159265358979 * 8.0;
+            double kp = I * w * w, kv = 2.0 * std::sqrt(kp * I);
+            mjsActuator* a = mjs_addActuator(s, nullptr);
+            mjs_setName(a->element, jn);
+            a->trntype = mjTRN_JOINT;
+            mjs_setString(a->target, jn);
+            a->gaintype = mjGAIN_FIXED;
+            a->gainprm[0] = kp;
+            a->biastype = mjBIAS_AFFINE;
+            a->biasprm[0] = 0.0;
+            a->biasprm[1] = -kp;
+            a->biasprm[2] = -kv;
+            if (m->jnt_limited[j]) {
+                a->ctrllimited = mjLIMITED_TRUE;
+                a->ctrlrange[0] = m->jnt_range[2 * j];
+                a->ctrlrange[1] = m->jnt_range[2 * j + 1];
+            }
+            added++;
+        }
+        if (added) warn += std::to_string(added) + " position motor(s) added (the file has none). ";
+    }
+    mj_deleteModel(m);
+    mj_deleteSpec(c);
+    if (warnings) *warnings = warn;
+    return s;
+}
 
 // Result of a background model compile.
 struct CompileResult {
@@ -509,8 +626,8 @@ static CompileResult compileModel(std::string xml, std::shared_ptr<const std::ve
         std::vector<mjSpec*> children;
         r.robotErrors.clear();
         for (const RobotJob& rb : robots) {
-            char e2[1024] = "";
-            mjSpec* c = mj_parseXML(rb.path.c_str(), nullptr, e2, sizeof(e2));
+            std::string e2;
+            mjSpec* c = loadRobotSpec(rb.path, e2);
             if (!c) {
                 r.robotErrors.push_back(rb.path + ": " + e2);
                 continue;
@@ -1345,10 +1462,21 @@ static uint64_t hashStr(const std::string& s, uint64_t h = 1469598103934665603ul
     return h;
 }
 
-uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& position, std::string* error) {
-    // Parse once now to report errors right away (the real load happens with the model compile).
-    char err[1024] = "";
-    mjSpec* s = mj_parseXML(path.c_str(), nullptr, err, sizeof(err));
+uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& position, std::string* error, std::string* warnings) {
+    // Load and compile it alone now, to report errors right away (the real load happens with the model compile).
+    std::string err;
+    std::unordered_map<std::string, float> startPose;
+    mjSpec* s = loadRobotSpec(path, err, warnings, &startPose);
+    if (s) {
+        mjSpec* c = mj_copySpec(s);
+        mjModel* m = c ? mj_compile(c, nullptr) : nullptr;
+        if (!m) {
+            err = c ? mjs_getError(c) : "cannot copy the robot";
+            mj_deleteSpec(s);
+            s = nullptr;
+        } else mj_deleteModel(m);
+        if (c) mj_deleteSpec(c);
+    }
     if (!s) {
         if (error) *error = err;
         return 0;
@@ -1357,8 +1485,9 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
     rd.id = nextRobotId_++;
     rd.path = path;
     rd.position = position;
+    rd.initPose = startPose;
     const char* mn = s->modelname ? mjs_getString(s->modelname) : nullptr;
-    if (mn && mn[0] && strcmp(mn, "MuJoCo Model") != 0) rd.name = mn;
+    if (mn && mn[0] && strcmp(mn, "MuJoCo Model") != 0 && !urdf::isUrdf(path)) rd.name = mn;  // (URDF names are often generic)
     else {  // no real model name: the file name without its extension
         size_t a = path.find_last_of("/\\");
         rd.name = path.substr(a == std::string::npos ? 0 : a + 1);

@@ -244,7 +244,9 @@ public:
     glm::vec3 grabPoint() const;  // current world position of the grabbed point
 
     // ---- robots
-    uint32_t addRobot(const std::string& path, const glm::vec3& position, std::string* error = nullptr);
+    // MJCF (.xml) or URDF (fixed up for simulation, see urdf_fix.h). Loads and checks it right away: 0 + error if it
+    // cannot be simulated; warnings: what was guessed (masses, motors) or dropped.
+    uint32_t addRobot(const std::string& path, const glm::vec3& position, std::string* error = nullptr, std::string* warnings = nullptr);
     void removeRobot(uint32_t id);
     RobotDesc* findRobot(uint32_t id);
     const std::vector<RobotDesc>& robots() const { return robots_; }

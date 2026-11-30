@@ -381,15 +381,17 @@ uint32_t importRobot(App& a, const std::string& path) {
         d = glm::vec3(0, 0, -1);
     }
     if (w.raycast(o, d, 500.0f, h) && h.distance < 80.0f && !h.robotId) pos = h.point;
-    std::string err;
-    uint32_t id = w.addRobot(path, pos, &err);
+    std::string err, warn;
+    uint32_t id = w.addRobot(path, pos, &err, &warn);
     if (!id) {
-        a.toast("Could not load the robot: " + err.substr(0, 160));
+        a.toast("Could not load the robot: " + err.substr(0, 300));
+        fprintf(stderr, "Robot %s: %s\n", path.c_str(), err.c_str());
         return 0;
     }
     a.selectedRobot = id;
     a.selectedBody = 0;
-    a.toast("Loaded " + w.findRobot(id)->name);
+    a.toast("Loaded " + w.findRobot(id)->name + (warn.empty() ? "" : ". " + warn));
+    if (!warn.empty()) printf("Robot %s: %s\n", path.c_str(), warn.c_str());
     return id;
 }
 
