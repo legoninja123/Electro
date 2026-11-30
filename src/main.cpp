@@ -1,4 +1,7 @@
 #include "app.h"
+#ifdef _WIN32
+#include <windows.h>  // (GetStdHandle / AttachConsole)
+#endif
 #include "policy.h"
 #include "gui.h"
 #include "physics_app.h"
@@ -545,12 +548,20 @@ static Options parseArgs(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // A GUI program (no console window from the desktop icon); started from a terminal, print there.
+    if (!GetStdHandle(STD_OUTPUT_HANDLE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        freopen("CONOUT$", "w", stdout);
+        freopen("CONOUT$", "w", stderr);
+    }
+#endif
     App app;
     app.opt = parseArgs(argc, argv);
     // Saved settings from the last session (not for automated captures, which must start from defaults).
     if (app.opt.capture.empty()) {
-        loadSettings(app, "blender_rt_settings.ini");
-        app.physics.load("blender_rt_physics.txt");  // the shapes of the last session
+        loadSettings(app, userFile("settings.ini"));
+        app.physics.load(userFile("physics.txt"));  // the shapes of the last session
+        if (!app.opt.hwTest) app.hardware.load(userFile("hardware.json"));  // serial port and joint mappings
     }
     if (!app.opt.taa) app.settings.taa = false;
     app.settings.debugMode = (uint32_t)app.opt.debugMode;
@@ -567,7 +578,7 @@ int main(int argc, char** argv) {
     if (!glfwInit()) return 1;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     if (app.opt.maximized) glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
-    app.window = glfwCreateWindow(app.opt.width, app.opt.height, "Blender RT", nullptr, nullptr);
+    app.window = glfwCreateWindow(app.opt.width, app.opt.height, "Electro", nullptr, nullptr);
     glfwSetWindowUserPointer(app.window, &app);
     // Install our callbacks first; ImGui's GLFW backend chains to them.
     glfwSetKeyCallback(app.window, keyCallback);
@@ -629,7 +640,7 @@ int main(int argc, char** argv) {
             static double hwSaveAt = 0.0;  // settings saved shortly after a change
             if (app.hardware.dirty() && hwSaveAt == 0.0) hwSaveAt = glfwGetTime() + 1.5;
             if (hwSaveAt > 0.0 && glfwGetTime() > hwSaveAt) {
-                if (!app.opt.hwTest) app.hardware.save("blender_rt_hardware.json");
+                if (!app.opt.hwTest && app.opt.capture.empty()) app.hardware.save(userFile("hardware.json"));
                 app.hardware.clearDirty();
                 hwSaveAt = 0.0;
             }
@@ -1177,12 +1188,12 @@ int main(int argc, char** argv) {
     }
 
     vkDeviceWaitIdle(app.ctx.device);
-    if (!app.opt.hwTest) app.hardware.save("blender_rt_hardware.json");
+    if (!app.opt.hwTest && app.opt.capture.empty()) app.hardware.save(userFile("hardware.json"));
     app.hardware.close();
     app.training.shutdown(&app);  // a running trainer saves its model and stops; view robots are not saved
     if (app.opt.capture.empty()) {
-        saveSettings(app, "blender_rt_settings.ini");
-        app.physics.save("blender_rt_physics.txt");
+        saveSettings(app, userFile("settings.ini"));
+        app.physics.save(userFile("physics.txt"));
     }
     app.bridge.stop();
     gui::shutdown();

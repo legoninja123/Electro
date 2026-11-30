@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "blender_rt_bridge"
-version = "0.10.0"
-name = "Blender RT Bridge"
-tagline = "Live-stream the scene to the Blender RT real-time renderer"
+version = "0.11.0"
+name = "Electro Bridge"
+tagline = "Live-stream the scene to the Electro real-time renderer"
 maintainer = "blender_rt"
 type = "add-on"
 tags = ["Render", "3D View"]
@@ -13,4 +13,4 @@ blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-network = "Streams the scene to the local Blender RT renderer"
+network = "Streams the scene to the local Electro renderer"

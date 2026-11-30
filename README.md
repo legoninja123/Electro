@@ -1,6 +1,11 @@
-# Blender RT
+# Electro
 
-A standalone, GPU-driven real-time renderer (C++20 / Vulkan 1.3) with a live bridge to Blender.
+<img src="assets/icons/electro.png" width="96" alt="Electro icon">
+
+(formerly Blender RT)
+
+A standalone, GPU-driven real-time renderer (C++20 / Vulkan 1.3) with a live bridge to Blender, plus MuJoCo robot
+simulation and training.
 Goal: Unreal Engine 5-class quality (Nanite-style geometry, Lumen-style GI, virtual shadow maps)
 while staying fast on mid-range GPUs like the GTX 1660 Super.
 
@@ -58,8 +63,8 @@ Toolchain (portable, in `E:\compilers`): LLVM-MinGW (clang), CMake, Ninja, Vulka
 ## Run
 
 ```powershell
-build\blender_rt.exe                 # benchmark scene (24x24 rocks, 47M triangles)
-build\blender_rt.exe --no-test-scene # empty, waits for Blender
+build\Electro.exe                 # benchmark scene (24x24 rocks, 47M triangles)
+build\Electro.exe --no-test-scene # empty, waits for Blender
 ```
 
 Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--no-taa`, `--grid N`,

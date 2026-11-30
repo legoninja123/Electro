@@ -10,7 +10,7 @@ bool PhysicsWorld::save(const std::string& path) const {
     FILE* f = fopen(path.c_str(), "w");
     if (!f) return false;
     const PhysicsSettings& s = settings;
-    fprintf(f, "# Blender RT physics scene v1\n");
+    fprintf(f, "# Electro physics scene v1\n");
     fprintf(f, "world %.9g %.9g %.9g %.9g %.9g %d %d %.9g %d %.9g %d\n", s.gravity.x, s.gravity.y, s.gravity.z, s.timestep,
             s.timeScale, s.iterations, (int)s.ground, s.groundHeight, (int)s.showGround, s.groundFriction, (int)s.sceneCollision);
     fprintf(f, "player %d %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", (int)s.walker, s.walkerHeight, s.walkerRadius, s.walkerMass,

@@ -602,7 +602,7 @@ void renderPage(App& app) {
     ui::SliderFloat("Sharpen", &rs.sharpen, 0.0f, 1.0f, "%.2f", 0);
     sectionLabel("Settings");
     if (ImGui::Button("Save settings")) {
-        saveSettings(app, "blender_rt_settings.ini");
+        saveSettings(app, userFile("settings.ini"));
         app.toast("Settings saved");
     }
     ImGui::SameLine();
@@ -864,7 +864,7 @@ void scenePage(App& app) {
     else ImGui::Text("Waiting for Blender on port %u", app.opt.port);
     if (conn && app.addonProtocol < kBridgeProtocol) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.3f, 1.0f));
-        ImGui::TextWrapped("Blender is running an outdated Blender RT add-on (protocol %u, need %u). Install the latest "
+        ImGui::TextWrapped("Blender is running an outdated Electro add-on (protocol %u, need %u). Install the latest "
                            "add-on and RESTART Blender.", app.addonProtocol, kBridgeProtocol);
         ImGui::PopStyleColor();
     }
@@ -2294,7 +2294,8 @@ void init(App& app) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-    io.IniFilename = "blender_rt_ui.ini";
+    static std::string uiIni = userFile("ui.ini");  // (window layout; automated captures keep none)
+    io.IniFilename = app.opt.capture.empty() ? uiIni.c_str() : nullptr;
 
     float xs = 1.0f, ys = 1.0f;
     glfwGetWindowContentScale(app.window, &xs, &ys);
@@ -2360,20 +2361,20 @@ void build(App& app) {
     if (app.showUi) {
         // ---- menu bar
         if (ImGui::BeginMainMenuBar()) {
-            ImGui::TextColored(kAccent, "Blender RT");
+            ImGui::TextColored(kAccent, "Electro");
             ImGui::Separator();
             if (ImGui::BeginMenu("File")) {
                 if (ImGui::MenuItem("Screenshot", "F12")) app.screenshotRequest = 1;
                 if (ImGui::MenuItem("Screenshot with UI", "Shift+F12")) app.screenshotRequest = 2;
                 ImGui::Separator();
-                if (ImGui::MenuItem("Save settings")) { saveSettings(app, "blender_rt_settings.ini"); app.toast("Settings saved"); }
+                if (ImGui::MenuItem("Save settings")) { saveSettings(app, userFile("settings.ini")); app.toast("Settings saved"); }
                 if (ImGui::MenuItem("Save physics scene")) {
-                    app.toast(app.physics.save("blender_rt_physics.txt") ? "Physics scene saved" : "Could not save the physics scene");
+                    app.toast(app.physics.save(userFile("physics.txt")) ? "Physics scene saved" : "Could not save the physics scene");
                 }
                 if (ImGui::MenuItem("Reload physics scene")) {
                     physapp::stop(app);
                     app.selectedBody = 0;
-                    app.toast(app.physics.load("blender_rt_physics.txt") ? "Physics scene loaded" : "No saved physics scene");
+                    app.toast(app.physics.load(userFile("physics.txt")) ? "Physics scene loaded" : "No saved physics scene");
                 }
                 if (ImGui::MenuItem("Reset settings")) { resetSettings(app); app.toast("Settings reset"); }
                 ImGui::Separator();

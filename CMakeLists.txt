@@ -118,7 +118,14 @@ if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/mujoco/include/mujoco/mujoco.h)
 endif()
 
 # ---------------------------------------------------------------- executable
-add_executable(blender_rt
+# The app is Electro (Electro.exe); the CMake target and the code keep their old internal name.
+if(WIN32)
+  enable_language(RC)
+  set(ELECTRO_ICON "${CMAKE_SOURCE_DIR}/assets/icons/electro.ico")
+  configure_file(${CMAKE_SOURCE_DIR}/src/electro.rc.in ${CMAKE_BINARY_DIR}/electro.rc @ONLY)
+  set(ELECTRO_RC ${CMAKE_BINARY_DIR}/electro.rc)
+endif()
+add_executable(blender_rt WIN32 ${ELECTRO_RC}
   src/main.cpp
   src/vk_context.cpp
   src/renderer.cpp
@@ -153,6 +160,7 @@ if(MINGW)
   target_link_options(blender_rt PRIVATE -static)
 endif()
 add_dependencies(blender_rt shaders)
+set_target_properties(blender_rt PROPERTIES OUTPUT_NAME Electro)
 # MuJoCo's include folder also ships its own (different) Dear ImGui headers: only the physics backend sees it.
 set_source_files_properties(src/physics.cpp PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/third_party/mujoco/include)
 # MuJoCo (physics) is a DLL: keep it next to the executable.

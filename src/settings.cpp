@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -63,9 +64,21 @@ bool applySetting(App& app, const std::string& key, const std::string& value) {
     return false;
 }
 
+std::string userFile(const char* name) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const char* appdata = std::getenv("APPDATA");
+    fs::path dir = appdata && appdata[0] ? fs::path(appdata) / "Electro" : fs::path(".");
+    fs::create_directories(dir, ec);
+    fs::path p = dir / name;
+    fs::path old = fs::path("blender_rt_" + std::string(name));  // (older builds: the working folder)
+    if (!fs::exists(p, ec) && fs::exists(old, ec)) fs::copy_file(old, p, ec);
+    return p.string();
+}
+
 void saveSettings(App& app, const std::string& path) {
     std::ofstream f(path);
-    f << "# Blender RT settings (key = value)\n";
+    f << "# Electro settings (key = value)\n";
     for (const SettingRef& s : settingRegistry(app)) {
         char buf[128];
         const float* p = (const float*)s.ptr;

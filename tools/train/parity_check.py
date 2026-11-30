@@ -1,6 +1,6 @@
 """Python / C++ parity check for the engine's policy playback.
 
-    blender_rt.exe --grid 1 --robot third_party/menagerie/unitree_go2/scene.xml --policy runs/.../model_<it>.policy
+    Electro.exe --grid 1 --robot third_party/menagerie/unitree_go2/scene.xml --policy runs/.../model_<it>.policy
                    --phys-script drive --phys-play 20 --capture out.png --capture-frames 100000
     .venv\\Scripts\\python tools\\train\\parity_check.py [runs/_policy_probe.json]
 

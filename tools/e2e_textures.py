@@ -1,5 +1,5 @@
 # End-to-end texture test: run inside Blender (background) while the renderer waits:
-#   blender_rt.exe --no-test-scene --wait-bridge --capture out.bmp
+#   Electro.exe --no-test-scene --wait-bridge --capture out.bmp
 #   blender -b --factory-startup --python tools/e2e_textures.py
 import math
 import os

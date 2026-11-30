@@ -1,5 +1,5 @@
 # Streams an existing .blend file (opened by Blender) to a waiting renderer, using the scene camera.
-#   blender_rt.exe --no-test-scene --wait-bridge --capture out.bmp
+#   Electro.exe --no-test-scene --wait-bridge --capture out.bmp
 #   blender -b <file.blend> --python tools/e2e_blendfile.py
 import os
 import sys

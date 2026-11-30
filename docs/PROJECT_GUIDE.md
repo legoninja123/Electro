@@ -1,4 +1,8 @@
-# Blender RT: Project Guide (handover for new sessions)
+# Electro (formerly Blender RT): Project Guide (handover for new sessions)
+
+The app is called **Electro** (since 2026-11-29): `build/Electro.exe`, window title, menu brand, desktop shortcut,
+Blender add-on labels. Internal names were kept on purpose: the CMake target `blender_rt` (OUTPUT_NAME Electro),
+the repository folder, source names, the add-on module `blender_rt_bridge`, `BLENDER_RT_PAGE`, `BRT_*` variables.
 
 Read this first when you pick the project up in a new session. It explains what the engine is, how it is built
 and tested, how the code fits together, what is finished, what is half done and what comes next.
@@ -82,7 +86,8 @@ src/
   test_scene.cpp      procedural rock benchmark scene
   physics.h/.cpp      PhysicsWorld: MuJoCo backend (objects, scene colliders, walker, grab, robots, async compile)
   physics_mesh.cpp    primitive render meshes, involute gear geometry, static collision shape builder
-  physics_io.cpp      physics scene save/load (blender_rt_physics.txt)
+  physics_io.cpp      physics scene save/load (%APPDATA%\Electro\physics.txt)
+  electro.rc.in       Windows resources (configured into build/): icon GLFW_ICON (window, taskbar, Explorer) + version info
   physics_app.*       glue: physics <-> renderer (instances, meshes), picking, dragging, walker, Play/Stop
   transform_gizmo.*   move / rotate gizmo for the selected object or robot (editor poses; Q/W/E, Ctrl snaps)
   training.*          Training tab backend: task JSON (nlohmann ordered_json), trainer process, TCP link, live view,
@@ -130,9 +135,9 @@ cd /e/blender_rt && export PATH="/e/compilers/llvm-mingw/bin:/e/compilers/cmake/
 cmake --build build 2>&1 | grep -E "error" -A3
 ```
 
-- The output is `build/blender_rt.exe`. A post-build step copies `mujoco.dll` next to it. Shaders go to `build/shaders/*.spv`.
+- The output is `build/Electro.exe`. A post-build step copies `mujoco.dll` next to it. Shaders go to `build/shaders/*.spv`.
 - **Locked exe:** the user often has the app running, and then the link fails with "Permission denied". Rename the
-  running exe and rebuild: `mv build/blender_rt.exe build/blender_rt.old$RANDOM.exe`. Old copies pile up in
+  running exe and rebuild: `mv build/Electro.exe build/blender_rt.old$RANDOM.exe`. Old copies pile up in
   `build/` and can be deleted once those processes have exited.
 - Static linking (`-static`) for MinGW; `mujoco.lib` is an import library for the DLL.
 - **MuJoCo ships its own Dear ImGui headers** in `third_party/mujoco/include`. That folder is added **only to
@@ -147,8 +152,8 @@ cmake --build build 2>&1 | grep -E "error" -A3
 ## 5. Running
 
 ```powershell
-build\blender_rt.exe                    # procedural benchmark scene (24x24 rocks, ~47 M triangles)
-build\blender_rt.exe                    # empty floor, waits for Blender (Scene tab > Load test scene for the rocks)
+build\Electro.exe                    # procedural benchmark scene (24x24 rocks, ~47 M triangles)
+build\Electro.exe                    # empty floor, waits for Blender (Scene tab > Load test scene for the rocks)
 ```
 
 ### Command-line options
@@ -199,8 +204,14 @@ Capture output lines (grep them):
 
 Captures are BMP; convert them with Python PIL (`Image.open('x.bmp').save('x.png')`) to view them with the Read tool.
 
-User settings live in `build/blender_rt_settings.ini`, the physics scene in `build/blender_rt_physics.txt`
-(auto-loaded at start, auto-saved on exit; never in capture mode), and the ImGui layout in `blender_rt_ui.ini`.
+Per-user files live in `%APPDATA%\Electro\` (`userFile()` in settings.cpp): `settings.ini`, `physics.txt` (the physics
+scene), `hardware.json` (Hardware tab), `ui.ini` (ImGui layout). Auto-loaded at start and auto-saved on exit, never
+in capture mode (captures also keep no ui.ini). The first time, a `blender_rt_<name>` file in the working folder is
+copied there (older builds wrote them wherever they were started).
+
+Electro.exe is a Windows GUI program (no console window from the desktop icon). Started from a terminal it attaches
+to that console; piped / redirected output (the tests) works as before. Icon: `assets/icons/electro.ico` (16-256 px,
+made from electro.png). Desktop shortcut: `Desktop\Electro.lnk` -> build\Electro.exe, working folder E:\blender_rt.
 
 ### Controls (also in Help > Controls)
 
@@ -226,7 +237,7 @@ There is no automated test suite in CMake. Verification is done with:
    from Blender in background mode. Always read-only; the script never saves.
    ```bash
    cd /e/blender_rt/build
-   (timeout 300 ./blender_rt.exe --no-test-scene --wait-bridge --port 53xxx --capture out.bmp --capture-frames 300 \
+   (timeout 300 ./Electro.exe --no-test-scene --wait-bridge --port 53xxx --capture out.bmp --capture-frames 300 \
         --no-ui --uncapped > out.log 2>&1 &)
    sleep 2; BRT_PORT=53xxx BRT_HOLD_SECONDS=40 timeout 280 /e/bd/blender.exe -b "E:/BD8PROJECT/untitled.blend" \
         --python ../tools/e2e_blendfile.py > /dev/null 2>&1
@@ -607,7 +618,7 @@ scene bounds.
   joint limits), invert, exponential smoothing, "Learn range". Editing: the joint's starting pose (`initPose`)
   follows; simulating: its position servo's command (`ctrl`). Joints without a position servo only work while
   editing (status says so).
-- Saved to `blender_rt_hardware.json` (working folder, git-ignored) 1.5 s after a change and on exit.
+- Saved to `%APPDATA%\Electro\hardware.json` 1.5 s after a change and on exit; loaded at start (not in tests).
 
 ### UI conventions (gui.cpp)
 

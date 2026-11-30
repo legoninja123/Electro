@@ -1,4 +1,4 @@
-# Blender RT Bridge: streams the evaluated Blender scene to the Blender RT renderer
+# Electro Bridge (formerly Blender RT Bridge): streams the evaluated Blender scene to the Electro renderer
 # over a local TCP socket. Geometry is sent only when it changes; transforms, the
 # viewport camera and lighting are streamed live.
 import math
@@ -796,7 +796,7 @@ class Bridge:
         try:
             data = _image_pixels(image, self.max_texture_size)
         except Exception as e:  # missing file, unsupported format...
-            print("Blender RT: cannot read image %s: %s" % (image.name, e))
+            print("Electro: cannot read image %s: %s" % (image.name, e))
             data = None
         if data is None:
             return -1
@@ -996,7 +996,7 @@ def _tick():
         props.status = "Connected | %d meshes, %d textures | %.1f MB" % (
             _bridge.meshes_sent, _bridge.textures_sent, _bridge.sender.bytes_sent / 1e6)
     except Exception as e:  # keep the timer alive no matter what
-        print("Blender RT bridge error:", e)
+        print("Electro bridge error:", e)
     return 1.0 / 120.0
 
 
@@ -1023,7 +1023,7 @@ class BRT_Props(bpy.types.PropertyGroup):
     host: bpy.props.StringProperty(name="Host", default="127.0.0.1")
     port: bpy.props.IntProperty(name="Port", default=52790, min=1, max=65535)
     renderer_path: bpy.props.StringProperty(
-        name="Renderer", subtype="FILE_PATH", default=r"E:\blender_rt\build\blender_rt.exe"
+        name="Renderer", subtype="FILE_PATH", default=r"E:\blender_rt\build\Electro.exe"
     )
     camera_source: bpy.props.EnumProperty(
         name="Camera",
@@ -1052,7 +1052,7 @@ def _connect(context):
 class BRT_OT_connect(bpy.types.Operator):
     bl_idname = "blender_rt.connect"
     bl_label = "Connect"
-    bl_description = "Connect to a running Blender RT renderer and stream the scene"
+    bl_description = "Connect to a running Electro renderer and stream the scene"
 
     def execute(self, context):
         if _bridge.connected:
@@ -1061,7 +1061,7 @@ class BRT_OT_connect(bpy.types.Operator):
             _connect(context)
         except OSError as e:
             context.window_manager.blender_rt.status = "Cannot connect: %s" % e
-            self.report({"ERROR"}, "Blender RT renderer not reachable (%s). Is it running?" % e)
+            self.report({"ERROR"}, "Electro renderer not reachable (%s). Is it running?" % e)
             return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -1069,7 +1069,7 @@ class BRT_OT_connect(bpy.types.Operator):
 class BRT_OT_launch(bpy.types.Operator):
     bl_idname = "blender_rt.launch"
     bl_label = "Launch Renderer"
-    bl_description = "Start the Blender RT renderer and connect to it"
+    bl_description = "Start the Electro renderer and connect to it"
 
     def execute(self, context):
         props = context.window_manager.blender_rt
@@ -1119,10 +1119,10 @@ class BRT_OT_resync(bpy.types.Operator):
 
 
 class BRT_PT_panel(bpy.types.Panel):
-    bl_label = "Blender RT"
+    bl_label = "Electro"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "Blender RT"
+    bl_category = "Electro"
 
     def draw(self, context):
         props = context.window_manager.blender_rt
