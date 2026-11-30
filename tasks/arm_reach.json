@@ -33,7 +33,7 @@
   "rewards": {
     "reach": {"type": "position_tracking_exp", "body": "hand", "sigma": 0.01, "weight": 2.0},
     "distance": {"type": "position_tracking_l2", "body": "hand", "weight": -1.0},
-    "action_rate": {"type": "action_rate_l2", "weight": -0.02},
+    "action_rate": {"type": "action_rate_l2", "weight": -0.001},
     "joint_vel": {"type": "joint_acc_l2", "weight": -1e-6}
   },
 
@@ -44,6 +44,6 @@
   },
 
   "learning": {
-    "actor": [128, 128], "critic": [128, 128], "activation": "elu", "learning_rate": 1e-3, "envs": 512
+    "actor": [128, 128], "critic": [128, 128], "activation": "elu", "learning_rate": 1e-3, "entropy": 0.001, "envs": 1024
   }
 }

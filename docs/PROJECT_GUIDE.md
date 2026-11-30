@@ -393,7 +393,11 @@ by the task's name patterns, joints by the action's pattern, the base by the fre
   `env.geom_pos(geoms)` (world positions gathered only for what terms asked for), `env.to_base_frame(p)`.
 - **Success**: a termination with `"success": true` ends the episode as a success (not a failure: `is_terminated`
   does not count it; `info["success"]`, logged as `/episode/success_fraction`, streamed as `success=`, plotted in
-  the Training tab). `"hold_s": t` on any termination: its condition must hold t seconds in a row.
+  the Training tab). `"hold_s": t` on any termination: its condition must hold t seconds in a row. PPO gets a
+  success as a time-out (rsl_env: bootstrapped from the value of where the robot got to), never as a dead end:
+  ending as a dead end cost the robot every reward it would still have collected, so the first go2_cube run learned
+  to stand on the cube *without* finishing the 1 s hold (training success 8%, while its noise-free policy succeeded
+  99%). A bonus for reaching the goal is the reward block `succeeded` (1 on the step the episode succeeds).
 - **Curriculum** (`mdp/curriculum.py`): `"curriculum": {"cube_height": {"setting": "objects.cube.size.2", "start": 0.05,
   "end": 0.3, "step": 0.025, "when": "success", "above": 0.6, "min_episodes": 400}}`. setting: a dotted path into the
   task (list indices as numbers). The value starts at start and steps towards end when the measure over the episodes
@@ -419,6 +423,10 @@ by the task's name patterns, joints by the action's pattern, the base by the fre
   (walk to a cube and climb on it: approach, front feet up, feet on cube, body over cube, own steady_landing reward;
   success = 4 feet on top for 1 s; the cube grows 5 -> 30 cm by curriculum). Policies using objects or target
   points train but do not export for the engine yet (step 4).
+- play.py renders any task: one with a base_velocity command as before (its commands kept inside the task's
+  ranges); any other runs six robots as in training, labelled with successes / falls, a target_position point drawn
+  as a red ball, objects drawn at the curriculum's level (the robot file's visual meshes plus the task's objects).
+  evaluate.py: success / failure / time-out counts and the metrics of a checkpoint.
 - Tests: `test_env.py` section 7 (own code and its errors, cube per robot, a Go2 put on the cube succeeds after the
   1 s hold, curriculum steps on the cube and on a command, learning settings). `BRT_SKIP_SPEED=1` skips the speed
   section (e.g. while a training run uses the memory).

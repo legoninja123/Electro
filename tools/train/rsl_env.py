@@ -128,7 +128,10 @@ class RslEnv(VecEnv):
         self._obs = obs
         if self.stream is not None:
             self._stream_step(rew, done, info)
-        extras = {"time_outs": torch.from_numpy(info["time_outs"]).to(self.device)}
+        # A success ends the episode but is not a failure: PPO bootstraps it like a time-out (the value of where the
+        # robot got to), so finishing never costs the rewards it would have kept collecting. A bonus for succeeding
+        # is the reward block "succeeded".
+        extras = {"time_outs": torch.from_numpy(info["time_outs"] | info["success"]).to(self.device)}
         if "episode" in info:  # episodes ended this step: their per-term reward rates and length
             log = {f"/reward/{k}": v for k, v in info["episode"].items()}
             log["/episode/length_s"] = info["episode_length_s"]

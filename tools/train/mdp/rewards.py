@@ -119,6 +119,12 @@ def is_terminated(env):
     return (env.terminated & ~env.time_outs).astype(np.float64)
 
 
+@register("reward", aliases=("is_success",))
+def succeeded(env):
+    """1 on the step a robot's episode ends in success (a termination with "success": true): a bonus for the goal."""
+    return env.succeeded.astype(np.float64)
+
+
 # ---- reaching and posture
 @register("reward")
 def position_tracking_exp(env, body, sigma=0.05, command=None):
