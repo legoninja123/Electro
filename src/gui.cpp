@@ -959,13 +959,14 @@ void simButtons(App& app, bool compact) {
         ImVec2 p(ImGui::GetCursorScreenPos().x, ImGui::GetWindowPos().y);
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw2 * 5, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
-        bool ultra = app.perfMode && w.settings.maxSpeed;
+        bool ultra = app.perfMode;
         struct B { uint32_t ic; const char* tip; bool on; ImVec4 col; int action; } bs[5] = {
             {ic::Play, "Play from this view (P)   ·   Shift+P: play in first person", st == SimState::Playing, ImVec4(0.40f, 0.90f, 0.55f, 1), 0},
             {ic::Pause, "Pause (P)", st == SimState::Paused, ImVec4(1.0f, 0.78f, 0.30f, 1), 1},
             {ic::Step, "Step one frame", false, ImVec4(), 2},
             {ic::Stop, "Stop and reset (Esc)", false, ImVec4(), 3},
-            {ic::Ultra, "Ultra performance: cheap rendering, physics as fast as possible (training)", ultra,
+            {ic::Ultra, "Ultra performance: cheap rendering (no GI, reflections, soft shadows, AO, fog; half resolution). "
+                        "Physics stays real time", ultra,
              ImVec4(1.0f, 0.82f, 0.25f, 1), 4}};
         for (int i = 0; i < 5; i++) {
             ImGui::PushID(i);
@@ -984,9 +985,9 @@ void simButtons(App& app, bool compact) {
                 else if (bs[i].action == 2) physapp::stepFrame(app);
                 else if (bs[i].action == 3) physapp::stop(app);
                 else {
-                    app.perfMode = w.settings.maxSpeed = !ultra;
+                    app.perfMode = !ultra;
                     app.renderer.resetHistory();
-                    app.toast(!ultra ? "Ultra performance on" : "Ultra performance off");
+                    app.toast(!ultra ? "Ultra performance on (cheap rendering)" : "Ultra performance off");
                 }
             }
             ImGui::PopID();
@@ -1112,6 +1113,26 @@ bool gearSection(App& app, PhysicsObject& o) {
     return changed;
 }
 
+// Robot grasping options (Physics and Robots pages).
+void graspSettings(App& app) {
+    PhysicsSettings& ps = app.physics.settings;
+    sectionLabel("Robot grasping");
+    bool changed = ui::Checkbox("Grip assist", &ps.gripAssist);
+    helpMarker("For robot arms picking things up: a no-slip solver pass and grasp-friendly friction (held objects "
+               "do not creep out of the grip), torsional friction and stiffer contacts on the arm's parts. Applies to "
+               "robots fixed to the ground; legged robots keep the contacts they were trained with.");
+    ImGui::BeginDisabled(!ps.gripAssist);
+    changed |= ui::SliderInt("No-slip passes", &ps.noslipIterations, 0, 20);
+    ImGui::EndDisabled();
+    helpMarker("More passes: less slip in a grip, a little more physics time. 4 is plenty for most grasps.");
+    ui::SliderFloat("Servo speed", &ps.servoSpeed, 0.0f, 5.0f, ps.servoSpeed > 0.0f ? "%.2fx" : "instant");
+    helpMarker("How fast position servos move to a new command: 1x = 2 rad/s (115 deg/s) on hinges, 0.3 m/s on slides. "
+               "Real servos have a top speed; jumping instantly throws the arm and tears held objects out of the grip. "
+               "0 = instant (the old behaviour). Trained policies are not affected.");
+    ImGui::TextDisabled("Imported robots without motors get servos sized for their load;\nthe last joint of a chain (a finger) squeezes ~15 N.");
+    if (changed) app.physics.changed();
+}
+
 void physicsPage(App& app) {
     PhysicsWorld& w = app.physics;
     PhysicsSettings& ps = w.settings;
@@ -1125,17 +1146,14 @@ void physicsPage(App& app) {
 
     sectionLabel("Performance");
     {
-        bool ultra = app.perfMode && ps.maxSpeed;
-        if (ui::Checkbox("Ultra performance mode", &ultra)) {
-            app.perfMode = ps.maxSpeed = ultra;
-            app.renderer.resetHistory();
-        }
-        helpMarker("For training and big simulations: rendering drops every expensive effect (GI, reflections, "
-                   "soft and local shadows, AO, fog, bloom; half resolution) and physics runs as fast as the CPU "
-                   "allows instead of in real time. Your render settings are kept and come back when it is off.");
-        ui::Checkbox("Cheap rendering", &app.perfMode);
-        ui::Checkbox("Physics as fast as possible", &ps.maxSpeed);
-        helpMarker("Not real time: each frame, all the time left until the next redraw is spent stepping physics.");
+        if (ui::Checkbox("Ultra performance (cheap rendering)", &app.perfMode)) app.renderer.resetHistory();
+        helpMarker("Rendering drops every expensive effect (GI, reflections, soft and local shadows, AO, fog, bloom; half "
+                   "resolution). Physics stays real time, so everything moves exactly as normal. Your render settings "
+                   "come back when it is off.");
+        ui::Checkbox("Fast-forward physics (training)", &ps.maxSpeed);
+        helpMarker("Not real time: the window is redrawn a few times a second and all the time in between steps physics, "
+                   "so the simulation runs several times faster than real time (things fall and move faster on screen). "
+                   "For long unattended runs. While you grab something with the mouse it runs in real time.");
         ImGui::BeginDisabled(!ps.maxSpeed);
         ui::SliderFloat("Redraw rate", &ps.renderHz, 5.0f, 120.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic);
         ImGui::EndDisabled();
@@ -1238,6 +1256,8 @@ void physicsPage(App& app) {
         if (ImGui::Button("Delete  (Del)")) physapp::deleteSelected(app);
     }
 
+    graspSettings(app);
+
     sectionLabel("World");
     changed |= ui::DragFloat3("Gravity", &ps.gravity.x, 0.05f, -100.0f, 100.0f, "%.2f");
     ui::SliderFloat("Time scale", &ps.timeScale, 0.05f, 4.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
@@ -1247,15 +1267,6 @@ void physicsPage(App& app) {
         changed = true;
     }
     changed |= ui::SliderInt("Iterations", &ps.iterations, 4, 200);
-    changed |= ui::Checkbox("Grip assist", &ps.gripAssist);
-    helpMarker("For robot arms picking things up: a no-slip solver pass and grasp-friendly friction (held objects "
-               "do not creep out of the grip), torsional friction and stiffer contacts on the arm's parts. Applies to "
-               "robots fixed to the ground; legged robots keep the contacts they were trained with.");
-    if (ps.gripAssist) changed |= ui::SliderInt("No-slip passes", &ps.noslipIterations, 0, 20);
-    ui::SliderFloat("Servo speed", &ps.servoSpeed, 0.0f, 5.0f, ps.servoSpeed > 0.0f ? "%.2fx" : "instant");
-    helpMarker("How fast position servos move to a new command: 1x = 2 rad/s (115 deg/s) on hinges, 0.3 m/s on slides. "
-               "Real servos have a top speed; jumping instantly throws the arm and tears held objects out of the grip. "
-               "0 = instant (the old behaviour). Trained policies are not affected.");
     changed |= ui::Checkbox("Ground plane", &ps.ground);
     if (ps.ground) {
         ImGui::SameLine();
@@ -1456,6 +1467,7 @@ void robotPage(App& app) {
         return;
     }
 
+    graspSettings(app);
     policySection(app, *rd);
 
     // ---- motors
@@ -3319,11 +3331,9 @@ void topBar(App& app) {
         if (ImGui::MenuItem("Stop and reset", "Esc", false, sim)) physapp::stop(app);
         if (ImGui::MenuItem("Reset robot pose", nullptr, false, sim && app.selectedRobot)) w.resetRobotPose(app.selectedRobot);
         ImGui::Separator();
-        bool ultra = app.perfMode && w.settings.maxSpeed;
-        if (ImGui::MenuItem("Ultra performance (training)", nullptr, ultra)) {
-            app.perfMode = w.settings.maxSpeed = !ultra;
-            app.renderer.resetHistory();
-        }
+        if (ImGui::MenuItem("Ultra performance (cheap rendering)", nullptr, &app.perfMode)) app.renderer.resetHistory();
+        ImGui::MenuItem("Fast-forward physics (training)", nullptr, &w.settings.maxSpeed);
+        if (ImGui::MenuItem("Robot grasping settings...")) applyWorkspace(app, 2);
         if (ImGui::MenuItem("Play in first person", "Shift+P", false, !sim)) physapp::play(app, true);
         bool changed = ImGui::MenuItem("Ground plane", nullptr, &w.settings.ground);
         changed |= ImGui::MenuItem("Scene meshes collide", nullptr, &w.settings.sceneCollision);

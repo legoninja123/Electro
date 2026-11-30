@@ -1317,7 +1317,7 @@ void PhysicsWorld::update(float dt) {
         return;
     }
     double ts = impl_->m->opt.timestep;
-    if (settings.maxSpeed) {
+    if (settings.maxSpeed && !grabbing()) {  // (holding something with the mouse: real time, so it follows the hand)
         // Fill the frame: the time left until the next redraw (minus what the rest of the frame took) is physics.
         float frameMs = 1000.0f / std::clamp(settings.renderHz, 1.0f, 240.0f);
         float otherMs = std::max(dt * 1000.0f - stepMs_, 0.0f);

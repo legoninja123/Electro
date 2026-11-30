@@ -674,7 +674,11 @@ Caches that depend on scene changes:
 - **Frame rate while simulating:** measured with the user's Blender scene (8078 static colliders) + the Braccio:
   44 fps editing, 47 fps simulating; physics ~0.7 ms a frame on its worker; the lighting pass of that scene
   (14-17 ms) sets the frame rate. Ultra performance / Physics as fast as possible redraws at `renderHz` (30) on
-  purpose; the viewport header says so in yellow. Resting objects no longer count as moving for the shadow caches
+  purpose; the viewport header says so in yellow. Since 2026-11-29 the lightning button / "Ultra performance" is cheap
+  rendering only (`App::perfMode`, physics stays real time); "Fast-forward physics (training)" is
+  `PhysicsSettings::maxSpeed` on its own (Physics page, Simulation menu; `--ultra` still sets both), and it runs in
+  real time while the mouse grabs something. Grasp options: the "Robot grasping" card (`graspSettings`) on the
+  Physics and Robots pages, Simulation > Robot grasping settings. Resting objects no longer count as moving for the shadow caches
   (moves under 0.02 mm / 0.001 degree keep the last transform, `physapp::update`). `--phys-script perf`
   (`BRT_PERF_START`, `BRT_COLLISION`) prints fps, pass timings, physics cost and joint drift.
 - **Collision shapes** (toolbar toggle under the tools, View > Collision shapes): `PhysicsWorld::collisionGeoms`
