@@ -17,7 +17,8 @@ class TimeUp(Exception):
 
 
 class RslEnv(VecEnv):
-    """Observation groups: "policy" (what the robot can sense) and "privileged" (critic only)."""
+    """Observation groups: "policy" (what the robot can sense) and "privileged" (the task's "critic" group: critic
+    only; left out when the task has none)."""
 
     def __init__(self, task, num_envs: int, seed: int = 0, device: str = "cuda", threads: int | None = None):
         self.env = BrtEnv(task, num_envs=num_envs, seed=seed, threads=threads)
@@ -26,6 +27,7 @@ class RslEnv(VecEnv):
         self.max_episode_length = self.env.max_episode_length
         self.device = device
         self.cfg = self.env.task
+        self.has_critic = sum(self.env.obs_sizes.get("critic", [])) > 0
         self._obs = self.env.reset()
         self.deadline = None  # time.time() value after which step() raises TimeUp
         self.stream: Stream | None = None
@@ -52,8 +54,7 @@ class RslEnv(VecEnv):
     def _reset_window(self):
         self._w_rew = 0.0
         self._w_n = 0
-        self._w_speed = []
-        self._w_turn = []
+        self._w_metrics = {}
         self._w_eplen = []
         self._w_falls = []
         self._w_terms = {}
@@ -68,8 +69,8 @@ class RslEnv(VecEnv):
         self._calls += 1
         self._w_rew += float(rew.mean())
         self._w_n += 1
-        self._w_speed.append(info["speed_error"])
-        self._w_turn.append(info["turn_error"])
+        for k, v in info["metrics"].items():
+            self._w_metrics.setdefault(k, []).append(v)
         if "episode" in info:
             self._w_eplen.append(info["episode_length_s"])
             ended = max(1, int(done.sum()))
@@ -80,8 +81,8 @@ class RslEnv(VecEnv):
             el = time.time() - self._t0
             steps = self._calls * self.num_envs
             parts = [f"it={self._calls // self.steps_per_iteration}", f"steps={steps}", f"sps={fmt(steps / max(el, 1e-6))}",
-                     f"elapsed={fmt(el)}", f"reward={fmt(self._w_rew / max(self._w_n, 1))}",
-                     f"speed_err={fmt(np.mean(self._w_speed))}", f"turn_err={fmt(np.mean(self._w_turn))}"]
+                     f"elapsed={fmt(el)}", f"reward={fmt(self._w_rew / max(self._w_n, 1))}"]
+            parts += [f"{k}={fmt(np.mean(v))}" for k, v in self._w_metrics.items()]  # (commands' metrics: speed_err...)
             if self._w_eplen:
                 parts += [f"eplen={fmt(np.mean(self._w_eplen))}", f"falls={fmt(np.mean(self._w_falls))}"]
             parts += [f"term:{k}={fmt(np.mean(v))}" for k, v in self._w_terms.items()]
@@ -97,11 +98,17 @@ class RslEnv(VecEnv):
     def episode_length_buf(self, value: torch.Tensor):
         self.env.episode_length[:] = value.detach().cpu().numpy().astype(np.int64)
 
+    def train_cfg(self, cfg: dict) -> dict:
+        """rsl_rl's settings for this task: without a critic group the critic sees the policy's observations."""
+        if not self.has_critic:
+            cfg["obs_groups"] = {**cfg["obs_groups"], "critic": ["policy"]}
+        return cfg
+
     def _pack(self, obs: np.ndarray) -> TensorDict:
-        return TensorDict(
-            {"policy": torch.from_numpy(obs).to(self.device),
-             "privileged": torch.from_numpy(self.env.privileged()).to(self.device)},
-            batch_size=[self.num_envs], device=self.device)
+        groups = {"policy": torch.from_numpy(obs).to(self.device)}
+        if self.has_critic:
+            groups["privileged"] = torch.from_numpy(self.env.privileged()).to(self.device)
+        return TensorDict(groups, batch_size=[self.num_envs], device=self.device)
 
     def get_observations(self) -> TensorDict:
         return self._pack(self._obs)
@@ -119,8 +126,8 @@ class RslEnv(VecEnv):
             log["/episode/length_s"] = info["episode_length_s"]
             ended = max(1, int(done.sum()))
             log["/episode/fall_fraction"] = float((info["fell"] & ~info["time_outs"]).sum()) / ended
-            log["/tracking/speed_error_mps"] = info["speed_error"]
-            log["/tracking/turn_error_radps"] = info["turn_error"]
+            for k, v in info["metrics"].items():
+                log[f"/metrics/{k}"] = v
             extras["log"] = log
         return (self._pack(obs), torch.from_numpy(rew).to(self.device),
                 torch.from_numpy(done.astype(np.float32)).to(self.device), extras)

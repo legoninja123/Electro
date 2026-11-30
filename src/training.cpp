@@ -121,6 +121,22 @@ void jr(const json& j, const char* k, float* out) {
     if (j.contains(k) && j[k].is_array() && j[k].size() == 2) out[0] = j[k][0].get<float>(), out[1] = j[k][1].get<float>();
 }
 
+// Format 2: the first term of a building-block type in a section ({key: {"type": ..., settings}}; the type
+// defaults to the key). nullptr when the task has none.
+json* findTerm(json& d, const char* section, const char* type) {
+    if (!d.contains(section) || !d[section].is_object()) return nullptr;
+    for (auto& [k, v] : d[section].items())
+        if (v.is_object() && v.value("type", k) == type) return &v;
+    return nullptr;
+}
+
+int countTerms(const json& d, const char* section) {
+    int n = 0;
+    if (d.contains(section) && d[section].is_object())
+        for (auto& [k, v] : d[section].items()) n += v.is_object();
+    return n;
+}
+
 }  // namespace
 
 struct Training::Impl {
@@ -191,14 +207,55 @@ bool Training::loadTask(int index, std::string& err) {
     t.description = d.value("description", "");
     t.robot = d.value("robot", "");
     if (d.contains("physics")) t.physicsDt = jf(d["physics"], "timestep", t.physicsDt);
-    if (d.contains("control")) {
+    t.format = d.value("format", 1);
+    if (t.format >= 2) {
+        if (d.contains("control")) t.controlDt = jf(d["control"], "dt", t.controlDt);
+        t.episodeS = jf(d, "episode_s", t.episodeS);
+        if (json* a = findTerm(d, "actions", "joint_position")) {
+            t.kp = jf(*a, "kp", t.kp);
+            t.kd = jf(*a, "kd", t.kd);
+            t.actionScale = jf(*a, "scale", t.actionScale);
+        }
+        if (json* c = findTerm(d, "commands", "base_velocity")) {
+            jr(*c, "lin_vel_x", t.velX);
+            jr(*c, "lin_vel_y", t.velY);
+            jr(*c, "ang_vel_z", t.yawRate);
+            t.zeroProb = jf(*c, "zero_prob", t.zeroProb);
+            t.resampleS = jf(*c, "resample_s", t.resampleS);
+        }
+        if (json* c = findTerm(d, "terminations", "bad_orientation")) t.maxTiltDeg = jf(*c, "max_deg", t.maxTiltDeg);
+        if (json* c = findTerm(d, "terminations", "base_height_below")) t.minBaseHeight = jf(*c, "min_height", t.minBaseHeight);
+        if (json* c = findTerm(d, "events", "friction")) jr(*c, "range", t.friction);
+        if (json* c = findTerm(d, "events", "add_mass")) jr(*c, "range", t.addedMass);
+        json* push = findTerm(d, "events", "push");
+        t.pushes = push != nullptr;
+        if (push) {
+            jr(*push, "interval_s", t.pushInterval);
+            t.pushSpeed = jf(*push, "speed", t.pushSpeed);
+        }
+        t.hasVelocity = findTerm(d, "commands", "base_velocity");
+        t.hasJointAction = findTerm(d, "actions", "joint_position");
+        t.hasTilt = findTerm(d, "terminations", "bad_orientation");
+        t.hasFriction = findTerm(d, "events", "friction");
+        t.hasMass = findTerm(d, "events", "add_mass");
+        int nobs = 0;
+        if (d.contains("observations") && d["observations"].is_object())
+            for (auto& [g, v] : d["observations"].items()) nobs += v.is_object() ? countTerms(d["observations"], g.c_str()) : 0;
+        int na = countTerms(d, "actions"), nc = countTerms(d, "commands");
+        char b[200];
+        snprintf(b, sizeof(b), "%d observations, %d action group%s, %d command%s, %d rewards, %d end conditions, %d events",
+                 nobs, na, na == 1 ? "" : "s", nc, nc == 1 ? "" : "s", countTerms(d, "rewards"), countTerms(d, "terminations"),
+                 countTerms(d, "events"));
+        t.blocks = b;
+    }
+    if (t.format < 2 && d.contains("control")) {
         const json& c = d["control"];
         t.controlDt = jf(c, "dt", t.controlDt);
         t.kp = jf(c, "kp", t.kp);
         t.kd = jf(c, "kd", t.kd);
         t.actionScale = jf(c, "action_scale", t.actionScale);
     }
-    if (d.contains("commands")) {
+    if (t.format < 2 && d.contains("commands")) {
         const json& c = d["commands"];
         jr(c, "lin_vel_x", t.velX);
         jr(c, "lin_vel_y", t.velY);
@@ -209,13 +266,13 @@ bool Training::loadTask(int index, std::string& err) {
     if (d.contains("rewards"))
         for (auto& [k, v] : d["rewards"].items())
             if (v.is_object() && v.contains("weight")) t.rewardWeights.push_back({k, v["weight"].get<float>()});
-    if (d.contains("termination")) {
+    if (t.format < 2 && d.contains("termination")) {
         const json& c = d["termination"];
         t.episodeS = jf(c, "episode_s", t.episodeS);
         t.maxTiltDeg = jf(c, "max_tilt_deg", t.maxTiltDeg);
         t.minBaseHeight = jf(c, "min_base_height", t.minBaseHeight);
     }
-    if (d.contains("randomization")) {
+    if (t.format < 2 && d.contains("randomization")) {
         const json& c = d["randomization"];
         jr(c, "friction", t.friction);
         jr(c, "added_base_mass", t.addedMass);
@@ -237,25 +294,60 @@ bool Training::saveTask(const std::string& fileName, std::string& err) {
     d["name"] = stem;
     d["physics"]["timestep"] = r6(t.physicsDt);
     d["control"]["dt"] = r6(t.controlDt);
-    d["control"]["kp"] = r6(t.kp);
-    d["control"]["kd"] = r6(t.kd);
-    d["control"]["action_scale"] = r6(t.actionScale);
-    d["commands"]["lin_vel_x"] = {r6(t.velX[0]), r6(t.velX[1])};
-    d["commands"]["lin_vel_y"] = {r6(t.velY[0]), r6(t.velY[1])};
-    d["commands"]["ang_vel_z"] = {r6(t.yawRate[0]), r6(t.yawRate[1])};
-    d["commands"]["zero_prob"] = r6(t.zeroProb);
-    d["commands"]["resample_s"] = r6(t.resampleS);
     for (const auto& [k, w] : t.rewardWeights) d["rewards"][k]["weight"] = r6(w);
-    d["termination"]["episode_s"] = r6(t.episodeS);
-    d["termination"]["max_tilt_deg"] = r6(t.maxTiltDeg);
-    d["termination"]["min_base_height"] = r6(t.minBaseHeight);
-    d["randomization"]["friction"] = {r6(t.friction[0]), r6(t.friction[1])};
-    d["randomization"]["added_base_mass"] = {r6(t.addedMass[0]), r6(t.addedMass[1])};
-    if (t.pushes) {
-        d["randomization"]["push_interval_s"] = {r6(t.pushInterval[0]), r6(t.pushInterval[1])};
-        d["randomization"]["push_speed"] = r6(t.pushSpeed);
-    } else {
-        d["randomization"].erase("push_interval_s");
+    if (t.format >= 2) {  // (only the blocks the task has; random pushes can be switched on and off)
+        d["episode_s"] = r6(t.episodeS);
+        if (json* a = findTerm(d, "actions", "joint_position")) {
+            (*a)["kp"] = r6(t.kp);
+            (*a)["kd"] = r6(t.kd);
+            (*a)["scale"] = r6(t.actionScale);
+        }
+        if (json* c = findTerm(d, "commands", "base_velocity")) {
+            (*c)["lin_vel_x"] = {r6(t.velX[0]), r6(t.velX[1])};
+            (*c)["lin_vel_y"] = {r6(t.velY[0]), r6(t.velY[1])};
+            (*c)["ang_vel_z"] = {r6(t.yawRate[0]), r6(t.yawRate[1])};
+            (*c)["zero_prob"] = r6(t.zeroProb);
+            (*c)["resample_s"] = r6(t.resampleS);
+        }
+        if (json* c = findTerm(d, "terminations", "bad_orientation")) (*c)["max_deg"] = r6(t.maxTiltDeg);
+        if (json* c = findTerm(d, "terminations", "base_height_below")) (*c)["min_height"] = r6(t.minBaseHeight);
+        if (json* c = findTerm(d, "events", "friction")) (*c)["range"] = {r6(t.friction[0]), r6(t.friction[1])};
+        if (json* c = findTerm(d, "events", "add_mass")) (*c)["range"] = {r6(t.addedMass[0]), r6(t.addedMass[1])};
+        json* push = findTerm(d, "events", "push");
+        if (t.pushes) {
+            if (!push) {
+                push = &d["events"]["push"];
+                *push = json{{"type", "push"}};
+            }
+            (*push)["interval_s"] = {r6(t.pushInterval[0]), r6(t.pushInterval[1])};
+            (*push)["speed"] = r6(t.pushSpeed);
+        } else if (push) {
+            for (auto it = d["events"].begin(); it != d["events"].end(); ++it)
+                if (&it.value() == push) {
+                    d["events"].erase(it);
+                    break;
+                }
+        }
+    } else {  // format 1
+        d["control"]["kp"] = r6(t.kp);
+        d["control"]["kd"] = r6(t.kd);
+        d["control"]["action_scale"] = r6(t.actionScale);
+        d["commands"]["lin_vel_x"] = {r6(t.velX[0]), r6(t.velX[1])};
+        d["commands"]["lin_vel_y"] = {r6(t.velY[0]), r6(t.velY[1])};
+        d["commands"]["ang_vel_z"] = {r6(t.yawRate[0]), r6(t.yawRate[1])};
+        d["commands"]["zero_prob"] = r6(t.zeroProb);
+        d["commands"]["resample_s"] = r6(t.resampleS);
+        d["termination"]["episode_s"] = r6(t.episodeS);
+        d["termination"]["max_tilt_deg"] = r6(t.maxTiltDeg);
+        d["termination"]["min_base_height"] = r6(t.minBaseHeight);
+        d["randomization"]["friction"] = {r6(t.friction[0]), r6(t.friction[1])};
+        d["randomization"]["added_base_mass"] = {r6(t.addedMass[0]), r6(t.addedMass[1])};
+        if (t.pushes) {
+            d["randomization"]["push_interval_s"] = {r6(t.pushInterval[0]), r6(t.pushInterval[1])};
+            d["randomization"]["push_speed"] = r6(t.pushSpeed);
+        } else {
+            d["randomization"].erase("push_interval_s");
+        }
     }
     fs::path path = fs::path(root) / "tasks" / (stem + ".json");
     std::ofstream f(path);

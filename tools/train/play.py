@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from brt_env import ROOT, quat_rotate_inverse  # noqa: E402
 from rsl_env import RslEnv  # noqa: E402
+from task_format import load_task, no_noise, remove_type  # noqa: E402
 from train import TRAIN_CFG  # noqa: E402
 
 COMMANDS = [("walk 0.5 m/s", (0.5, 0.0, 0.0)), ("run 1.0 m/s", (1.0, 0.0, 0.0)), ("sideways 0.4 m/s", (0.0, 0.4, 0.0)),
@@ -31,10 +32,9 @@ def main():
     ckpt = sys.argv[1]
     out = sys.argv[2] if len(sys.argv) > 2 else os.path.splitext(ckpt)[0] + "_play.gif"
     run_dir = os.path.dirname(ckpt)
-    with open(os.path.join(run_dir, "task.json"), encoding="utf-8") as f:
-        task = json.load(f)
-    task["randomization"].pop("push_interval_s", None)
-    task["observations"]["noise"] = {}
+    task = load_task(os.path.join(run_dir, "task.json"))
+    remove_type(task, "events", "push")
+    no_noise(task)
     n = len(COMMANDS)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     env = RslEnv(task, num_envs=n, seed=11, device=device, threads=2)
@@ -42,7 +42,7 @@ def main():
     e.episode_length[:] = 0
     from rsl_rl.runners import OnPolicyRunner
 
-    runner = OnPolicyRunner(env, json.loads(json.dumps(TRAIN_CFG)), log_dir=None, device=device)
+    runner = OnPolicyRunner(env, env.train_cfg(json.loads(json.dumps(TRAIN_CFG))), log_dir=None, device=device)
     runner.load(ckpt)
     policy = runner.get_inference_policy(device)
 
@@ -62,7 +62,7 @@ def main():
     for f in range(int(SECONDS * FPS)):
         for _ in range(steps_per_frame):
             e.commands[:] = cmds
-            e.command_timer[:] = 1e9
+            e.command().timer[:] = 1e9
             obs = env._pack(e._observations())  # (the command just changed)
             with torch.inference_mode():
                 act = policy(obs)

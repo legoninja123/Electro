@@ -20,7 +20,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from brt_env import ROOT, BrtEnv, quat_rotate_inverse  # noqa: E402
-from export_policy import EPS, OBS_SIZES, actor_layers, run_actor  # noqa: E402
+from export_policy import EPS, actor_layers, run_actor  # noqa: E402
+from task_format import load_task  # noqa: E402
 
 
 def main():
@@ -29,18 +30,19 @@ def main():
         probe = json.load(f)
     ckpt = os.path.join(ROOT, probe["policy"])
     run_dir = os.path.dirname(ckpt)
-    with open(os.path.join(run_dir, "task.json"), encoding="utf-8") as f:
-        task = json.load(f)
+    task = load_task(os.path.join(run_dir, "task.json"))
     env = BrtEnv(task, num_envs=1, threads=1)
     na = env.num_actions
     sd = torch.load(ckpt, map_location="cpu", weights_only=False)["actor_state_dict"]
     mean = sd["obs_normalizer._mean"].double().numpy().reshape(-1)
     den = sd["obs_normalizer._std"].double().numpy().reshape(-1) + EPS
     layers = actor_layers(sd)
-    o = task["observations"]
-    terms, scales = o["terms"], o.get("scales", {})
-    sizes = [OBS_SIZES.get(t, na) for t in terms]
+    layout = env.obs_layout("policy")
+    terms = [o["term"] for o in layout]
+    sizes = [o["size"] for o in layout]
+    scales = {o["term"]: np.asarray(o["scale"]) for o in layout}
     starts = np.cumsum([0] + sizes)
+    min_speed = env.command().min_speed
 
     worst = {t: 0.0 for t in terms}
     worst_act = 0.0
@@ -50,7 +52,7 @@ def main():
         eng = np.asarray(s["obs"], dtype=np.float64)
         q = qpos[None, 3:7]
         cmd = np.asarray(s["command"], dtype=np.float64)
-        if np.linalg.norm(cmd[:2]) < 0.1:
+        if np.linalg.norm(cmd[:2]) < min_speed:
             cmd[:2] = 0.0
         last = eng[starts[terms.index("last_action")]:starts[terms.index("last_action")] + na] if "last_action" in terms else np.zeros(na)
         values = {
@@ -60,9 +62,9 @@ def main():
             "command": cmd,
             "joint_pos": qpos[7:7 + na] - env.default_joint,
             "joint_vel": qvel[6:6 + na],
-            "last_action": last / np.asarray(scales.get("last_action", 1.0)),
+            "last_action": last / scales.get("last_action", 1.0),
         }
-        py = np.concatenate([values[t] * np.asarray(scales.get(t, 1.0)) for t in terms])
+        py = np.concatenate([values[t] * scales[t] for t in terms])
         for t, a, n in zip(terms, starts, sizes):
             worst[t] = max(worst[t], float(np.max(np.abs(py[a:a + n] - eng[a:a + n]))))
         act = run_actor(py, mean, den, layers)

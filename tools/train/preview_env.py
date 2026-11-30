@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from brt_env import ROOT, BrtEnv, load_task  # noqa: E402
+from task_format import first_of_type  # noqa: E402
 
 COLS, ROWS = 3, 2
 W, H = 300, 225
@@ -23,8 +24,9 @@ SECONDS, FPS = 8.0, 15
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "env_preview.gif")
     task = load_task(os.path.join(ROOT, "tasks", "go2_walk.json"))
-    task["randomization"]["push_interval_s"] = [1.5, 3.0]  # push often, so the clip shows it
-    task["randomization"]["push_speed"] = 0.8
+    push = first_of_type(task, "events", "push")
+    push["interval_s"] = [1.5, 3.0]  # push often, so the clip shows it
+    push["speed"] = 0.8
     env = BrtEnv(task, num_envs=COLS * ROWS, seed=7)
     env.reset()
     env.episode_length[:] = 0

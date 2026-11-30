@@ -25,6 +25,11 @@ struct TaskSettings {
     float episodeS = 20.0f, maxTiltDeg = 70.0f, minBaseHeight = 0.12f;
     float friction[2] = {0.4f, 1.25f}, addedMass[2] = {-1.0f, 2.0f}, pushInterval[2] = {5.0f, 8.0f}, pushSpeed = 0.5f;
     bool pushes = true;
+    // Format 2 (building blocks, tools/train/task_format.py): which of the blocks edited here the task has (the
+    // others' settings are hidden), and a one-line summary of all its blocks. Format 1 files have them all.
+    int format = 1;
+    bool hasVelocity = true, hasJointAction = true, hasTilt = true, hasFriction = true, hasMass = true;
+    std::string blocks;
 };
 
 // One iteration's numbers from the trainer.

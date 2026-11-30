@@ -2455,6 +2455,12 @@ void trainingPage(App& app) {
     ImGui::EndDisabled();
     if (!t.description.empty()) ImGui::TextWrapped("%s", t.description.c_str());
     ImGui::TextDisabled("Robot: %s", t.robot.c_str());
+    if (!t.blocks.empty()) {
+        ImGui::TextDisabled("Building blocks: %s", t.blocks.c_str());
+        helpMarker("The task is made of building blocks (observations, actions, commands, rewards, end conditions, "
+                   "randomization events), listed in its file under tasks\\. The settings below edit the common ones; "
+                   "the file holds them all.");
+    }
 
     // ---- run
     sectionLabel("Run");
@@ -2529,7 +2535,7 @@ void trainingPage(App& app) {
     sectionLabel(tr.taskDirty ? "Task settings (changed)" : "Task settings");
     ImGui::BeginDisabled(busy);
     bool ch = false;
-    if (subHeader("Commands")) {
+    if (t.hasVelocity && subHeader("Commands")) {
         helpMarker("What the robot is asked to do. Every few seconds each robot gets a new random target speed from these "
                    "ranges; it learns to follow any of them.");
         ch |= ui::DragFloat2("Forward speed", t.velX, 0.01f, -3.0f, 3.0f, "%.2f m/s");
@@ -2548,10 +2554,12 @@ void trainingPage(App& app) {
         }
     }
     if (subHeader("Control")) {
-        ch |= ui::DragFloat("Motor stiffness (kp)", &t.kp, 0.2f, 1.0f, 500.0f, "%.1f");
-        ch |= ui::DragFloat("Motor damping (kd)", &t.kd, 0.01f, 0.0f, 20.0f, "%.2f");
-        ch |= ui::DragFloat("Action scale", &t.actionScale, 0.005f, 0.01f, 2.0f, "%.3f rad");
-        helpMarker("How far one unit of the network's output moves a joint target from the standing pose.");
+        if (t.hasJointAction) {
+            ch |= ui::DragFloat("Motor stiffness (kp)", &t.kp, 0.2f, 1.0f, 500.0f, "%.1f");
+            ch |= ui::DragFloat("Motor damping (kd)", &t.kd, 0.01f, 0.0f, 20.0f, "%.2f");
+            ch |= ui::DragFloat("Action scale", &t.actionScale, 0.005f, 0.01f, 2.0f, "%.3f rad");
+            helpMarker("How far one unit of the network's output moves a joint target from the standing pose.");
+        }
         float hz = 1.0f / std::max(t.controlDt, 1e-4f), ms = t.physicsDt * 1000.0f;
         if (ui::SliderFloat("Control rate", &hz, 10.0f, 200.0f, "%.0f Hz")) {
             t.controlDt = 1.0f / hz;
@@ -2564,9 +2572,9 @@ void trainingPage(App& app) {
     }
     if (subHeader("Episodes and robustness")) {
         ch |= ui::DragFloat("Episode length", &t.episodeS, 0.5f, 2.0f, 120.0f, "%.0f s");
-        ch |= ui::DragFloat("Fall when tilted over", &t.maxTiltDeg, 1.0f, 10.0f, 180.0f, "%.0f°");
-        ch |= ui::DragFloat2("Ground friction", t.friction, 0.01f, 0.0f, 3.0f, "%.2f");
-        ch |= ui::DragFloat2("Extra body mass", t.addedMass, 0.05f, -10.0f, 20.0f, "%.1f kg");
+        if (t.hasTilt) ch |= ui::DragFloat("Fall when tilted over", &t.maxTiltDeg, 1.0f, 10.0f, 180.0f, "%.0f°");
+        if (t.hasFriction) ch |= ui::DragFloat2("Ground friction", t.friction, 0.01f, 0.0f, 3.0f, "%.2f");
+        if (t.hasMass) ch |= ui::DragFloat2("Extra body mass", t.addedMass, 0.05f, -10.0f, 20.0f, "%.1f kg");
         ch |= ui::Checkbox("Random pushes", &t.pushes);
         if (t.pushes) {
             ch |= ui::DragFloat2("Push every", t.pushInterval, 0.1f, 0.5f, 60.0f, "%.1f s");

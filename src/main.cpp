@@ -753,8 +753,23 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < (int)app.training.taskFiles.size(); i++)
                         if (app.training.taskFiles[i] == "_roundtrip_test.json") idx = i;
                     if (idx < 0 || !app.training.loadTask(idx, e)) printf("TRAIN reload failed: %s%c", e.c_str(), 10);
-                    printf("TRAIN task roundtrip: kp %.2f -> %.2f, reward terms %zu -> %zu, name %s%c", kp, app.training.task.kp, nw,
-                           app.training.task.rewardWeights.size(), app.training.task.name.c_str(), 10);
+                    printf("TRAIN task roundtrip: kp %.2f -> %.2f, reward terms %zu -> %zu, name %s, format %d (%s)%c", kp,
+                           app.training.task.kp, nw, app.training.task.rewardWeights.size(), app.training.task.name.c_str(),
+                           app.training.task.format, app.training.task.blocks.c_str(), 10);
+                    {  // random pushes off and on again (format 2: the push event is removed / added back)
+                        train::TaskSettings& t = app.training.task;
+                        float every = t.pushInterval[1];
+                        t.pushes = false;
+                        app.training.saveTask("_roundtrip_test.json", e);
+                        app.training.loadTask(idx, e);
+                        bool off = !app.training.task.pushes;
+                        app.training.task.pushes = true;
+                        app.training.saveTask("_roundtrip_test.json", e);
+                        app.training.loadTask(idx, e);
+                        printf("TRAIN pushes off %s, on again %s (every up to %.1f s)%c", off ? "ok" : "FAILED",
+                               app.training.task.pushes && app.training.task.pushInterval[1] == every ? "ok" : "FAILED",
+                               app.training.task.pushInterval[1], 10);
+                    }
                     app.training.envs = 256;
                     app.training.minutes = 3.0f;
                     app.training.viewRobots = 6;

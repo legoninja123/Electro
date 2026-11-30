@@ -11,7 +11,6 @@ model ("Train with Electro's physics") removes it.
 from __future__ import annotations
 
 import copy
-import json
 import os
 import sys
 
@@ -21,19 +20,19 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from brt_env import ROOT, BrtEnv  # noqa: E402
 from export_policy import EPS, actor_layers, run_actor  # noqa: E402
+from task_format import load_task, no_noise, remove_type, terms_of_type  # noqa: E402
 
 
 def measure(task: dict, layers, mean, den, command, seconds=6.0, envs=8):
     t = copy.deepcopy(task)
-    t["commands"]["resample_s"] = 1e9
-    t["observations"]["noise"] = {}                      # (Electro's playback reads exact sensors)
-    rz = t.setdefault("randomization", {})
-    rz["friction"] = [1.0, 1.0]
-    rz["added_base_mass"] = [0.0, 0.0]
-    rz.pop("push_interval_s", None)
-    rz["init_joint_noise"] = 0.0
-    rz["init_base_speed"] = 0.0
-    t["termination"]["episode_s"] = 1e6
+    for _, c in terms_of_type(t, "commands", "base_velocity"):
+        c["resample_s"] = 1e9
+    no_noise(t)                                          # (Electro's playback reads exact sensors)
+    for _, e in terms_of_type(t, "events", "friction"):
+        e["range"] = [1.0, 1.0]
+    for kind in ("add_mass", "push", "reset_joints_offset", "reset_base_velocity"):
+        remove_type(t, "events", kind)
+    t["episode_s"] = 1e6
     env = BrtEnv(t, num_envs=envs, seed=1, threads=1)
     obs = env.reset()
     steps = int(seconds / env.dt)
@@ -57,8 +56,7 @@ def measure(task: dict, layers, mean, den, command, seconds=6.0, envs=8):
 def main():
     ckpt = os.path.abspath(sys.argv[1])
     model = sys.argv[2] if len(sys.argv) > 2 else ""
-    with open(os.path.join(os.path.dirname(ckpt), "task.json"), encoding="utf-8") as f:
-        task = json.load(f)
+    task = load_task(os.path.join(os.path.dirname(ckpt), "task.json"))
     sd = torch.load(ckpt, map_location="cpu", weights_only=False)["actor_state_dict"]
     mean = sd["obs_normalizer._mean"].double().numpy().reshape(-1)
     den = sd["obs_normalizer._std"].double().numpy().reshape(-1) + EPS

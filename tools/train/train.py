@@ -18,8 +18,9 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from brt_env import ROOT, load_task  # noqa: E402
+from brt_env import ROOT  # noqa: E402
 from rsl_env import RslEnv, TimeUp  # noqa: E402
+from task_format import load_task  # noqa: E402
 
 # PPO settings: rsl_rl's legged-robot defaults (the ones Isaac Lab uses for flat-ground locomotion).
 TRAIN_CFG = {
@@ -91,7 +92,7 @@ def main():
     env = RslEnv(task, num_envs=args.envs, seed=args.seed, device=args.device)
     from rsl_rl.runners import OnPolicyRunner
 
-    runner = OnPolicyRunner(env, json.loads(json.dumps(TRAIN_CFG)), log_dir=log_dir, device=args.device)
+    runner = OnPolicyRunner(env, env.train_cfg(json.loads(json.dumps(TRAIN_CFG))), log_dir=log_dir, device=args.device)
     stream = None
     if args.stream:
         from stream import Stream

@@ -110,9 +110,11 @@ tools/
   get_mujoco.ps1      downloads + verifies MuJoCo 4.0.1 into third_party/mujoco
   tests/              standalone physics / robot tests + benchmark script (section 6)
 third_party/mujoco/   (git-ignored) MuJoCo include/lib/bin + sample models (model/humanoid, car, tendon_arm...)
-tasks/                training tasks (JSON): robot, control (PD gains, action scale, rate), commands, observations,
-                      rewards (weights), terminations, randomization. Shared by the trainer and the engine
-tools/train/          Python training side: brt_env.py (vectorized env), rsl_env.py (rsl_rl adapter), train.py,
+tasks/                training tasks (JSON, format 2: building blocks, see "Training tasks" in 6.x): robot, parts,
+                      actions, commands, observations, rewards, terminations, events. Shared by the trainer and the engine
+tools/train/          Python training side: brt_env.py (vectorized env), mdp/ (the building-block library: observations,
+                      actions, commands, rewards, terminations, events, parts), task_format.py (load, format-1 upgrade,
+                      editing helpers), rsl_env.py (rsl_rl adapter), train.py,
                       play.py (checkpoint -> labelled clip), summary.py (curves start vs end), test_env.py,
                       check_env.py, preview_env.py, profile_collect.py, bench_solver.py,
                       export_policy.py (checkpoint -> .policy for the engine), parity_check.py (engine vs Python)
@@ -200,7 +202,7 @@ build\Electro.exe                    # empty floor, waits for Blender (Scene tab
 | `--hw-test` | Hardware tab: the simulated device's pot1 / pot2 mapped onto the first robot's first two hinges; prints `HW editing ...` (editor pose follows) then `HW playing ...` (servos follow), captures; the settings file is not written |
 | `--tools-test` | Training tab tools as the buttons run them: Render clip on the newest run with a policy (waits, prints `TOOLS clip ...`), TensorBoard start until it listens (`TOOLS tensorboard ready=`); BRT_NO_BROWSER keeps the browser closed |
 | `--drive-run text` | Training tab's "Drive in scene" with the newest run whose folder contains `text` (`-` = newest); exports the policy first if needed. Use with `--phys-script drive --pivot 0,-2.5,0.3` (the test rock sits at the origin) |
-| `--train-test N` | Training tab test: saves the first task as `_roundtrip_test.json` (kp + 1), reloads it, trains it (256 envs, 6 shown), captures after N iterations, prints `TRAIN ...`; exiting stops and saves the run |
+| `--train-test N` | Training tab test: saves the first task as `_roundtrip_test.json` (kp + 1), reloads it, switches random pushes off and on (save + reload each), trains it (256 envs, 6 shown), captures after N iterations, prints `TRAIN ...`; exiting stops and saves the run. Use with `--capture-frames 100000` |
 
 Environment variables:
 - `BLENDER_RT_PAGE=n` opens properties tab n. The order is Render 0, Camera 1, Light 2, GI 3, Shadows 4, Fog 5,
@@ -318,11 +320,63 @@ cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
 ```
 
 - `BrtEnv(task, num_envs)`: N robots stepped on a thread pool (`mj_step(m, d, nstep=decimation)` releases the GIL),
-  NumPy for observations / rewards / resets. The file's motors become torque-limited PD servos (`set_to_position`
-  + `forcerange` = the motor's ctrlrange), so the PD runs in C at the physics rate; actions are joint offsets
-  around the keyframe pose x `action_scale`. Visual-only geoms are removed from the training model. Domain
-  randomization uses `model_variants` model copies (friction, base mass) shared round-robin.
-- Feet / base / limb contacts come from the contact list against the geom named `floor`.
+  NumPy for observations / rewards / resets, assembled from the task's building blocks (below). A joint_position
+  action turns its motors into torque-limited PD servos (`set_to_position` + `forcerange` = the motor's ctrlrange),
+  so the PD runs in C at the physics rate; actions are joint offsets around the keyframe pose x `scale`.
+  Visual-only geoms are removed from the training model. Startup events (friction, mass) are drawn per model copy
+  (`events.model_variants`), shared round-robin.
+- Contacts: `env.contacts(part, against="ground")` counts, per shape of a part, its contacts with another part
+  (from each robot's contact list; queries are registered on first use and refreshed with the state).
+
+#### Training tasks (format 2: building blocks, 2026-11-30)
+
+Like Isaac Lab / mjlab's manager-based environments: a task is lists of **terms** per section, each a building block
+from the library (`tools/train/mdp/`) with its settings. Nothing about a particular robot is in code: parts are found
+by the task's name patterns, joints by the action's pattern, the base by the free joint.
+
+```json
+"parts":        {"ground": {"geoms": "^floor$"}, "feet": {"geoms": "^(FL|FR|RL|RR)$"},
+                 "base": {"root": true, "exclude": ["feet"]}, "legs": {"bodies": "thigh|calf", "exclude": ["feet", "base"]}},
+"actions":      {"joints": {"type": "joint_position", "joints": ".*", "scale": 0.25, "kp": 35, "kd": 0.5}},
+"commands":     {"base_velocity": {"type": "base_velocity", "lin_vel_x": [-0.6, 1.0], ...}},
+"observations": {"policy": {"base_ang_vel": {"scale": 0.25, "noise": 0.2}, ...}, "critic": {"base_lin_vel": {...}, ...}},
+"rewards":      {"track_lin_vel": {"type": "track_lin_vel_xy_exp", "weight": 1.0, "sigma": 0.25}, ...},
+"terminations": {"tilt": {"type": "bad_orientation", "max_deg": 70}, ...},
+"events":       {"model_variants": 16, "friction": {"type": "friction", "range": [0.4, 1.25]}, "push": {...}, ...}
+```
+
+- Each entry's key is a name of your choice; `type` picks the block (defaults to the key). Reserved keys: `type`,
+  `weight` (rewards), `scale` / `noise` (observations), `comment`. Other keys are the block's settings, checked
+  against its signature: an unknown block, a misspelled or missing setting, a missing weight, an unknown or empty
+  part or command, or a term giving the wrong shape is a `TaskError` naming the term, when the task loads (stateless
+  rewards and terminations are dry-run on the empty state for that).
+- Blocks (`mdp/`): observations base_lin_vel, base_ang_vel, projected_gravity, command, joint_pos, joint_vel,
+  last_action, base_height, feet_contact. Actions joint_position (joints pattern or list, scale, offset default / zero,
+  clip, kp, kd). Commands base_velocity (ranges, resample_s, zero_prob, min_speed; metrics speed_err / turn_err).
+  Rewards track_lin_vel_xy_exp, track_ang_vel_z_exp, lin_vel_z_l2, ang_vel_xy_l2, flat_orientation_l2,
+  joint_torques_l2, joint_acc_l2, action_rate_l2, joint_pos_limits, feet_air_time, undesired_contacts,
+  is_terminated. Terminations bad_orientation, base_height_below, illegal_contact (time-out is always on: `episode_s`).
+  Events: startup friction, add_mass; reset reset_joints_offset, reset_base_velocity; interval push. Isaac Lab's names
+  and format 1's names work as aliases.
+- Adding a block: a function `fn(env, **settings)` (or a class with `__call__` and `reset(ids)` when it keeps state)
+  decorated with `@register("reward")` etc. in the matching `mdp/` module; signatures per kind are in
+  `mdp/__init__.py`. What a block can read: `env.base_lin_vel()`, `base_ang_vel()`, `projected_gravity()`,
+  `base_height()`, `joint_pos()`, `joint_vel()`, `actions`, `last_actions`, `torque`, `command(name)`,
+  `contacts(part, against)`, `part(name)`, `qpos` / `qvel`, `dt`, `rng`.
+- Step order: actions -> physics -> terminations -> rewards (weighted x dt, summed) -> commands -> interval events ->
+  resets (reset events robot by robot in task order, commands, stateful terms) -> observations. Reset events run
+  robot by robot so a seed draws the same numbers as the format-1 environment.
+- `observations.critic`: training-only extras for the value network (rsl_rl group `privileged`; without one the critic
+  sees the policy group). The policy group is what the engine rebuilds at playback, so it can only use blocks the
+  engine knows (`export_policy.ENGINE_OBS`); export refuses others with a clear message for now.
+- Format 1 (the first go2_walk layout, runs before 2026-11-30) is upgraded on load (`task_format.upgrade`): same
+  parts as its name rules, its `termination` reward weight / dt (format 1 added it once per step, not times dt).
+- **Proof:** the format-1 environment (old code) and the new one, with the format-2 go2_walk.json and with the
+  format-1 file upgraded, give bit-identical observations, critic observations, rewards, dones, episode stats,
+  metrics and states for 256 robots x 1500 steps of random actions (3062 episode ends, pushes, time-outs). The
+  60-minute Go2 policy re-exported with the new code has identical arrays and check samples; engine parity OK
+  (actions 1.3e-6); in the engine it walks 0.51, runs 1.00, turns 1.12, sideways 0.37, backward 0.50. Speed is
+  unchanged (~14,800 env steps/s calm-ish, 6 threads).
 - Speed depends on what the robots do: standing calmly is cheap, a fresh policy flails (many contacts). With
   flailing robots, 1024 envs, 6 threads: ~6,200 env steps/s at the file's 2 ms step, **~9,400 at 4 ms** (the task
   uses `physics.timestep` 0.004, like MuJoCo Playground; stable, same 50 Hz control). Solver iteration limits barely
@@ -331,7 +385,8 @@ cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
   `privileged` (critic: true body velocity, foot contacts, height). MLP 512-256-128 ELU, observation normalization,
   PPO with adaptive LR, 24 steps x 1024 envs per iteration (~3 s: ~2.7 s collecting, ~0.4 s learning on the GPU).
   `torch.set_num_threads(1)`. Time limit: `RslEnv.deadline` raises `TimeUp` from step(). Logged: every reward term
-  (`/reward/*`), `/tracking/speed_error_mps`, `/episode/fall_fraction`, plus rsl_rl's Training / Loss / Model curves.
+  (`/reward/*`), the commands' metrics (`/metrics/speed_err`, `/metrics/turn_err`; streamed to the engine as
+  `speed_err=` / `turn_err=`), `/episode/fall_fraction`, plus rsl_rl's Training / Loss / Model curves.
 - **First result (10 min, 4.6 M steps, 7,700 steps/s):** reward -0.08 -> 16.9, episode length 185 -> 971 / 1000,
   speed error 0.48 -> 0.14 m/s, falls 6%. play.py: walk 0.5 -> 0.54, run 1.0 -> 0.94, sideways 0.4 -> 0.30,
   turn 1.0 -> 0.95, backward 0.5 -> 0.40 m/s, stand still. Run `runs/go2_walk/20261129_114707`.
@@ -346,6 +401,10 @@ cd menagerie && git sparse-checkout set unitree_go2 unitree_h1
 - `train::Training` (in `App::training`, updated every frame before `physapp::update`):
   - **Tasks:** lists `tasks/*.json`; the editable fields are parsed into `TaskSettings`, the rest of the file is kept
     (`ordered_json`, values rounded to 6 digits). Save writes back; Save as writes `tasks/<name>.json` with `name` = file stem.
+    Format 2: the fields come from the first block of each type (joint_position kp / kd / scale, base_velocity
+    ranges, bad_orientation, base_height_below, friction, add_mass, push); settings of blocks the task lacks are
+    hidden and never added, except Random pushes, which adds / removes the push event. The tab shows a one-line
+    summary of all the task's blocks. Format-1 files are still read and written in their own layout.
   - **Start:** saves pending edits, opens a listening socket on a free local port, launches
     `.venv\Scripts\python.exe -u -I tools\train\train.py --task ... --envs N --minutes M --stream 127.0.0.1:port --view K`
     hidden (only the log file handle is inherited, not the engine's sockets), output in `runs/_trainer.log` (tail shown).
@@ -1154,3 +1213,4 @@ WASD driving, Drive in scene, Python/C++ parity test OK), **M3** Go2 walks on fl
 | Robot feature | `physics.h` (Robot* structs, API), `physics.cpp` (compileModel attach, mapRobots, applyRobotParams, applyControls), `gui.cpp` robotPage, `physics_app.cpp` (rendering/picking) |
 | New properties tab | `gui.cpp`: `Category` enum + `kCategories` (icon codepoint, name) + switch in `propertiesPanel` |
 | Test hook / CLI flag | `app.h` (Options), `main.cpp` (parseArgs + hooks in the loop) |
+| Training building block | `tools/train/mdp/<kind>.py` (`@register`), policy observations also in `physics.cpp` + `export_policy.ENGINE_OBS`; checks in `test_env.py` |

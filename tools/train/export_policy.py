@@ -24,9 +24,14 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from brt_env import ROOT, BrtEnv  # noqa: E402
+from task_format import load_task, remove_type  # noqa: E402
 
-OBS_SIZES = {"base_ang_vel": 3, "base_lin_vel": 3, "projected_gravity": 3, "command": 3}
 EPS = 1e-2  # rsl_rl's EmpiricalNormalization: (x - mean) / (std + eps)
+# What the engine's playback can compute and drive so far (src/physics.cpp): policies using other blocks train,
+# but cannot be exported for the engine yet.
+ENGINE_OBS = {"base_ang_vel", "base_lin_vel", "projected_gravity", "command", "joint_pos", "joint_vel", "last_action"}
+ENGINE_ACTIONS = {"joint_position"}
+ENGINE_COMMANDS = {"base_velocity"}
 
 
 def actor_layers(sd: dict) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -49,8 +54,7 @@ def run_actor(obs: np.ndarray, mean: np.ndarray, den: np.ndarray, layers) -> np.
 def export(ckpt: str, out: str | None = None) -> str:
     out = out or os.path.splitext(ckpt)[0] + ".policy"
     run_dir = os.path.dirname(os.path.abspath(ckpt))
-    with open(os.path.join(run_dir, "task.json"), encoding="utf-8") as f:
-        task = json.load(f)
+    task = load_task(os.path.join(run_dir, "task.json"))  # (runs from before format 2 are upgraded)
     cfg_path = os.path.join(run_dir, "train_cfg.json")
     activation = "elu"
     if os.path.exists(cfg_path):
@@ -66,18 +70,28 @@ def export(ckpt: str, out: str | None = None) -> str:
 
     # A few environments for the layout and for real observations to check against.
     clean = json.loads(json.dumps(task))
-    clean["randomization"].pop("push_interval_s", None)
+    remove_type(clean, "events", "push")
     env = BrtEnv(clean, num_envs=4, seed=3, threads=1)
     m = env.model
+    unsupported = [o["term"] for o in env.obs_layout("policy") if o["term"] not in ENGINE_OBS]
+    unsupported += [f"action {a.type}" for a in env.action_terms if a.impl.term_name not in ENGINE_ACTIONS]
+    unsupported += [f"command {c.type}" for c in env.command_terms.values() if c.impl.term_name not in ENGINE_COMMANDS]
+    if len(env.action_terms) != 1 or env.action_terms[0].impl.size != m.nu:
+        unsupported.append("anything but one joint_position action driving every motor")
+    if env.action_terms and not np.array_equal(env.action_terms[0].impl.offset, env.default_joint):
+        unsupported.append("joint targets not offset from the keyframe pose")
+    if len(env.command_terms) != 1:
+        unsupported.append("anything but one base_velocity command")
+    if unsupported:
+        raise SystemExit("the engine cannot run this policy yet: " + ", ".join(unsupported))
+    joints_term = env.action_terms[0].impl
+    cmd = env.command()
     jnt = m.actuator_trnid[:, 0]
     joints = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, int(j)) for j in jnt]
-    obs_terms, scales = task["observations"]["terms"], task["observations"].get("scales", {})
     layout, obs_scale = [], []
-    for t in obs_terms:
-        n = OBS_SIZES.get(t, env.num_actions)
-        s = np.broadcast_to(np.asarray(scales.get(t, 1.0), dtype=np.float64), (n,))
-        layout.append({"term": t, "size": n, "noise": float(task["observations"].get("noise", {}).get(t, 0.0))})
-        obs_scale += [float(v) for v in s]
+    for o in env.obs_layout("policy"):
+        layout.append({"term": o["term"], "size": o["size"], "noise": o["noise"]})
+        obs_scale += o["scale"]
     assert len(obs_scale) == env.num_obs == layers[0][0].shape[1], "observation size mismatch"
 
     # Check samples: observations along a short rollout (the policy driving, commands as in training).
@@ -101,7 +115,6 @@ def export(ckpt: str, out: str | None = None) -> str:
     mujoco.mj_forward(m, d)
     depth = min([0.0] + [float(c.dist) for c in d.contact[:d.ncon]])
     base_z -= depth
-    ctl = task["control"]
     arrays = [("obs_mean", mean), ("obs_den", den)]
     layer_desc = []
     for i, (w, b) in enumerate(layers):
@@ -116,11 +129,11 @@ def export(ckpt: str, out: str | None = None) -> str:
         "joints": joints,
         "default_joint_pos": [float(v) for v in env.default_joint],
         "torque_limit": [float(v) for v in env.model_info["torque_limit"]],
-        "kp": float(ctl["kp"]), "kd": float(ctl["kd"]),
-        "action_scale": float(ctl["action_scale"]), "action_clip": float(ctl["action_clip"]),
+        "kp": joints_term.kp, "kd": joints_term.kd,
+        "action_scale": joints_term.scale, "action_clip": joints_term.clip,
         "control_dt": float(env.dt), "physics_dt": float(m.opt.timestep),
         "base_height": base_z,
-        "commands": {k: task["commands"][k] for k in ("lin_vel_x", "lin_vel_y", "ang_vel_z")},
+        "commands": {k: [float(v) for v in r] for k, r in zip(("lin_vel_x", "lin_vel_y", "ang_vel_z"), cmd.ranges)},
         "observations": layout,
         "obs_scale": obs_scale,
         "layers": layer_desc,
