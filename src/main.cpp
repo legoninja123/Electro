@@ -901,6 +901,87 @@ int main(int argc, char** argv) {
                     app.xgizmo.mode = std::getenv("BRT_GIZMO_ROTATE") ? tgizmo::Mode::Rotate : tgizmo::Mode::Move;
                 }
             }
+            // "editor": undo / redo, multi-selection group moves, snapping, copy / paste, hide (stages a few frames
+            // apart, so the history records each edit like it would after a mouse release).
+            if (app.opt.physScript == "editor") {
+                static uint64_t f0 = 0;
+                static bool started = false;
+                static uint32_t A = 0, B = 0;
+                static int fails = 0;
+                PhysicsWorld& w = app.physics;
+                auto check = [&](const char* what, bool ok) {
+                    printf("EDITOR %-34s %s%c", what, ok ? "ok" : "FAIL", 10);
+                    fails += !ok;
+                };
+                auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+                if (!started) {
+                    started = true;
+                    f0 = frameIndex;
+                    w.settings.walker = false;
+                    A = w.add(ShapeType::Box, glm::vec3(0.0f, 0.0f, 0.5f));
+                    B = w.add(ShapeType::Box, glm::vec3(2.0f, 0.0f, 0.5f));
+                    w.find(B)->color = glm::vec3(0.3f, 0.6f, 0.9f);
+                    w.changed();
+                    app.camera.pivot = glm::vec3(1.5f, 0, 0.5f);
+                    editor::select(app, A, 0);
+                }
+                uint64_t f = frameIndex - f0;
+                if (f == 6) {
+                    w.find(A)->position.x = 1.0f;  // an edit
+                    w.changed();
+                } else if (f == 12) {
+                    editor::select(app, A, 0);
+                    editor::select(app, B, 0, editor::Pick::Add);
+                    editor::select(app, A, 0, editor::Pick::Add);  // (A active)
+                    check("two selected", editor::selectionCount(app) == 2);
+                    tgizmo::scriptedDrag(app, tgizmo::kAxis + 0, 1.0f);
+                    check("group move +1 m", approx(w.find(A)->position.x, 2.0f) && approx(w.find(B)->position.x, 3.0f));
+                } else if (f == 18) {
+                    app.editor.snap = true;
+                    app.editor.snapMove = 0.5f;
+                    tgizmo::scriptedDrag(app, tgizmo::kAxis + 0, 0.3f);
+                    app.editor.snap = false;
+                    check("snap 2.3 -> 2.5 (group +0.5)", approx(w.find(A)->position.x, 2.5f) && approx(w.find(B)->position.x, 3.5f));
+                } else if (f == 24) {
+                    editor::copySelection(app);
+                    editor::paste(app);
+                    check("paste adds 2", w.objects().size() == 4 && editor::selectionCount(app) == 2);
+                } else if (f == 30) {
+                    editor::deleteSelection(app);
+                    check("delete pasted", w.objects().size() == 2);
+                } else if (f == 36) {
+                    printf("EDITOR history:");
+                    for (const editor::Snapshot& s : app.editor.undo) printf(" [%s]", s.label.c_str());
+                    printf("%c", 10);
+                    editor::undo(app);
+                    check("undo delete", w.objects().size() == 4);
+                    editor::undo(app);
+                    check("undo paste", w.objects().size() == 2);
+                    editor::undo(app);
+                    check("undo snap move", w.find(A) && approx(w.find(A)->position.x, 2.0f) && approx(w.find(B)->position.x, 3.0f));
+                    editor::undo(app);
+                    check("undo group move", approx(w.find(A)->position.x, 1.0f) && approx(w.find(B)->position.x, 2.0f));
+                    editor::undo(app);
+                    check("undo edit", approx(w.find(A)->position.x, 0.0f));
+                } else if (f == 42) {
+                    for (int i = 0; i < 5; i++) editor::redo(app);
+                    check("redo all", w.objects().size() == 2 && approx(w.find(A)->position.x, 2.5f));
+                    check("redo list empty", app.editor.redo.empty());
+                } else if (f == 48) {
+                    editor::undo(app);  // (back to 4 objects)
+                    w.find(A)->name = "Renamed";  // a new edit after an undo drops the redo list
+                } else if (f == 54) {
+                    check("new edit clears redo", app.editor.redo.empty() && editor::undoLabel(app) == "Edit Renamed");
+                    editor::select(app, B, 0);
+                    editor::setHidden(app, true);
+                } else if (f == 60) {
+                    check("hide is undoable", editor::undoLabel(app).rfind("Edit", 0) == 0);
+                    editor::undo(app);
+                    check("undo hide", !w.find(B)->hidden);
+                    printf("EDITOR %s (%d failed)%c", fails ? "FAILED" : "PASSED", fails, 10);
+                    fflush(stdout);
+                }
+            }
             if (app.opt.physPlay > 0 && frameIndex >= physStartFrame + (uint64_t)app.opt.physPlay) {
                 physapp::play(app);
                 app.opt.physPlay = 0;

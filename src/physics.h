@@ -38,6 +38,7 @@ struct GearParams {
     // Placed in mesh with another gear: kept at the right distance and tooth phase while editing (dragging it
     // moves it around that gear). 0 = placed freely.
     uint32_t meshWith = 0;
+    bool operator==(const GearParams&) const = default;
 };
 float gearPitchRadius(const GearParams& g);
 float gearOuterRadius(const GearParams& g);
@@ -72,6 +73,8 @@ struct PhysicsObject {
     glm::vec3 color{0.8f, 0.8f, 0.8f};
     float roughness = 0.45f;
     float metallic = 0.0f;
+    bool hidden = false;  // editor: not drawn and not pickable (still simulated)
+    bool operator==(const PhysicsObject&) const = default;
 };
 
 struct PhysicsSettings {
@@ -116,6 +119,7 @@ struct RobotDesc {
     // control panel does. command: what it is asked to do (forward, sideways m/s; turn rad/s, in the robot's frame).
     std::string policy;
     glm::vec3 command{0.0f};
+    bool hidden = false;  // editor: not drawn and not pickable (still simulated)
 };
 enum class ActuatorKind { Motor, Position, Velocity, Other };
 const char* actuatorKindName(ActuatorKind k);
@@ -194,6 +198,14 @@ public:
     void remove(uint32_t id);
     void clear();
     PhysicsObject* find(uint32_t id);
+    // Adds a copy of an object under a new id (paste / duplicate); returns the id.
+    uint32_t addObject(PhysicsObject o);
+    // Undo / redo: the editable scene (objects and the robots that are saved, in their editor poses) and putting it
+    // back exactly (ids included). Transient robots are left alone.
+    void editorState(std::vector<PhysicsObject>& objects, std::vector<RobotDesc>& robots) const;
+    void restoreEditorState(const std::vector<PhysicsObject>& objects, const std::vector<RobotDesc>& robots);
+    // Editing: derived values (gear sizes, gears kept in mesh) updated now instead of with the next model build.
+    void prepareEdits() { if (dirty_ && !simulating()) prepareGears(); }
     const std::vector<PhysicsObject>& objects() const { return objects_; }
     // Call after changing any object field or the settings. Applied live during the simulation
     // (the current motion is kept); poses edited while simulating apply on Reset.
@@ -254,6 +266,8 @@ public:
     // cannot be simulated; warnings: what was guessed (masses, motors) or dropped.
     uint32_t addRobot(const std::string& path, const glm::vec3& position, std::string* error = nullptr, std::string* warnings = nullptr);
     void removeRobot(uint32_t id);
+    // A robot already loaded once (paste / duplicate): its description under a new id, no file check. Returns the id.
+    uint32_t addRobotCopy(RobotDesc rd);
     RobotDesc* findRobot(uint32_t id);
     const std::vector<RobotDesc>& robots() const { return robots_; }
     const RobotInfo* robotInfo(uint32_t id) const;  // from the current model (null until it is compiled)

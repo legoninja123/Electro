@@ -1,6 +1,7 @@
 #pragma once
 #include "bridge.h"
 #include "camera.h"
+#include "editor.h"
 #include "physics.h"
 #include "renderer.h"
 #include "scene.h"
@@ -61,6 +62,7 @@ struct PhysDrag {
     uint32_t id = 0;
     uint32_t robot = 0;     // dragging a robot (editor: its placement; simulation: one of its parts)
     glm::vec3 planePoint{0.0f}, offset{0.0f};
+    glm::vec3 startPos{0.0f};  // editor: where the dragged item started (the rest of the selection follows)
 };
 
 struct App {
@@ -111,6 +113,7 @@ struct App {
     uint32_t selectedRobot = 0;
     uint64_t physRobotGen = ~0ull;
     PhysDrag physDrag;
+    editor::State editor;   // undo / redo, multi-selection, clipboard, snapping
     tgizmo::State xgizmo;  // move / rotate gizmo (editor)
     train::Training training;  // robot training runs (Training tab)
     hw::Link hardware;          // microcontroller over a serial port -> named channels -> robot joints (Hardware tab)
@@ -141,6 +144,8 @@ struct App {
     // UI
     bool showUi = true;
     bool showProperties = true;
+    bool showOutliner = true;
+    bool resetLayout = false;  // View > Reset layout: dock the panels back where they start
     bool showStats = true;
     bool showGizmo = true;
     bool showHelp = false;

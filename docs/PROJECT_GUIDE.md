@@ -82,14 +82,17 @@ src/
   camera.*            Blender-style orbit camera, axis views, walk mode
   bridge.*            TCP server + message types (protocol 9)
   settings.*          settings registry (--set, ini persistence, presets, performanceSettings())
-  gui.*               ImGui theme, ui:: widgets, properties panel (tabs), toolbar, overlays
+  gui.*               ImGui theme, ui:: widgets, dock layout, Outliner, Properties panel (tabs, pop-out pages),
+                      Training Curves, toolbar, Edit menu, overlays
+  editor.*            undo / redo (automatic scene snapshots), multi-selection, copy / paste, hide, snapping,
+                      group moves
   test_scene.cpp      procedural rock benchmark scene
   physics.h/.cpp      PhysicsWorld: MuJoCo backend (objects, scene colliders, walker, grab, robots, async compile)
   physics_mesh.cpp    primitive render meshes, involute gear geometry, static collision shape builder
   physics_io.cpp      physics scene save/load (%APPDATA%\Electro\physics.txt)
   electro.rc.in       Windows resources (configured into build/): icon GLFW_ICON (window, taskbar, Explorer) + version info
   physics_app.*       glue: physics <-> renderer (instances, meshes), picking, dragging, walker, Play/Stop
-  transform_gizmo.*   move / rotate gizmo for the selected object or robot (editor poses; Q/W/E, Ctrl snaps)
+  transform_gizmo.*   move / rotate gizmo for the selection (editor poses; Q/W/E; snapping: toolbar magnet, Ctrl inverts)
   training.*          Training tab backend: task JSON (nlohmann ordered_json), trainer process, TCP link, live view,
                       policy export / "Drive in scene"
   policy.*            trained policy (.policy file): header + actor MLP (ELU), self-check on load; no MuJoCo
@@ -218,9 +221,13 @@ made from electro.png). Desktop shortcut: `Desktop\Electro.lnk` -> build\Electro
 - **Viewport:** Blender navigation. MMB orbits, Shift+MMB pans, the wheel zooms, numpad gives the axis views,
   Home frames everything, Shift+\` enters walk mode, N toggles properties, Ctrl+Space hides the UI, F12 takes a screenshot.
 - **Editor:** arrow keys / Page Up-Down fly the camera. Left mouse selects and drags physics objects and robots
-  (Ctrl = up/down). Del deletes, Shift+D duplicates.
-  Q / W / E pick the Select / Move / Rotate gizmo (also in the toolbar, with a World / Local axes toggle);
-  Ctrl snaps 0.1 m / 15°, right mouse or Esc cancels a gizmo drag.
+  (Ctrl = up/down, Shift+click adds to / removes from the selection; dragging a selected item moves the whole
+  selection). Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) undo / redo, Ctrl+C / X / V copy / cut / paste, Ctrl+D or Shift+D
+  duplicates, Del deletes, Ctrl+A selects all, Esc selects nothing, H hides, Alt+H shows all, F frames the
+  selection, F2 renames (Outliner). Everything is also in the Edit menu.
+  Q / W / E pick the Select / Move / Rotate gizmo (also in the toolbar, with a World / Local axes toggle and the
+  snapping magnet: right-click it for the grid 0.05-1 m and rotation 5-90° steps). Ctrl while dragging turns
+  snapping on or off; right mouse or Esc cancels a gizmo drag.
 - **Play (P), Pause (P), Stop (Esc):** toolbar buttons in the middle of the menu bar, plus a lightning button for
   Ultra performance mode.
   - **With the walker:** arrows/WASD walk, Shift runs, Space jumps, right mouse looks around.
@@ -463,8 +470,18 @@ Caches that depend on scene changes:
     a picker, Combo, DragFloat/3, InputText) give label-left rows. Use them for new settings.
   - `segmented()` is a pill-shaped selector; `helpMarker()` shows a hover tooltip on the previous item;
     `sectionLabel()` draws a small-caps header.
-  - The properties panel is fixed to the right edge and resizable from its left edge, with an icon rail. Tabs are
-    defined by the enum `Category` and `kCategories[]`, and each tab is a `xxxPage(App&)` function.
+  - **Docking:** `dockHost()` makes a dock space over the window (above the status bar) whose central node is
+    see-through (the 3D view). The first time, or after View > Reset layout, `dockLayout()` docks the Outliner
+    (top) and Properties (below) on the right; after that ImGui keeps the layout in ui.ini. `g_viewMin/Max` is
+    the free viewport area (stats card, navigation gizmo and toasts are placed in it).
+  - **Properties** is a dockable window with an icon rail. Tabs are defined by the enum `Category` and
+    `kCategories[]`, each tab is a `xxxPage(App&)` function, drawn by `drawPage()`. The pop-out button (or
+    View > Pages as panels) opens a page in its own dockable window (`g_popped[]`, title `Name###pageN`);
+    the rail then focuses that window. **Training Curves** shows the live training plots on its own.
+  - **Outliner** (`outlinerWindow`): objects and robots (robots open to their joints; clicking a joint plots
+    it on the Robots page), search, add menu, eye (hide), inline rename (F2 / context menu), click / Ctrl+click /
+    Shift+click range selection, double-click frames, context menu (rename, focus, duplicate, copy, paste,
+    hide, delete). Which panels are open is saved in ui.ini (`[Electro][Panels]`, a settings handler).
 - **Overlays:** physics selection box, grab line and walker crosshair (`physicsOverlay`), the navigation gizmo,
   the stats card and toasts.
 
@@ -593,7 +610,30 @@ Caches that depend on scene changes:
   - Grabbing during the simulation.
   - The walker's keys (blocked only while a text field is being edited).
   - The editor camera's arrow-key flying.
-- `handleKey()`: P (play/pause), Esc (stop or deselect), Del/X (delete), Shift+D (duplicate).
+- `handleKey()`: P (play/pause), Esc (stop or deselect), Del/X (delete), Shift+D (duplicate), the editor's Ctrl
+  shortcuts (undo, redo, copy, cut, paste, duplicate, select all), H / Alt+H (hide / show), F (frame).
+
+### Editor (`editor.*`)
+
+- **Undo / redo** needs no calls from the editing code: `editor::tick()` (start of `physapp::update`) compares
+  the scene with the last recorded state once nothing is being edited (no mouse button held, no active widget,
+  no gizmo or viewport drag) and, if it differs, pushes that state with a label from the difference ("Move
+  Box.003", "Delete 3 items"). Snapshots hold every object and the saved (non-transient) robots, plus the
+  selection; `PhysicsWorld::restoreEditorState()` puts one back exactly (ids included). Up to 200 steps. Not
+  recorded while simulating (edits made then are adopted on Stop). Joint poses streamed from a connected
+  microcontroller are not undo steps. `PhysicsObject` has `operator==`; robots are compared without `command`.
+- **Selection:** `App::selectedBody / selectedRobot` stays the active item (the pages edit it);
+  `editor::State::bodies / robots` hold the whole selection. Code that sets the active item directly selects just
+  that item (`syncSelection` notices). Use `editor::select(app, body, robot, Pick::...)` for multi-selection.
+- **Group moves:** the gizmo and viewport drags move the active item; `beginGroup` / `moveGroup` move the rest
+  by the same offset (rotations turn them around the active item).
+- **Snapping:** `editor.snap`, `snapMove`, `snapRotDeg`. World axes snap the position onto the grid, local axes
+  snap the distance moved; rotations snap the angle.
+- **Clipboard:** copies of the objects / robot descriptions; each paste lands 0.5 m further along X and Y.
+  Pasted / duplicated names are made unique (`Box.007`, `go2 (2)`); `addObject` / `addRobotCopy`.
+- **Hidden** (`PhysicsObject::hidden`, `RobotDesc::hidden`, saved): not drawn, not pickable, still simulated.
+- Test: `--grid 1 --phys-script editor --capture x.bmp --capture-frames 90` prints `EDITOR ... ok` lines and
+  `EDITOR PASSED`.
 - `importRobot()` places a robot where the view centre hits the floor.
 
 ### 7.8 ID ranges (renderer meshes and instances)
@@ -686,8 +726,10 @@ Measured (GTX 1660 Super, 1600×900):
 ### UI: done
 
 Modern theme and widgets, properties tabs: Render, Camera, Light, GI, Shadows, Fog, Effects, Color, Geometry,
-Scene, Performance, **Physics**, **Robots**. Toolbar with Play/Pause/Step/Stop and the Ultra toggle; stats card;
-gizmo; toasts; help window.
+Scene, Performance, **Physics**, **Robots**, **Training**, **Hardware**. Dockable panels (Outliner, Properties,
+pages popped out, Training Curves); undo / redo, multi-selection, copy / paste, hide, snapping (2026-11-29).
+Toolbar with Select/Move/Rotate, axes, snapping, Play/Pause/Step/Stop and the Ultra toggle; stats card; gizmo;
+toasts; help window.
 
 ### Physics: done
 

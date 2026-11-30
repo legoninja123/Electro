@@ -63,6 +63,7 @@ void applyTheme(float scale) {
     s.DisabledAlpha = 0.40f;
     s.WindowMenuButtonPosition = ImGuiDir_None;
     s.DockingSeparatorSize = 1.0f;
+    s.DockingNodeHasCloseButton = false;  // (each tab has its own close button)
 
     auto g = [](float v, float a = 1.0f) { return ImVec4(v, v, v, a); };
     ImVec4* c = s.Colors;
@@ -506,6 +507,9 @@ constexpr uint32_t Play = 0xe3d0, Pause = 0xe39e, Step = 0xe5a6 /*skip-forward*/
                    Arrow = 0xe06c /*arrow-right*/, Import = 0xe20c /*download-simple*/, Connect = 0xeb5a /*plugs-connected*/,
                    Disconnect = 0xeb56 /*plugs*/, Pointer = 0xe1dc /*cursor*/, Move = 0xe0a4 /*arrows-out-cardinal*/,
                    Rotate = 0xe036 /*arrow-clockwise*/, World = 0xe288 /*globe*/, Local = 0xe1da /*cube*/;
+constexpr uint32_t Magnet = 0xe680, Eye = 0xe220, EyeSlash = 0xe224, PopOut = 0xe5de /*arrow-square-out*/,
+                   Outliner = 0xe67c /*tree-structure*/, Undo = 0xe038 /*arrow-counter-clockwise*/,
+                   Search = 0xe30c /*magnifying-glass*/;
 }  // namespace ic
 
 // Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
@@ -913,7 +917,27 @@ void perfPage(App& app) {
 
 // ------------------------------------------------------------------ physics
 // Editor tools in the menu bar: select, move, rotate, and world / local axes. The icons are drawn by hand.
-constexpr int kToolButtons = 4;
+constexpr int kToolButtons = 5;
+void snapMenuItems(App& app) {
+    editor::State& e = app.editor;
+    ImGui::MenuItem("Snap to grid", nullptr, &e.snap);
+    ImGui::Separator();
+    ImGui::TextDisabled("Grid");
+    const float moves[] = {0.05f, 0.1f, 0.25f, 0.5f, 1.0f};
+    for (float m : moves) {
+        char b[32];
+        snprintf(b, sizeof(b), "%g m", m);
+        if (ImGui::MenuItem(b, nullptr, e.snapMove == m)) e.snapMove = m;
+    }
+    ImGui::Separator();
+    ImGui::TextDisabled("Rotation");
+    const float rots[] = {5.0f, 10.0f, 15.0f, 45.0f, 90.0f};
+    for (float r : rots) {
+        char b[32];
+        snprintf(b, sizeof(b), "%g°", r);
+        if (ImGui::MenuItem(b, nullptr, e.snapRotDeg == r)) e.snapRotDeg = r;
+    }
+}
 void toolButtons(App& app) {
     tgizmo::State& st = app.xgizmo;
     float bh = ImGui::GetWindowHeight(), bw = bh * 1.3f;
@@ -921,28 +945,38 @@ void toolButtons(App& app) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     bool editing = !app.physics.simulating();
     dl->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + bw * kToolButtons, p.y + bh - 3), IM_COL32(255, 255, 255, 12), bh);
-    const char* tips[kToolButtons] = {"Select (Q)", "Move (W)   drag an arrow, a square or the centre · Ctrl snaps 0.1 m · RMB / Esc cancels",
-                                      "Rotate (E)   drag a ring · Ctrl snaps 15° · RMB / Esc cancels",
+    char snapTip[200];
+    snprintf(snapTip, sizeof(snapTip), "Snap to grid: %s (%g m, %g°)\nRight-click: grid and rotation steps · Ctrl while dragging inverts it",
+             app.editor.snap ? "on" : "off", app.editor.snapMove, app.editor.snapRotDeg);
+    const char* tips[kToolButtons] = {"Select (Q)", "Move (W)   drag an arrow, a square or the centre · Ctrl toggles snapping · RMB / Esc cancels",
+                                      "Rotate (E)   drag a ring · Ctrl toggles snapping · RMB / Esc cancels",
                                       st.local ? "Axes: Local (the object's own rotation). Click for World"
-                                               : "Axes: World. Click for Local (the object's own rotation)"};
+                                               : "Axes: World. Click for Local (the object's own rotation)",
+                                      snapTip};
     for (int i = 0; i < kToolButtons; i++) {
         ImGui::PushID(100 + i);
         ImVec2 a(p.x + bw * i, p.y);
         ImGui::SetCursorScreenPos(a);
         bool pressed = ImGui::InvisibleButton("##tool", ImVec2(bw, bh));
         bool hov = ImGui::IsItemHovered();
-        bool on = i < 3 ? (int)st.mode == i : st.local;
+        bool on = i < 3 ? (int)st.mode == i : i == 3 ? st.local : app.editor.snap;
         if (on) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), col32(kAccent, 0.28f), bh);
         else if (hov) dl->AddRectFilled(ImVec2(a.x + 2, a.y + 5), ImVec2(a.x + bw - 2, a.y + bh - 5), IM_COL32(255, 255, 255, 18), bh);
         ImU32 c = !editing ? IM_COL32(122, 122, 122, 255) : on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(190, 190, 190, 255);
-        const uint32_t glyphs[kToolButtons] = {ic::Pointer, ic::Move, ic::Rotate, st.local ? ic::Local : ic::World};
+        const uint32_t glyphs[kToolButtons] = {ic::Pointer, ic::Move, ic::Rotate, st.local ? ic::Local : ic::World, ic::Magnet};
         drawIcon(dl, ImVec2(a.x + bw * 0.5f, a.y + bh * 0.5f), glyphs[i], c);
         if (hov) ImGui::SetTooltip("%s", tips[i]);
         if (pressed) {
             if (i < 3) st.mode = (tgizmo::Mode)i;
-            else st.local = !st.local;
+            else if (i == 3) st.local = !st.local;
+            else app.editor.snap = !app.editor.snap;
         }
+        if (i == 4 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) ImGui::OpenPopup("##snapmenu");
         ImGui::PopID();
+    }
+    if (ImGui::BeginPopup("##snapmenu")) {
+        snapMenuItems(app);
+        ImGui::EndPopup();
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x + bw * kToolButtons + 8, ImGui::GetCursorScreenPos().y));
 }
@@ -1170,7 +1204,8 @@ void physicsPage(App& app) {
                                                         ImGui::ColorConvertFloat4ToU32(ImVec4(o.color.r, o.color.g, o.color.b, 1)));
             ImGui::Dummy(ImVec2(r * 2 + 6, 0));
             ImGui::SameLine();
-            if (ImGui::Selectable(label, app.selectedBody == o.id)) app.selectedBody = o.id;
+            if (ImGui::Selectable(label, editor::isSelectedBody(app, o.id)))
+                editor::select(app, o.id, 0, ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift ? editor::Pick::Toggle : editor::Pick::Replace);
         }
         ImGui::EndListBox();
     }
@@ -1178,6 +1213,8 @@ void physicsPage(App& app) {
 
     if (PhysicsObject* o = w.find(app.selectedBody)) {
         sectionLabel("Selected");
+        if (editor::selectionCount(app) > 1)
+            ImGui::TextDisabled("%d items selected. These fields edit the active one (%s).", editor::selectionCount(app), o->name.c_str());
         char name[64];
         snprintf(name, sizeof(name), "%s", o->name.c_str());
         if (ui::InputText("Name", name, sizeof(name))) o->name = name;
@@ -1226,7 +1263,7 @@ void physicsPage(App& app) {
         ui::ColorEdit3("Color", &o->color.x, ImGuiColorEditFlags_NoInputs);
         ui::SliderFloat("Roughness", &o->roughness, 0.02f, 1.0f, "%.2f");
         ui::SliderFloat("Metallic", &o->metallic, 0.0f, 1.0f, "%.2f");
-        if (ImGui::Button("Duplicate  (Shift+D)")) physapp::duplicateSelected(app);
+        if (ImGui::Button("Duplicate  (Ctrl+D)")) physapp::duplicateSelected(app);
         ImGui::SameLine();
         if (ImGui::Button("Delete  (Del)")) physapp::deleteSelected(app);
     }
@@ -1392,7 +1429,8 @@ void robotPage(App& app) {
         char label[160];
         if (ri) snprintf(label, sizeof(label), "%s   %zu joints, %zu motors##rb%u", r.name.c_str(), ri->joints.size(), ri->actuators.size(), r.id);
         else snprintf(label, sizeof(label), "%s   %s##rb%u", r.name.c_str(), w.compiling() || w.error().empty() ? "loading..." : "failed", r.id);
-        if (ImGui::Selectable(label, app.selectedRobot == r.id)) app.selectedRobot = r.id;
+        if (ImGui::Selectable(label, editor::isSelectedRobot(app, r.id)))
+            editor::select(app, 0, r.id, ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift ? editor::Pick::Toggle : editor::Pick::Replace);
     }
     if (!w.compiling() && w.error().find("Robot: ") != std::string::npos) {  // (a robot made the scene's model fail)
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.4f, 1.0f));
@@ -2044,15 +2082,327 @@ void trainingPage(App& app) {
     }
 }
 
+// ------------------------------------------------------------------ outliner
+// Every object and robot in one tree (robots open to their joints): click selects, Ctrl+click adds / removes,
+// Shift+click selects a range, double-click frames it, F2 or the context menu renames, the eye hides it.
+struct OutlinerState {
+    char filter[64] = "";
+    uint32_t renameBody = 0, renameRobot = 0;
+    char renameBuf[128] = "";
+    bool renameFocus = false;
+    uint32_t anchorBody = 0, anchorRobot = 0;  // Shift+click ranges start here
+};
+OutlinerState g_out;
+
+size_t nRobotsShown(const App& app) {
+    size_t n = 0;
+    for (const RobotDesc& r : app.physics.robots()) n += !r.transient;
+    return n;
+}
+
+bool filterMatch(const std::string& name) {
+    if (!g_out.filter[0]) return true;
+    std::string a = name, b = g_out.filter;
+    for (char& c : a) c = (char)tolower((unsigned char)c);
+    for (char& c : b) c = (char)tolower((unsigned char)c);
+    return a.find(b) != std::string::npos;
+}
+
+void beginRename(App& app, uint32_t body, uint32_t robot) {
+    PhysicsWorld& w = app.physics;
+    const std::string* name = nullptr;
+    if (const PhysicsObject* o = body ? w.find(body) : nullptr) name = &o->name;
+    else if (const RobotDesc* r = robot ? w.findRobot(robot) : nullptr) name = &r->name;
+    if (!name) return;
+    g_out.renameBody = body;
+    g_out.renameRobot = body ? 0 : robot;
+    snprintf(g_out.renameBuf, sizeof(g_out.renameBuf), "%s", name->c_str());
+    g_out.renameFocus = true;
+}
+
+// The inline name field of the row being renamed; true while it is shown.
+bool renameField(App& app, uint32_t body, uint32_t robot) {
+    if (!(body ? g_out.renameBody == body : robot && g_out.renameRobot == robot && !g_out.renameBody)) return false;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (g_out.renameFocus) ImGui::SetKeyboardFocusHere();
+    g_out.renameFocus = false;
+    ImGui::InputText("##rename", g_out.renameBuf, sizeof(g_out.renameBuf), ImGuiInputTextFlags_AutoSelectAll);
+    if (ImGui::IsItemDeactivated()) {
+        if (!ImGui::IsKeyPressed(ImGuiKey_Escape) && g_out.renameBuf[0]) {
+            if (PhysicsObject* o = body ? app.physics.find(body) : nullptr) o->name = g_out.renameBuf;
+            else if (RobotDesc* r = robot ? app.physics.findRobot(robot) : nullptr) r->name = g_out.renameBuf;
+        }
+        g_out.renameBody = g_out.renameRobot = 0;
+    }
+    return true;
+}
+
+// Right-click menu of a row (the item joins the selection first).
+void outlinerContext(App& app, uint32_t body, uint32_t robot, bool hidden) {
+    if (!ImGui::BeginPopupContextItem("##ctx")) return;
+    if (!(body ? editor::isSelectedBody(app, body) : editor::isSelectedRobot(app, robot))) editor::select(app, body, robot);
+    bool sim = app.physics.simulating();
+    if (ImGui::MenuItem("Rename", "F2")) beginRename(app, body, robot);
+    if (ImGui::MenuItem("Focus", "F")) editor::focusSelection(app);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, !sim)) editor::duplicateSelection(app);
+    if (ImGui::MenuItem("Copy", "Ctrl+C")) editor::copySelection(app);
+    if (ImGui::MenuItem("Paste", "Ctrl+V", false, !sim && (!app.editor.clipObjects.empty() || !app.editor.clipRobots.empty()))) editor::paste(app);
+    if (ImGui::MenuItem(hidden ? "Show" : "Hide", "H")) editor::setHidden(app, !hidden);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Delete", "Del")) editor::deleteSelection(app);
+    ImGui::EndPopup();
+}
+
+// The eye toggle in the last column (on a selected row: the whole selection).
+void eyeButton(App& app, uint32_t body, uint32_t robot, bool hidden) {
+    float h = ImGui::GetTextLineHeight();
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+    if (iconButton("##eye", hidden ? ic::EyeSlash : ic::Eye, ImVec2(h * 1.3f, h), hidden ? "Show (Alt+H shows all)" : "Hide (H)", true)) {
+        bool sel = body ? editor::isSelectedBody(app, body) : editor::isSelectedRobot(app, robot);
+        if (sel) editor::setHidden(app, !hidden);
+        else if (PhysicsObject* o = body ? app.physics.find(body) : nullptr) o->hidden = !hidden;
+        else if (RobotDesc* r = robot ? app.physics.findRobot(robot) : nullptr) r->hidden = !hidden;
+    }
+    ImGui::PopStyleVar();
+}
+
+void outlinerWindow(App& app) {
+    float scale = ImGui::GetStyle().FontScaleDpi;
+    ImGui::SetNextWindowSize(ImVec2(330 * scale, 300 * scale), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Outliner", &app.showOutliner)) {
+        ImGui::End();
+        return;
+    }
+    PhysicsWorld& w = app.physics;
+    float fh = ImGui::GetFrameHeight();
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fh - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::InputTextWithHint("##filter", "Search", g_out.filter, sizeof(g_out.filter));
+    ImGui::SameLine();
+    if (iconButton("##add", ic::Add, ImVec2(fh, fh), "Add an object or a robot")) ImGui::OpenPopup("##addmenu");
+    if (ImGui::BeginPopup("##addmenu")) {
+        const ShapeType shapes[5] = {ShapeType::Box, ShapeType::Sphere, ShapeType::Capsule, ShapeType::Cylinder, ShapeType::Gear};
+        for (ShapeType sh : shapes)
+            if (ImGui::MenuItem(shapeName(sh))) physapp::addShape(app, sh);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Robot file...")) {
+            std::string path = openRobotFileDialog(app.window);
+            if (!path.empty()) physapp::importRobot(app, path);
+        }
+        ImGui::EndPopup();
+    }
+
+    struct Row { uint32_t body, robot; };
+    std::vector<Row> rows;  // in display order (Shift+click ranges)
+    bool clicked = false;
+    Row hit{0, 0};
+    const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable;
+    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ImVec4(1, 1, 1, 0.018f));
+    if (ImGui::BeginTable("##outliner", 3, tf, ImVec2(0, -ImGui::GetTextLineHeightWithSpacing() - 4))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 5.5f);
+        ImGui::TableSetupColumn("##vis", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize, ImGui::GetFontSize() * 1.4f);
+        ImGui::TableHeadersRow();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImGuiSelectableFlags sf = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap | ImGuiSelectableFlags_AllowDoubleClick;
+        auto dim = [](bool hidden) { if (hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1)); };
+        auto undim = [](bool hidden) { if (hidden) ImGui::PopStyleColor(); };
+
+        // ---- objects
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        char head[64];
+        snprintf(head, sizeof(head), "Objects  (%zu)", w.objects().size());
+        bool objOpen = ImGui::TreeNodeEx("##objs", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAllColumns, "%s", head);
+        if (objOpen) {
+            for (const PhysicsObject& o : w.objects()) {
+                if (!filterMatch(o.name)) continue;
+                rows.push_back({o.id, 0});
+                ImGui::PushID((int)o.id);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                if (!renameField(app, o.id, 0)) {
+                    ImVec2 cp = ImGui::GetCursorScreenPos();
+                    float r = ImGui::GetFontSize() * 0.28f;
+                    ImGui::Indent(r * 2 + 8);
+                    dim(o.hidden);
+                    bool sel = editor::isSelectedBody(app, o.id);
+                    if (ImGui::Selectable(o.name.c_str(), sel, sf)) {
+                        clicked = true;
+                        hit = {o.id, 0};
+                    }
+                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                        editor::select(app, o.id, 0);
+                        editor::focusSelection(app);
+                    }
+                    undim(o.hidden);
+                    ImGui::Unindent(r * 2 + 8);
+                    dl->AddCircleFilled(ImVec2(cp.x + r + 2, cp.y + ImGui::GetTextLineHeight() * 0.5f), r,
+                                        ImGui::ColorConvertFloat4ToU32(ImVec4(o.color.r, o.color.g, o.color.b, o.hidden ? 0.4f : 1.0f)));
+                    outlinerContext(app, o.id, 0, o.hidden);
+                }
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s%s", shapeName(o.shape), o.type == BodyType::Static ? ", static" : o.type == BodyType::Kinematic ? ", kinematic" : "");
+                ImGui::TableNextColumn();
+                eyeButton(app, o.id, 0, o.hidden);
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+
+        // ---- robots (open: their joints)
+        size_t nRobots = 0;
+        for (const RobotDesc& r : w.robots()) nRobots += !r.transient;
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        snprintf(head, sizeof(head), "Robots  (%zu)", nRobots);
+        bool robOpen = ImGui::TreeNodeEx("##robs", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAllColumns, "%s", head);
+        if (robOpen) {
+            for (const RobotDesc& r : w.robots()) {
+                if (r.transient || !filterMatch(r.name)) continue;
+                rows.push_back({0, r.id});
+                ImGui::PushID((int)(0x40000000u + r.id));
+                const RobotInfo* info = w.robotInfo(r.id);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                bool open = false;
+                if (!renameField(app, 0, r.id)) {
+                    bool sel = editor::isSelectedRobot(app, r.id);
+                    ImGuiTreeNodeFlags nf = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAllColumns |
+                                            (sel ? ImGuiTreeNodeFlags_Selected : 0) | (info && !info->joints.empty() ? 0 : ImGuiTreeNodeFlags_Leaf);
+                    dim(r.hidden);
+                    open = ImGui::TreeNodeEx("##robot", nf, "%s %s", icon(ic::Robots).c_str(), r.name.c_str());
+                    undim(r.hidden);
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen()) {
+                        clicked = true;
+                        hit = {0, r.id};
+                    }
+                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                        editor::select(app, 0, r.id);
+                        editor::focusSelection(app);
+                    }
+                    outlinerContext(app, 0, r.id, r.hidden);
+                }
+                ImGui::TableNextColumn();
+                if (info) ImGui::TextDisabled("%zu joints", info->joints.size());
+                else ImGui::TextDisabled("%s", w.compiling() || w.error().empty() ? "loading" : "failed");
+                ImGui::TableNextColumn();
+                eyeButton(app, 0, r.id, r.hidden);
+                if (open) {
+                    if (info)
+                        for (size_t k = 0; k < info->joints.size(); k++) {
+                            const RobotJoint& j = info->joints[k];
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::PushID((int)k);
+                            bool plotted = g_plot.robot == r.id && g_plot.joint == (int)k;
+                            ImGui::TreeNodeEx("##joint", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAllColumns |
+                                                             (plotted ? ImGuiTreeNodeFlags_Selected : 0), "%s", j.name.c_str());
+                            if (ImGui::IsItemClicked()) {  // selects the robot and plots this joint on the Robots page
+                                editor::select(app, 0, r.id);
+                                if (j.type >= 2) {
+                                    g_plot = {};
+                                    g_plot.robot = r.id;
+                                    g_plot.joint = (int)k;
+                                }
+                            }
+                            if (ImGui::IsItemHovered() && j.type >= 2) ImGui::SetTooltip("Click: plot it on the Robots page");
+                            ImGui::PopID();
+                            ImGui::TableNextColumn();
+                            const char* jt[] = {"free", "ball", "slide", "hinge"};
+                            ImGui::TextDisabled("%s", jt[std::clamp(j.type, 0, 3)]);
+                            ImGui::TableNextColumn();
+                        }
+                    ImGui::TreePop();
+                }
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+
+        // ---- the Blender / test scene (read-only here)
+        size_t sceneN = app.scene.staticInstances().size();
+        if (sceneN) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("   Scene meshes  (%zu)", sceneN);
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", app.bridge.connected() ? "Blender" : "static");
+            ImGui::TableNextColumn();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleColor();
+
+    if (clicked) {
+        ImGuiIO& io = ImGui::GetIO();
+        bool inRange = false;
+        if (io.KeyShift && (g_out.anchorBody || g_out.anchorRobot)) {
+            int ia = -1, ib = -1;
+            for (int i = 0; i < (int)rows.size(); i++) {
+                if (rows[i].body == g_out.anchorBody && rows[i].robot == g_out.anchorRobot) ia = i;
+                if (rows[i].body == hit.body && rows[i].robot == hit.robot) ib = i;
+            }
+            if (ia >= 0 && ib >= 0) {
+                inRange = true;
+                if (!io.KeyCtrl) editor::clearSelection(app);
+                for (int i = std::min(ia, ib); i <= std::max(ia, ib); i++)
+                    if (i != ib) editor::select(app, rows[i].body, rows[i].robot, editor::Pick::Add);
+                editor::select(app, hit.body, hit.robot, editor::Pick::Add);
+            }
+        }
+        if (!inRange) {
+            editor::select(app, hit.body, hit.robot, io.KeyCtrl ? editor::Pick::Toggle : editor::Pick::Replace);
+            g_out.anchorBody = hit.body;
+            g_out.anchorRobot = hit.robot;
+        }
+    }
+    // F2 renames the active item; a click on the empty space below the rows clears the selection.
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_F2))
+        beginRename(app, app.selectedBody, app.selectedRobot);
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseClicked(0) && !ImGui::IsAnyItemHovered() &&
+        !ImGui::IsAnyItemActive())
+        editor::clearSelection(app);
+    ImGui::TextDisabled("%zu objects · %zu robots · %d selected", w.objects().size(), nRobotsShown(app), editor::selectionCount(app));
+    ImGui::End();
+}
+
+// Training curves on their own (dock it under the viewport while a run trains).
+bool g_showCurves = false;
+void curvesWindow(App& app) {
+    float scale = ImGui::GetStyle().FontScaleDpi;
+    ImGui::SetNextWindowSize(ImVec2(420 * scale, 520 * scale), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Training Curves", &g_showCurves)) {
+        ImGui::End();
+        return;
+    }
+    train::Training& tr = app.training;
+    const auto& st = tr.stats();
+    if (st.empty()) {
+        ImGui::TextDisabled("No training run yet: start one on the Training page.");
+    } else {
+        const train::Stat& x = st.back();
+        int sec = (int)x.elapsed;
+        ImGui::TextDisabled("Iteration %d · %.2f M steps · %.0f steps/s · %d:%02d", x.it, x.steps / 1e6, x.sps, sec / 60, sec % 60);
+        statPlot("Reward per step", st, [](const train::Stat& v) { return v.reward; }, "%.3f");
+        statPlot("Episode length", st, [](const train::Stat& v) { return v.eplen; }, "%.1f s");
+        statPlot("Speed error", st, [](const train::Stat& v) { return v.speedErr; }, "%.2f m/s");
+        statPlot("Falls", st, [](const train::Stat& v) { return v.falls * 100.0f; }, "%.0f %%");
+    }
+    ImGui::End();
+}
+
 // Selection box, grab line and crosshair drawn over the viewport.
 void physicsOverlay(App& app) {
     PhysicsWorld& w = app.physics;
     tgizmo::draw(app);
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    if (const PhysicsObject* o = w.find(app.selectedBody)) {
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();  // (under the panels)
+    for (uint32_t sid : app.editor.bodies) {
+        const PhysicsObject* o = w.find(sid);
         glm::vec3 p;
         glm::quat q;
-        if (w.pose(o->id, p, q)) {
+        if (o && !o->hidden && w.pose(o->id, p, q)) {
             glm::vec3 h = o->size;
             if (o->shape == ShapeType::Sphere) h = glm::vec3(o->size.x);
             else if (o->shape == ShapeType::Capsule) h = glm::vec3(o->size.x, o->size.x, o->size.z + o->size.x);
@@ -2064,7 +2414,7 @@ void physicsOverlay(App& app) {
                 glm::vec3 c((i & 1) ? h.x : -h.x, (i & 2) ? h.y : -h.y, (i & 4) ? h.z : -h.z);
                 ok[i] = physapp::project(app, p + q * c, s[i]);
             }
-            ImU32 col = IM_COL32(255, 160, 40, 230);
+            ImU32 col = sid == app.selectedBody ? IM_COL32(255, 160, 40, 230) : IM_COL32(230, 120, 30, 150);  // active / others
             for (int i = 0; i < 8; i++)
                 for (int b = 1; b < 8; b <<= 1)
                     if (!(i & b) && ok[i] && ok[i | b]) dl->AddLine(ImVec2(s[i].x, s[i].y), ImVec2(s[i | b].x, s[i | b].y), col, 1.5f);
@@ -2086,50 +2436,59 @@ void physicsOverlay(App& app) {
     }
 }
 
-float g_panelWidth = 0.0f;
+bool g_popped[CAT_COUNT] = {};  // pages open in their own panel
+std::string pageTitle(int cat) { return std::string(kCategories[cat].name) + "###page" + std::to_string(cat); }
 
-void propertiesPanel(App& app) {
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    float scale = ImGui::GetStyle().FontScaleDpi;
-    if (g_panelWidth <= 0.0f) g_panelWidth = 410.0f * scale;
-    float statusH = ImGui::GetFrameHeight();
-    float margin = 8.0f * scale;
-    float height = vp->WorkSize.y - statusH - margin * 2;
-    // Docked to the right edge, full height; only its width can be changed (drag the left edge).
-    g_panelWidth = std::clamp(g_panelWidth, 320.0f * scale, vp->WorkSize.x * 0.6f);
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - g_panelWidth - margin, vp->WorkPos.y + margin), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(g_panelWidth, height), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::Begin("Properties", nullptr,
-                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoResize);
-    ImGui::PopStyleVar();
-    ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-    ImDrawList* wdl = ImGui::GetWindowDrawList();
-
-    // ---- resize handle on the left edge
-    {
-        ImGui::SetCursorScreenPos(ImVec2(wp.x - 3, wp.y + 12));
-        ImGui::InvisibleButton("##resize", ImVec2(6, ws.y - 24));
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        if (ImGui::IsItemActive()) g_panelWidth -= ImGui::GetIO().MouseDelta.x;
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive())
-            wdl->AddLine(ImVec2(wp.x + 1, wp.y + 14), ImVec2(wp.x + 1, wp.y + ws.y - 14), col32(kAccent, 0.8f), 2.0f);
-        ImGui::SetCursorScreenPos(wp);
+void drawPage(App& app, int cat) {
+    switch (cat) {
+        case CAT_RENDER: renderPage(app); break;
+        case CAT_CAMERA: cameraPage(app); break;
+        case CAT_LIGHT: lightPage(app); break;
+        case CAT_GI: giPage(app); break;
+        case CAT_SHADOWS: shadowsPage(app); break;
+        case CAT_FOG: fogPage(app); break;
+        case CAT_EFFECTS: effectsPage(app); break;
+        case CAT_COLOR: colorPage(app); break;
+        case CAT_GEOMETRY: geometryPage(app); break;
+        case CAT_SCENE: scenePage(app); break;
+        case CAT_PERF: perfPage(app); break;
+        case CAT_PHYSICS: physicsPage(app); break;
+        case CAT_ROBOT: robotPage(app); break;
+        case CAT_TRAIN: trainingPage(app); break;
+        case CAT_HW: hardwarePage(app); break;
+        default: break;
     }
+    endCard();  // (the page's last card)
+    ImGui::Dummy(ImVec2(0, 12));
+}
+
+// The settings panel: an icon rail of pages on the left, the current page on the right. A dockable window
+// (drag its tab anywhere); any page can also be popped out into a panel of its own.
+void propertiesPanel(App& app) {
+    float scale = ImGui::GetStyle().FontScaleDpi;
+    ImGui::SetNextWindowSize(ImVec2(420 * scale, 640 * scale), ImGuiCond_FirstUseEver);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    bool open = ImGui::Begin("Properties", &app.showProperties, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse);
+    ImGui::PopStyleVar();
+    if (!open) {
+        ImGui::End();
+        return;
+    }
+    if (g_popped[g_category])  // (the current page went to its own panel: show another one here)
+        for (int i = 0; i < CAT_COUNT; i++)
+            if (!g_popped[i]) { g_category = i; break; }
+    ImVec2 wp = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
 
     // ---- vertical icon rail
     float tabW = ImGui::GetFontSize() * 2.9f;
-    float rounding = ImGui::GetStyle().WindowRounding;
-    wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + ws.y), ImGui::GetColorU32(ImVec4(0.060f, 0.060f, 0.060f, 1.0f)), rounding,
-                       ImDrawFlags_RoundCornersLeft);
+    ImDrawList* wdl = ImGui::GetWindowDrawList();
+    wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + avail.y), ImGui::GetColorU32(ImVec4(0.060f, 0.060f, 0.060f, 1.0f)));
     ImGui::BeginChild("##tabs", ImVec2(tabW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
     ImGui::Dummy(ImVec2(0, 8));
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float bs = tabW - 14;
     for (int i = 0; i < CAT_COUNT; i++) {
-        bool active = g_category == i;
+        bool active = g_category == i && !g_popped[i];
         if (i == CAT_PHYSICS || i == CAT_SCENE) {  // group separators
             ImVec2 sp = ImGui::GetCursorScreenPos();
             dl->AddLine(ImVec2(sp.x + 14, sp.y + 2), ImVec2(sp.x + tabW - 14, sp.y + 2), IM_COL32(255, 255, 255, 18));
@@ -2138,7 +2497,10 @@ void propertiesPanel(App& app) {
         ImGui::SetCursorPosX(7);
         ImGui::PushID(i);
         ImVec2 p = ImGui::GetCursorScreenPos();
-        if (ImGui::InvisibleButton("##cat", ImVec2(bs, bs))) g_category = i;
+        if (ImGui::InvisibleButton("##cat", ImVec2(bs, bs))) {
+            if (g_popped[i]) ImGui::SetWindowFocus(pageTitle(i).c_str());  // (open in its own panel: bring it forward)
+            else g_category = i;
+        }
         bool hov = ImGui::IsItemHovered();
         if (active) {
             dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), col32(kAccent, 0.22f), 9.0f);
@@ -2148,9 +2510,10 @@ void propertiesPanel(App& app) {
         }
         ImVec4 tc = active ? ImVec4(0.95f, 0.95f, 0.95f, 1.0f) : hov ? ImVec4(0.93f, 0.93f, 0.93f, 1) : ImVec4(0.58f, 0.58f, 0.58f, 1);
         drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), kCategories[i].icon, col32(tc), ImGui::GetFontSize() * 1.15f);
+        if (g_popped[i]) dl->AddCircleFilled(ImVec2(p.x + bs - 5, p.y + 5), 2.5f, col32(kAccent));  // (has its own panel)
         if (hov) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 5));
-            ImGui::SetTooltip("%s", kCategories[i].name);
+            ImGui::SetTooltip("%s%s", kCategories[i].name, g_popped[i] ? "  (in its own panel)" : "");
             ImGui::PopStyleVar();
         }
         ImGui::PopID();
@@ -2171,47 +2534,114 @@ void propertiesPanel(App& app) {
         ImGui::SameLine(0, 10);
         ImGui::TextUnformatted(kCategories[g_category].name);
         ImGui::PopFont();
-        // close button on the right
         float bsz = ImGui::GetFrameHeight();
         ImGui::SameLine(ImGui::GetContentRegionMax().x - bsz + 4);
-        if (iconButton("##close", ic::Close, ImVec2(bsz, bsz), "Hide panel (N)", true)) app.showProperties = false;
+        if (iconButton("##popout", ic::PopOut, ImVec2(bsz, bsz), "Open this page in its own panel (dock it anywhere)", true))
+            g_popped[g_category] = true;
     }
-    switch (g_category) {
-        case CAT_RENDER: renderPage(app); break;
-        case CAT_CAMERA: cameraPage(app); break;
-        case CAT_LIGHT: lightPage(app); break;
-        case CAT_GI: giPage(app); break;
-        case CAT_SHADOWS: shadowsPage(app); break;
-        case CAT_FOG: fogPage(app); break;
-        case CAT_EFFECTS: effectsPage(app); break;
-        case CAT_COLOR: colorPage(app); break;
-        case CAT_GEOMETRY: geometryPage(app); break;
-        case CAT_SCENE: scenePage(app); break;
-        case CAT_PERF: perfPage(app); break;
-        case CAT_PHYSICS: physicsPage(app); break;
-        case CAT_ROBOT: robotPage(app); break;
-        case CAT_TRAIN: trainingPage(app); break;
-        case CAT_HW: hardwarePage(app); break;
-        default: break;
-    }
-    endCard();  // (the page's last card)
-    ImGui::Dummy(ImVec2(0, 12));
+    drawPage(app, g_category);
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::End();
 }
 
+// Pages popped out of the Properties panel.
+void pageWindows(App& app) {
+    float scale = ImGui::GetStyle().FontScaleDpi;
+    for (int i = 0; i < CAT_COUNT; i++) {
+        if (!g_popped[i]) continue;
+        ImGui::SetNextWindowSize(ImVec2(400 * scale, 560 * scale), ImGuiCond_FirstUseEver);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
+        bool open = ImGui::Begin(pageTitle(i).c_str(), &g_popped[i]);
+        ImGui::PopStyleVar();
+        if (open) drawPage(app, i);
+        ImGui::End();
+    }
+}
+
+// ---- docking: the panels dock around the viewport (its middle stays see-through); the first time (or after
+// View > Reset layout) the Outliner and Properties are docked on the right, UE5-style.
+ImVec2 g_viewMin(0, 0), g_viewMax(0, 0);  // the free viewport area (the dock's central node)
+
+void dockLayout(App& app, ImGuiID id, ImVec2 pos, ImVec2 size) {
+    ImGui::DockBuilderRemoveNode(id);
+    ImGui::DockBuilderAddNode(id, ImGuiDockNodeFlags_DockSpace | ImGuiDockNodeFlags_PassthruCentralNode);
+    ImGui::DockBuilderSetNodePos(id, pos);
+    ImGui::DockBuilderSetNodeSize(id, size);
+    ImGuiID main = id, rightTop = 0;
+    float frac = std::clamp(430.0f * ImGui::GetStyle().FontScaleDpi / std::max(size.x, 1.0f), 0.18f, 0.45f);
+    ImGuiID right = ImGui::DockBuilderSplitNode(main, ImGuiDir_Right, frac, nullptr, &main);
+    ImGuiID rightBottom = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.68f, nullptr, &rightTop);
+    ImGui::DockBuilderDockWindow("Outliner", rightTop);
+    ImGui::DockBuilderDockWindow("Properties", rightBottom);
+    for (int i = 0; i < CAT_COUNT; i++) ImGui::DockBuilderDockWindow(pageTitle(i).c_str(), rightBottom);
+    ImGui::DockBuilderDockWindow("Training Curves", rightBottom);
+    ImGui::DockBuilderFinish(id);
+    (void)app;
+}
+
+void dockHost(App& app) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImVec2 size(vp->WorkSize.x, vp->WorkSize.y - ImGui::GetFrameHeight());  // (above the status bar)
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(size);
+    ImGui::SetNextWindowViewport(vp->ID);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::Begin("##dockhost", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar(3);
+    ImGuiID id = ImGui::GetID("ElectroDock");
+    if (app.resetLayout || !ImGui::DockBuilderGetNode(id)) {
+        if (app.resetLayout) app.showOutliner = app.showProperties = true;
+        dockLayout(app, id, vp->WorkPos, size);
+        app.resetLayout = false;
+    }
+    ImGui::DockSpace(id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
+    ImGui::End();
+    g_viewMin = vp->WorkPos;
+    g_viewMax = ImVec2(vp->WorkPos.x + size.x, vp->WorkPos.y + size.y);
+    if (ImGuiDockNode* c = ImGui::DockBuilderGetCentralNode(id)) {
+        g_viewMin = c->Pos;
+        g_viewMax = ImVec2(c->Pos.x + c->Size.x, c->Pos.y + c->Size.y);
+    }
+}
+
+// Which panels are open, saved in ui.ini with the window layout.
+void* panelsReadOpen(ImGuiContext*, ImGuiSettingsHandler*, const char*) { return (void*)1; }
+void panelsReadLine(ImGuiContext*, ImGuiSettingsHandler* h, void*, const char* line) {
+    App& app = *(App*)h->UserData;
+    int i = 0, v = 0;
+    if (sscanf(line, "Outliner=%d", &v) == 1) app.showOutliner = v != 0;
+    else if (sscanf(line, "Properties=%d", &v) == 1) app.showProperties = v != 0;
+    else if (sscanf(line, "Curves=%d", &v) == 1) g_showCurves = v != 0;
+    else if (sscanf(line, "Page=%d", &v) == 1) g_category = std::clamp(v, 0, (int)CAT_COUNT - 1);
+    else if (sscanf(line, "Popped%d=%d", &i, &v) == 2 && i >= 0 && i < CAT_COUNT) g_popped[i] = v != 0;
+}
+void panelsWriteAll(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* buf) {
+    App& app = *(App*)h->UserData;
+    buf->appendf("[Electro][Panels]\nOutliner=%d\nProperties=%d\nCurves=%d\nPage=%d\n", (int)app.showOutliner,
+                 (int)app.showProperties, (int)g_showCurves, g_category);
+    for (int i = 0; i < CAT_COUNT; i++)
+        if (g_popped[i]) buf->appendf("Popped%d=1\n", i);
+    buf->append("\n");
+}
+
 void toasts(App& app) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     float now = (float)ImGui::GetTime();
-    float y = vp->WorkPos.y + vp->WorkSize.y - ImGui::GetFrameHeight() * 2.2f;
+    float y = g_viewMax.y > g_viewMin.y ? g_viewMax.y - ImGui::GetFrameHeight() * 1.2f : vp->WorkPos.y + vp->WorkSize.y - ImGui::GetFrameHeight() * 2.2f;
+    float cx = g_viewMax.x > g_viewMin.x ? (g_viewMin.x + g_viewMax.x) * 0.5f : vp->WorkPos.x + vp->WorkSize.x * 0.5f;
     for (int i = (int)app.toasts.size() - 1; i >= 0; i--) {
         float age = now - app.toasts[i].second;
         if (age > 3.0f) continue;
         float alpha = std::clamp(std::min(age * 6.0f, (3.0f - age) * 2.0f), 0.0f, 1.0f);
         ImVec2 ts = ImGui::CalcTextSize(app.toasts[i].first.c_str());
         ImVec2 pad(14, 8);
-        ImVec2 p1(vp->WorkPos.x + vp->WorkSize.x * 0.5f - ts.x * 0.5f - pad.x, y - ts.y - pad.y * 2);
+        ImVec2 p1(cx - ts.x * 0.5f - pad.x, y - ts.y - pad.y * 2);
         ImVec2 p2(p1.x + ts.x + pad.x * 2, y);
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         dl->AddRectFilled(p1, p2, IM_COL32(25, 28, 36, (int)(235 * alpha)), 8.0f);
@@ -2271,10 +2701,16 @@ void helpWindow(App& app) {
         row("Numpad + / -", "Zoom");
         row("Shift + `", "Walk mode (WASD, Q/E, Shift fast, wheel speed)");
         row("Arrow keys / Page Up, Down", "Fly the camera (Shift faster)");
-        row("Left mouse", "Select / move physics objects (Ctrl: up / down)");
-        row("Q / W / E", "Select / Move / Rotate gizmo (Ctrl: snap 0.1 m / 15°, RMB or Esc: cancel)");
+        row("Left mouse", "Select / move physics objects (Ctrl: up / down, Shift: add to the selection)");
+        row("Q / W / E", "Select / Move / Rotate gizmo (Ctrl: snapping on / off, RMB or Esc: cancel)");
         row("P / Esc", "Play-pause physics / stop and reset");
-        row("Del, Shift+D", "Delete / duplicate the selected object");
+        row("Ctrl+Z / Ctrl+Y", "Undo / redo (also Ctrl+Shift+Z)");
+        row("Ctrl+C / X / V / D", "Copy / cut / paste / duplicate the selection");
+        row("Ctrl+A / Esc", "Select all / nothing");
+        row("Del", "Delete the selection");
+        row("H / Alt+H", "Hide the selection / show everything");
+        row("F", "Frame the selection");
+        row("F2", "Rename (in the Outliner)");
         row("During Play", "Arrows/WASD walk, Space jump, RMB look, LMB grab, wheel push/pull");
         row("N", "Toggle properties");
         row("Ctrl + Space", "Hide / show the whole UI");
@@ -2296,6 +2732,16 @@ void init(App& app) {
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     static std::string uiIni = userFile("ui.ini");  // (window layout; automated captures keep none)
     io.IniFilename = app.opt.capture.empty() ? uiIni.c_str() : nullptr;
+    {
+        ImGuiSettingsHandler h;
+        h.TypeName = "Electro";
+        h.TypeHash = ImHashStr("Electro");
+        h.ReadOpenFn = panelsReadOpen;
+        h.ReadLineFn = panelsReadLine;
+        h.WriteAllFn = panelsWriteAll;
+        h.UserData = &app;
+        ImGui::AddSettingsHandler(&h);
+    }
 
     float xs = 1.0f, ys = 1.0f;
     glfwGetWindowContentScale(app.window, &xs, &ys);
@@ -2381,6 +2827,43 @@ void build(App& app) {
                 if (ImGui::MenuItem("Quit", "Ctrl+Q")) glfwSetWindowShouldClose(app.window, 1);
                 ImGui::EndMenu();
             }
+            if (ImGui::BeginMenu("Edit")) {
+                bool sim = app.physics.simulating();
+                std::string u = editor::undoLabel(app), r = editor::redoLabel(app);
+                if (ImGui::MenuItem(u.empty() ? "Undo" : ("Undo  " + u).c_str(), "Ctrl+Z", false, !u.empty() && !sim)) editor::undo(app);
+                if (ImGui::MenuItem(r.empty() ? "Redo" : ("Redo  " + r).c_str(), "Ctrl+Y", false, !r.empty() && !sim)) editor::redo(app);
+                ImGui::Separator();
+                bool any = editor::selectionCount(app) > 0;
+                bool clip = !app.editor.clipObjects.empty() || !app.editor.clipRobots.empty();
+                if (ImGui::MenuItem("Cut", "Ctrl+X", false, any && !sim)) {
+                    editor::copySelection(app);
+                    editor::deleteSelection(app);
+                }
+                if (ImGui::MenuItem("Copy", "Ctrl+C", false, any)) editor::copySelection(app);
+                if (ImGui::MenuItem("Paste", "Ctrl+V", false, clip && !sim)) editor::paste(app);
+                if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, any && !sim)) editor::duplicateSelection(app);
+                if (ImGui::MenuItem("Delete", "Del", false, any)) editor::deleteSelection(app);
+                ImGui::Separator();
+                if (ImGui::MenuItem("Select all", "Ctrl+A", false, !sim)) editor::selectAll(app);
+                if (ImGui::MenuItem("Select none", "Esc", false, any)) editor::clearSelection(app);
+                if (ImGui::MenuItem("Frame selection", "F", false, any)) editor::focusSelection(app);
+                if (ImGui::MenuItem("Hide selection", "H", false, any)) {
+                    editor::setHidden(app, true);
+                    editor::clearSelection(app);
+                }
+                if (ImGui::MenuItem("Show all", "Alt+H")) {
+                    for (const PhysicsObject& o : app.physics.objects())
+                        if (PhysicsObject* p = app.physics.find(o.id)) p->hidden = false;
+                    for (const RobotDesc& rr : app.physics.robots())
+                        if (RobotDesc* p = app.physics.findRobot(rr.id)) p->hidden = false;
+                }
+                ImGui::Separator();
+                if (ImGui::BeginMenu("Snapping")) {
+                    snapMenuItems(app);
+                    ImGui::EndMenu();
+                }
+                ImGui::EndMenu();
+            }
             if (ImGui::BeginMenu("Quality")) {
                 const char* names[] = {"Low", "Medium", "High", "Epic"};
                 for (int q = 0; q < 4; q++)
@@ -2388,7 +2871,15 @@ void build(App& app) {
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("View")) {
+                ImGui::MenuItem("Outliner", nullptr, &app.showOutliner);
                 ImGui::MenuItem("Properties", "N", &app.showProperties);
+                ImGui::MenuItem("Training Curves", nullptr, &g_showCurves);
+                if (ImGui::BeginMenu("Pages as panels")) {
+                    for (int i = 0; i < CAT_COUNT; i++) ImGui::MenuItem(kCategories[i].name, nullptr, &g_popped[i]);
+                    ImGui::EndMenu();
+                }
+                if (ImGui::MenuItem("Reset layout")) app.resetLayout = true;
+                ImGui::Separator();
                 ImGui::MenuItem("Statistics", nullptr, &app.showStats);
                 ImGui::MenuItem("Navigation Gizmo", nullptr, &app.showGizmo);
                 ImGui::Separator();
@@ -2439,7 +2930,7 @@ void build(App& app) {
         }
 
         ImGuiViewport* vp = ImGui::GetMainViewport();
-        ImGui::DockSpaceOverViewport(0, vp, ImGuiDockNodeFlags_PassthruCentralNode);
+        dockHost(app);
 
         // ---- status bar
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + vp->WorkSize.y - ImGui::GetFrameHeight()));
@@ -2457,24 +2948,22 @@ void build(App& app) {
         else if (app.camera.walking())
             ImGui::TextColored(kAccent, "WALK   WASD move · Q/E down/up · Shift fast · Wheel speed · LMB/Enter confirm · RMB/Esc cancel");
         else
-            ImGui::TextDisabled("MMB orbit · Shift+MMB pan · Wheel zoom · Arrows fly · LMB select/move · Q select · W move · E rotate (Ctrl snap) · P play · N properties");
+            ImGui::TextDisabled("MMB orbit · Shift+MMB pan · Wheel zoom · LMB select/move (Shift add) · W move · E rotate · Ctrl+Z undo · Ctrl+C/V copy/paste · F frame · H hide · P play");
         ImGui::End();
         ImGui::PopStyleVar(2);
 
         physicsOverlay(app);
+        if (app.showOutliner) outlinerWindow(app);
         if (app.showProperties) propertiesPanel(app);
+        pageWindows(app);
+        if (g_showCurves) curvesWindow(app);
         if (app.showHelp) helpWindow(app);
         toasts(app);
         float menuH = ImGui::GetFrameHeight();
-        if (app.showStats) statsOverlay(app, ImVec2(vp->WorkPos.x + 12, vp->WorkPos.y + 12));
-        if (app.showGizmo) {
+        if (app.showStats) statsOverlay(app, ImVec2(g_viewMin.x + 12, g_viewMin.y + 12));
+        if (app.showGizmo) {  // (top right of the free viewport area)
             float radius = 46.0f * ImGui::GetStyle().FontScaleDpi;
-            float rightEdge = vp->WorkPos.x + vp->WorkSize.x;
-            if (app.showProperties) {
-                ImGuiWindow* props = ImGui::FindWindowByName("Properties");
-                if (props && !props->Hidden && props->Pos.x > vp->WorkPos.x + vp->WorkSize.x * 0.5f) rightEdge = props->Pos.x;
-            }
-            drawGizmo(app, ImVec2(rightEdge - radius - 22, vp->WorkPos.y + radius + 22), radius);
+            drawGizmo(app, ImVec2(g_viewMax.x - radius - 22, g_viewMin.y + radius + 22), radius);
         }
         (void)menuH;
     }

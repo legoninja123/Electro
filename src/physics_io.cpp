@@ -23,6 +23,8 @@ bool PhysicsWorld::save(const std::string& path) const {
         for (auto& [k, v] : r.ctrl) fprintf(f, "rctrl %.9g %s\n", v, k.c_str());
         for (auto& [k, v] : r.gains) fprintf(f, "rgain %.9g %.9g %s\n", v.x, v.y, k.c_str());
         if (!r.policy.empty()) fprintf(f, "rpolicy %s\n", r.policy.c_str());
+        fprintf(f, "rname %s\n", r.name.c_str());
+        if (r.hidden) fprintf(f, "rhidden\n");
     }
     for (const PhysicsObject& o : objects_) {
         glm::quat q = glm::normalize(o.rotation);
@@ -30,6 +32,7 @@ bool PhysicsWorld::save(const std::string& path) const {
                 (unsigned)o.shape, (unsigned)o.type, o.size.x, o.size.y, o.size.z, o.position.x, o.position.y, o.position.z, q.w,
                 q.x, q.y, q.z, o.initialVelocity.x, o.initialVelocity.y, o.initialVelocity.z, o.mass, o.friction, o.bounciness,
                 o.damping, (int)o.collide, o.color.r, o.color.g, o.color.b, o.roughness, o.metallic, o.name.c_str());
+        if (o.hidden) fprintf(f, "ohidden\n");
         if (o.shape == ShapeType::Gear) {
             // (ids are renumbered on load: the partner is saved as its position in the list, 1-based)
             unsigned partner = 0;
@@ -72,6 +75,12 @@ bool PhysicsWorld::load(const std::string& path) {
             ls >> r.position.x >> r.position.y >> r.position.z >> r.yaw;
             std::getline(ls >> std::ws, r.path);
             if (!r.path.empty()) robs.push_back(r);
+        } else if (tag == "rname" && !robs.empty()) {
+            std::getline(ls >> std::ws, robs.back().name);
+        } else if (tag == "rhidden" && !robs.empty()) {
+            robs.back().hidden = true;
+        } else if (tag == "ohidden" && !objs.empty()) {
+            objs.back().hidden = true;
         } else if (tag == "rpolicy" && !robs.empty()) {
             std::getline(ls >> std::ws, robs.back().policy);
         } else if ((tag == "rpose" || tag == "rctrl" || tag == "rgain") && !robs.empty()) {
@@ -134,6 +143,8 @@ bool PhysicsWorld::load(const std::string& path) {
             d->ctrl = r.ctrl;
             d->gains = r.gains;
             d->policy = r.policy;
+            d->hidden = r.hidden;
+            if (!r.name.empty()) d->name = r.name;
         }
     }
     dirty_ = true;

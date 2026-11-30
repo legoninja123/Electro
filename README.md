@@ -35,7 +35,7 @@ while staying fast on mid-range GPUs like the GTX 1660 Super.
 | Post | Stable TAA (closest-depth dilation, Catmull-Rom history, adaptive variance clipping), physically based bloom (Karis-weighted 13-tap down / tent up) with tint and lens dirt, histogram auto exposure (eye adaptation), depth of field (half-res bokeh gather, Blender camera DOF sync or auto focus), camera motion blur, halo-free sharpening, dither |
 | Color | AgX (+ Blender looks), Filmic, Standard, Khronos PBR Neutral; synced from Blender's color management; white balance, contrast, saturation, lift/gamma/gain, vignette, chromatic aberration, film grain |
 | Viewport | Blender navigation (MMB orbit, Shift pan, Ctrl/wheel zoom, numpad views, auto perspective, smooth view, walk mode), clickable axis gizmo |
-| UI | Dear ImGui dark theme, Blender-style properties editor with icon tabs (Render, Camera, Light, GI, Shadows, Fog, Effects, Color, Geometry, Scene, Performance), Low/Medium/High/Epic presets, settings saved to `blender_rt_settings.ini`, PNG screenshots, toasts, frame-time graph, per-pass GPU timings, debug views |
+| UI | UE5-style dark editor: dockable panels (Outliner, Properties with icon tabs, any page popped out into its own panel, Training Curves), undo / redo, multi-selection, copy / paste, hide, grid snapping; Low/Medium/High/Epic presets, settings saved in `%APPDATA%\Electro`, PNG screenshots, toasts, frame-time graph, per-pass GPU timings, debug views |
 | Blender bridge | Live meshes/modifiers/instances/materials/sun/world/exposure + viewport camera incl. pivot and orthographic views |
 
 Roadmap: cluster hierarchy (BVH) traversal,
@@ -88,6 +88,11 @@ Options: `--validation`, `--uncapped`, `--vsync`, `--maximized`, `--no-ui`, `--n
 | Home, Numpad . | Frame all |
 | Shift + ` | Walk mode (WASD, Q/E, Shift, wheel = speed; LMB confirm, RMB/Esc cancel) |
 | N | Properties panel |
+| Ctrl + Z / Ctrl + Y | Undo / redo (edits, moves, imports, deletions) |
+| Ctrl + C / X / V, Ctrl + D | Copy / cut / paste, duplicate |
+| Shift + click, Ctrl + A, Esc | Add to the selection, select all, select nothing |
+| H / Alt + H, F | Hide the selection / show all, frame the selection |
+| Q / W / E | Select / Move / Rotate gizmo (toolbar magnet = grid snapping, Ctrl inverts) |
 | Ctrl + Space | Hide/show UI |
 | F11 | Fullscreen |
 | F12 / Shift + F12 | Screenshot to `screenshots/` (PNG) / including the UI |

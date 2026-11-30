@@ -435,6 +435,46 @@ uint32_t PhysicsWorld::duplicate(uint32_t id) {
     return o.id;
 }
 
+uint32_t PhysicsWorld::addObject(PhysicsObject o) {
+    o.id = nextId_++;
+    o.gear.meshWith = 0;
+    for (const PhysicsObject& x : objects_)  // a copy whose name is taken: "Box.007" style, numbered by its id
+        if (x.name == o.name) {
+            std::string base = o.name;
+            size_t dot = base.find_last_of('.');
+            if (dot != std::string::npos && dot + 1 < base.size() && base.find_first_not_of("0123456789", dot + 1) == std::string::npos)
+                base.resize(dot);
+            o.name = fmt("%s.%03u", base.c_str(), o.id);
+            break;
+        }
+    objects_.push_back(o);
+    indexDirty_ = true;
+    dirty_ = true;
+    return o.id;
+}
+
+void PhysicsWorld::editorState(std::vector<PhysicsObject>& objects, std::vector<RobotDesc>& robots) const {
+    objects = objects_;
+    robots.clear();
+    for (const RobotDesc& r : robots_)
+        if (!r.transient) robots.push_back(r);
+}
+
+void PhysicsWorld::restoreEditorState(const std::vector<PhysicsObject>& objects, const std::vector<RobotDesc>& robots) {
+    endGrab();
+    objects_ = objects;
+    for (const PhysicsObject& o : objects_) nextId_ = std::max(nextId_, o.id + 1);
+    std::vector<RobotDesc> keep;
+    for (const RobotDesc& r : robots_)
+        if (r.transient) keep.push_back(r);
+    robots_ = robots;
+    robots_.insert(robots_.end(), keep.begin(), keep.end());
+    for (const RobotDesc& r : robots_) nextRobotId_ = std::max(nextRobotId_, r.id + 1);
+    indexDirty_ = true;
+    dirty_ = true;
+    if (!simulating()) prepareGears();
+}
+
 void PhysicsWorld::remove(uint32_t id) {
     if (grabId_ == id) endGrab();
     objects_.erase(std::remove_if(objects_.begin(), objects_.end(), [&](auto& o) { return o.id == id; }), objects_.end());
@@ -1776,6 +1816,23 @@ void PhysicsWorld::removeRobot(uint32_t id) {
     if (grabId_ == kGrabRobot) endGrab();
     robots_.erase(std::remove_if(robots_.begin(), robots_.end(), [&](const RobotDesc& r) { return r.id == id; }), robots_.end());
     dirty_ = true;
+}
+
+uint32_t PhysicsWorld::addRobotCopy(RobotDesc rd) {
+    rd.id = nextRobotId_++;
+    rd.transient = false;
+    rd.command = glm::vec3(0.0f);
+    for (int n = 2;; n++) {  // "go2", "go2 (2)", "go2 (3)"...
+        bool taken = false;
+        for (const RobotDesc& x : robots_) taken |= x.name == rd.name;
+        if (!taken) break;
+        size_t p = rd.name.rfind(" (");
+        if (p != std::string::npos && rd.name.back() == ')') rd.name.resize(p);
+        rd.name += " (" + std::to_string(n) + ")";
+    }
+    robots_.push_back(rd);
+    dirty_ = true;
+    return rd.id;
 }
 
 RobotDesc* PhysicsWorld::findRobot(uint32_t id) {

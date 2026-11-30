@@ -395,23 +395,9 @@ uint32_t importRobot(App& a, const std::string& path) {
     return id;
 }
 
-void deleteSelected(App& a) {
-    if (!a.selectedBody && a.selectedRobot) {
-        a.physics.removeRobot(a.selectedRobot);
-        a.selectedRobot = 0;
-        return;
-    }
-    if (!a.selectedBody) return;
-    a.physics.remove(a.selectedBody);
-    if (a.physDrag.id == a.selectedBody) a.physDrag = {};
-    a.selectedBody = 0;
-}
+void deleteSelected(App& a) { editor::deleteSelection(a); }
 
-void duplicateSelected(App& a) {
-    if (!a.selectedBody) return;
-    uint32_t id = a.physics.duplicate(a.selectedBody);
-    if (id) a.selectedBody = id;
-}
+void duplicateSelected(App& a) { editor::duplicateSelection(a); }
 
 // ------------------------------------------------------------------ per frame
 void stepBegin(App& a, float dt) {
@@ -422,6 +408,7 @@ void stepBegin(App& a, float dt) {
 void stepEnd(App& a) { a.physics.finishUpdate(); }
 
 void update(App& a, float dt) {
+    editor::tick(a);  // (records an undo step when an edit has finished)
     PhysicsWorld& w = a.physics;
 
     // ---- static scene colliders (rebuilt once the scene has stopped changing for a moment)
@@ -562,7 +549,7 @@ void update(App& a, float dt) {
         const PhysicsObject& o = w.objects()[i];
         glm::vec3 p;
         glm::quat q;
-        if (!w.pose(o.id, p, q)) continue;
+        if (o.hidden || !w.pose(o.id, p, q)) continue;
         InstanceDesc d{kMeshBase + o.id, meshOf[i], glm::translate(glm::mat4(1.0f), p) * glm::mat4_cast(q)};
         d.hasMaterial = true;
         d.color = glm::vec4(o.color, 1.0f);
@@ -585,10 +572,16 @@ void update(App& a, float dt) {
     }
     {
         uint32_t lastRobot = 0, local = 0;
+        bool hiddenRobot = false;
         for (const RobotVisual& v : w.robotVisuals()) {
             auto mit = a.physShapeMeshes.find(v.meshKey);
             if (mit == a.physShapeMeshes.end()) continue;
-            if (v.robotId != lastRobot) lastRobot = v.robotId, local = 0;
+            if (v.robotId != lastRobot) {
+                lastRobot = v.robotId, local = 0;
+                const RobotDesc* rd = w.findRobot(v.robotId);
+                hiddenRobot = rd && rd->hidden;
+            }
+            if (hiddenRobot) continue;
             InstanceDesc d{0x7D000000u + (v.robotId << 12) + (local++ & 0xFFFu), mit->second, glm::mat4(1.0f)};
             if (!w.geomPose(v.geom, d.model)) continue;
             d.hasMaterial = true;
@@ -617,6 +610,47 @@ bool handleKey(App& a, int key, int mods) {
     PhysicsWorld& w = a.physics;
     bool shift = (mods & GLFW_MOD_SHIFT) != 0, ctrl = (mods & GLFW_MOD_CONTROL) != 0;
     if (tgizmo::handleKey(a, key, ctrl)) return true;
+    if (ctrl) {  // ---- editor shortcuts
+        switch (key) {
+            case GLFW_KEY_Z:
+                if (shift) editor::redo(a);
+                else editor::undo(a);
+                return true;
+            case GLFW_KEY_Y: editor::redo(a); return true;
+            case GLFW_KEY_C: editor::copySelection(a); return true;
+            case GLFW_KEY_V: editor::paste(a); return true;
+            case GLFW_KEY_D: editor::duplicateSelection(a); return true;
+            case GLFW_KEY_X:
+                if (w.simulating()) return false;
+                editor::copySelection(a);
+                editor::deleteSelection(a);
+                return true;
+            case GLFW_KEY_A:
+                if (w.simulating()) return false;
+                editor::selectAll(a);
+                return true;
+            default: break;
+        }
+    }
+    if (!w.simulating() && !ctrl) {
+        bool alt = (mods & GLFW_MOD_ALT) != 0;
+        if (key == GLFW_KEY_H) {  // H hides the selection, Alt+H shows everything again
+            if (alt) {
+                for (const PhysicsObject& o : w.objects())
+                    if (PhysicsObject* p = w.find(o.id)) p->hidden = false;
+                for (const RobotDesc& r : w.robots())
+                    if (RobotDesc* p = w.findRobot(r.id)) p->hidden = false;
+            } else if (editor::selectionCount(a)) {
+                editor::setHidden(a, true);
+                editor::clearSelection(a);
+            } else return false;
+            return true;
+        }
+        if (key == GLFW_KEY_F && editor::selectionCount(a)) {
+            editor::focusSelection(a);
+            return true;
+        }
+    }
     switch (key) {
         case GLFW_KEY_P:
             if (ctrl) return false;
@@ -625,7 +659,7 @@ bool handleKey(App& a, int key, int mods) {
             return true;
         case GLFW_KEY_ESCAPE:
             if (!w.simulating()) {
-                if (a.selectedBody) { a.selectedBody = 0; return true; }
+                if (editor::selectionCount(a)) { editor::clearSelection(a); return true; }
                 return false;
             }
             stop(a);
@@ -633,11 +667,11 @@ bool handleKey(App& a, int key, int mods) {
         case GLFW_KEY_DELETE:
         case GLFW_KEY_X:
             if (key == GLFW_KEY_X && w.walkerActive()) return false;
-            if (!a.selectedBody && !a.selectedRobot) return false;
+            if (!editor::selectionCount(a)) return false;
             deleteSelected(a);
             return true;
         case GLFW_KEY_D:
-            if (!shift || !a.selectedBody) return false;
+            if (!shift || !editor::selectionCount(a)) return false;
             duplicateSelected(a);
             return true;
         default: return false;
@@ -745,9 +779,15 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     if (pressed && haveRay && !uiMouse && !(a.emulate3Button && alt)) {
         RayHit h;
         bool hit = w.raycast(ro, rd, 5000.0f, h);
+        if (hit && h.objectId)  // (hidden items cannot be picked)
+            if (const PhysicsObject* o = w.find(h.objectId); o && o->hidden) hit = false;
+        if (hit && !h.objectId && h.robotId)
+            if (const RobotDesc* r = w.findRobot(h.robotId); r && r->hidden) hit = false;
+        // Shift+click adds to / removes from the selection; a plain click on a selected item keeps the group (to drag it).
+        editor::Pick pick = w.simulating() ? editor::Pick::Replace : shift ? editor::Pick::Toggle : editor::Pick::KeepGroup;
+        bool toggle = pick == editor::Pick::Toggle;  // (Shift+click only changes the selection: no drag)
         if (hit && !h.objectId && h.robotId) {
-            a.selectedRobot = h.robotId;
-            a.selectedBody = 0;
+            editor::select(a, 0, h.robotId, pick);
             g = {};
             g.robot = h.robotId;
             g.planePoint = h.point;
@@ -755,14 +795,15 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
                 w.beginGrabBody(h.body, h.point);
                 g.active = w.grabbing();
                 g.sim = true;
-            } else if (RobotDesc* r = w.findRobot(h.robotId)) {
+            } else if (RobotDesc* r = w.findRobot(h.robotId); r && !toggle) {
                 g.active = true;
                 g.offset = r->position - h.point;
+                g.startPos = r->position;
                 g.vertical = ctrl;
+                editor::beginGroup(a);
             }
         } else if (hit && h.objectId) {
-            a.selectedRobot = 0;
-            a.selectedBody = h.objectId;
+            editor::select(a, h.objectId, 0, pick);
             const PhysicsObject* o = w.find(h.objectId);
             g = {};
             g.id = h.objectId;
@@ -773,14 +814,15 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
                     g.active = w.grabbing();
                     g.sim = true;
                 }
-            } else if (o) {
+            } else if (o && !toggle) {
                 g.active = true;
                 g.offset = o->position - h.point;
+                g.startPos = o->position;
                 g.vertical = ctrl;
+                editor::beginGroup(a);
             }
-        } else {
-            a.selectedBody = 0;
-            a.selectedRobot = 0;
+        } else if (!shift) {
+            editor::clearSelection(a);
         }
     }
     if (g.active) {
@@ -815,9 +857,15 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
                     w.grabTarget(p);
                 } else {
                     glm::vec3 np = p + g.offset;
+                    if (editor::snapping(a, false)) {  // onto the grid (height only when moving up / down)
+                        float s = a.editor.snapMove;
+                        if (g.vertical) np.z = editor::snapTo(np.z, s);
+                        else np.x = editor::snapTo(np.x, s), np.y = editor::snapTo(np.y, s);
+                    }
                     if (np != *target) {
                         *target = np;
                         w.changed();
+                        editor::moveGroup(a, g.startPos, np - g.startPos, glm::quat(1, 0, 0, 0));
                     }
                 }
             }

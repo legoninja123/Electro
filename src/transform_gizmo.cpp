@@ -19,8 +19,6 @@ namespace tgizmo {
 namespace {
 
 constexpr float kPi = 3.14159265358979f;
-constexpr float kMoveSnap = 0.1f;               // metres (Ctrl)
-constexpr float kRotSnap = 15.0f * kPi / 180;   // radians (Ctrl)
 
 struct Target {
     PhysicsObject* obj = nullptr;
@@ -233,8 +231,11 @@ void apply(App& a, const Target& t, const State& st, const glm::vec3& pos, const
         if (t.rob->position != pos) { t.rob->position = pos; changed = true; }
         if (t.rob->yaw != yaw) { t.rob->yaw = yaw; changed = true; }
     }
-    (void)st;
     if (changed) a.physics.changed();
+    // The rest of the selection follows (moved by the same amount, rotated around this item).
+    glm::quat dq = t.obj ? glm::normalize(glm::normalize(rot) * glm::inverse(st.startRot))
+                         : glm::angleAxis(yaw - st.startYaw, glm::vec3(0, 0, 1));
+    editor::moveGroup(a, st.startPos, pos - st.startPos, dq);
 }
 
 void cancel(App& a, State& st) {
@@ -249,6 +250,7 @@ bool beginDrag(App& a, State& st, const Target& t, const Geo& g, int h, double m
     st.startPos = t.pos;
     st.startRot = t.rot;
     st.startYaw = t.rob ? t.rob->yaw : 0.0f;
+    editor::beginGroup(a);
     st.center = g.c;
     st.delta = glm::vec3(0.0f);
     st.angle = 0.0f;
@@ -274,19 +276,33 @@ bool beginDrag(App& a, State& st, const Target& t, const Geo& g, int h, double m
 
 void updateDrag(App& a, State& st, const Target& t, double mx, double my, const glm::vec3& ro, const glm::vec3& rd, bool ctrl) {
     int h = st.active;
+    // Snapping: the toolbar's magnet (Ctrl inverts it). World axes snap the position onto the grid; local axes
+    // snap the distance moved.
+    bool sn = editor::snapping(a, ctrl);
+    const float kMoveSnap = a.editor.snapMove, kRotSnap = a.editor.snapRotDeg * kPi / 180.0f;
     if (h < kRing) {
         glm::vec3 d(0.0f);
         if (h < kPlane) {
             float s;
             if (!closestParam(ro, rd, st.center, st.axis, s)) return;
             float amount = s - st.startParam;
-            if (ctrl) amount = snap(amount, kMoveSnap);
+            if (sn && st.local) amount = snap(amount, kMoveSnap);
             d = st.axis * amount;
+            if (sn && !st.local) {
+                glm::vec3 p = st.startPos + d;
+                p[h - kAxis] = snap(p[h - kAxis], kMoveSnap);
+                d = p - st.startPos;
+            }
         } else {
             glm::vec3 hit;
             if (!rayPlane(ro, rd, st.center, st.axis, hit)) return;
             d = hit - st.startHit;
-            if (ctrl) {
+            if (sn && !st.local) {
+                glm::vec3 p = st.startPos + d;
+                for (int k = 0; k < 3; k++)
+                    if (h == kCenter || k != h - kPlane) p[k] = snap(p[k], kMoveSnap);
+                d = p - st.startPos;
+            } else if (sn) {
                 if (h == kCenter) {
                     d = glm::vec3(snap(d.x, kMoveSnap), snap(d.y, kMoveSnap), snap(d.z, kMoveSnap));
                 } else {  // snap in the plane's own axes
@@ -309,7 +325,7 @@ void updateDrag(App& a, State& st, const Target& t, double mx, double my, const 
         while (step < -kPi) step += 2 * kPi;
         st.angle += step;
         st.prevAngle = cur;
-        float ang = ctrl ? snap(st.angle, kRotSnap) : st.angle;
+        float ang = sn ? snap(st.angle, kRotSnap) : st.angle;
         glm::quat r = glm::angleAxis(ang, st.axis) * st.startRot;
         float yaw = st.startYaw + ang * (st.axis.z >= 0.0f ? 1.0f : -1.0f);
         apply(a, t, st, st.startPos, r, yaw);
