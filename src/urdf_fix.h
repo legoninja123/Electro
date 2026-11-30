@@ -1,8 +1,9 @@
 #pragma once
 // ROS URDF files are often written for display (RViz) rather than simulation. Before MuJoCo loads one, prepare()
 // writes a fixed copy to the temp folder:
-//   - mesh paths: package://<pkg>/... resolved by finding the package folder (package.xml) above the file,
-//     relative paths made absolute (MuJoCo would otherwise strip the folders)
+//   - mesh paths: package://<pkg>/... resolved by finding the ROS package's folder (findPackage below), relative
+//     paths made absolute (MuJoCo would otherwise strip the folders)
+//   - parts whose mesh file cannot be found are left out, so the robot still loads; report() lists them
 //   - .xacro templates expanded first (tools/xacro_expand.py); COLLADA .dae meshes converted to OBJ
 //     (tools/dae_to_obj.py: one visual per material with its color, one all-in-one OBJ for collisions); both run
 //     with the project .venv and are cached in %TEMP%\blender_rt_urdf; other unreadable meshes are dropped
@@ -11,6 +12,7 @@
 // The physics world then gives the robot position motors if it has none (physics.cpp).
 // Plain text work, no MuJoCo.
 #include <string>
+#include <vector>
 
 namespace urdf {
 
@@ -21,5 +23,28 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
 // Collision meshes are split into optimized convex pieces (convex_decomp.h) at this detail: 0 off (MuJoCo takes one
 // hull of each mesh), 1 fast, 2 balanced (default), 3 detailed. Set by the physics world from its settings.
 void setCollisionDetail(int detail);
+
+// ---- ROS packages (package://<name>/... and $(find <name>))
+// A package is a folder with a package.xml giving its <name>. It is looked for, in order: where it was found or
+// located before (remembered in %APPDATA%\Electro\ros_packages.txt; BRT_ROS_PACKAGES=<file> for tests), the folders
+// above the robot file, the folders near it (up to two levels above it, a few levels down, by each package.xml's
+// name), your robot folders (the same file) and ROS_PACKAGE_PATH / AMENT_PREFIX_PATH. Found by a search: remembered.
+std::string findPackage(const std::string& name, const std::string& fromDir);  // "" if not found
+// The packages a robot file names (a quick look at its text) that cannot be found.
+std::vector<std::string> missingPackages(const std::string& robotFile);
+// The user points at a folder for package `name`: the package itself, or a folder holding it somewhere inside. The
+// folder also becomes a robot folder. False (msg says why) if no package.xml in it names `name`.
+bool locatePackage(const std::string& name, const std::string& folder, std::string& msg);
+std::vector<std::string> robotFolders();
+void addRobotFolder(const std::string& folder);
+void removeRobotFolder(const std::string& folder);
+
+// What the last prepare() of a robot file could not find (the Robots page lists it with a Locate button).
+struct Report {
+    std::vector<std::string> missingPackages;  // ROS packages not found
+    std::vector<std::string> missingParts;     // "link: file" of the visual parts left out
+    int missingCollisions = 0;                 // collision shapes left out
+};
+Report report(const std::string& robotFile);
 
 }  // namespace urdf

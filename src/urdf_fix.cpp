@@ -16,13 +16,17 @@
 #include <future>
 #include <thread>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <vector>
 
 #include "paths.h"
+#include "settings.h"
 
 namespace fs = std::filesystem;
 
@@ -125,9 +129,9 @@ bool runTool(const std::string& script, const std::string& args, const fs::path&
     return code == 0;
 }
 
-// The folder of ROS package `name`: walking up from `start`, a folder with a package.xml naming it (or named like
+// The folder of ROS package `name` above `start`: walking up, a folder with a package.xml naming it (or named like
 // it, or <name>-master / -main), or a child folder with that name.
-fs::path findPackage(const fs::path& start, const std::string& name) {
+fs::path findPackageAbove(const fs::path& start, const std::string& name) {
     std::error_code ec;
     for (fs::path p = start; !p.empty(); p = p.parent_path()) {
         fs::path px = p / "package.xml";
@@ -139,6 +143,96 @@ fs::path findPackage(const fs::path& start, const std::string& name) {
         if (p == p.parent_path()) break;
     }
     return {};
+}
+
+// ---- ROS package search: remembered packages, robot folders, scans of folders for package.xml files
+std::mutex g_pkgMx;
+struct PkgStore {
+    bool loaded = false;
+    std::map<std::string, std::string> packages;  // name -> folder
+    std::vector<std::string> folders;             // robot folders
+};
+PkgStore g_store;
+std::map<std::string, std::map<std::string, std::string>> g_scans;  // scanned root|depth -> (name -> folder)
+std::map<std::string, Report> g_reports;                              // robot file -> what was missing
+
+fs::path storeFile() {
+    const char* e = std::getenv("BRT_ROS_PACKAGES");
+    return e && e[0] ? fs::path(e) : fs::path(userFile("ros_packages.txt"));
+}
+void loadStoreLocked() {
+    if (g_store.loaded) return;
+    g_store.loaded = true;
+    std::ifstream f(storeFile());
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("package ", 0) == 0) {
+            size_t sp = line.find(' ', 8);
+            if (sp != std::string::npos) g_store.packages[line.substr(8, sp - 8)] = line.substr(sp + 1);
+        } else if (line.rfind("folder ", 0) == 0) {
+            g_store.folders.push_back(line.substr(7));
+        }
+    }
+}
+void saveStoreLocked() {
+    std::ofstream f(storeFile());
+    f << "# Electro: ROS packages (package <name> <folder>) and robot folders (folder <path>)\n";
+    for (const auto& [n, p] : g_store.packages) f << "package " << n << " " << p << "\n";
+    for (const std::string& d : g_store.folders) f << "folder " << d << "\n";
+}
+
+// The <name> in a folder's package.xml ("" if none).
+std::string packageNameOf(const fs::path& dir) {
+    std::error_code ec;
+    fs::path px = dir / "package.xml";
+    if (!fs::exists(px, ec)) return "";
+    std::string t = readFile(px);
+    size_t a = t.find("<name>");
+    size_t b = a == std::string::npos ? a : t.find("</name>", a);
+    if (b == std::string::npos) return "";
+    std::string n = t.substr(a + 6, b - a - 6);
+    size_t s0 = n.find_first_not_of(" \t\r\n"), s1 = n.find_last_not_of(" \t\r\n");
+    return s0 == std::string::npos ? "" : n.substr(s0, s1 - s0 + 1);
+}
+
+// Every package.xml under `root` (at most `depth` folders down, a bounded number of entries), cached.
+const std::map<std::string, std::string>& scanRootLocked(const fs::path& root, int depth) {
+    std::string key = root.lexically_normal().string() + "|" + std::to_string(depth);
+    auto it = g_scans.find(key);
+    if (it != g_scans.end()) return it->second;
+    std::map<std::string, std::string>& found = g_scans[key];
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return found;
+    if (std::string n = packageNameOf(root); !n.empty()) found.emplace(n, root.string());
+    static const std::set<std::string> skip = {"node_modules", "__pycache__", ".git", "build", "log", "AppData", "$RECYCLE.BIN",
+                                               "Windows", "Program Files", "Program Files (x86)", "ProgramData"};
+    int budget = 40000;
+    for (fs::recursive_directory_iterator d(root, fs::directory_options::skip_permission_denied, ec), end; d != end && budget-- > 0;
+         d.increment(ec)) {
+        if (ec) break;
+        const fs::directory_entry& e = *d;
+        std::string fn = e.path().filename().string();
+        if (!e.is_directory(ec)) continue;
+        if (fn.empty() || fn[0] == '.' || skip.count(fn)) {
+            d.disable_recursion_pending();
+            continue;
+        }
+        if (std::string n = packageNameOf(e.path()); !n.empty()) found.emplace(n, e.path().string());
+        if (d.depth() + 1 >= depth) d.disable_recursion_pending();
+    }
+    return found;
+}
+
+std::string lookupLocked(const std::string& name, const fs::path& root, int depth) {
+    const auto& m = scanRootLocked(root, depth);
+    auto it = m.find(name);
+    return it == m.end() ? "" : it->second;
+}
+
+bool samePath(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    return fs::equivalent(a, b, ec);
 }
 
 // [begin, end) of the next element <tag ...>...</tag> (or self-closing) at or after `from`; false if none.
@@ -245,12 +339,138 @@ bool isXacro(const std::string& path) { return endsWith(lower(path), ".xacro"); 
 std::atomic<int> g_collisionDetail{2};
 void setCollisionDetail(int detail) { g_collisionDetail = std::clamp(detail, 0, 3); }
 
+std::string findPackage(const std::string& name, const std::string& fromDir) {
+    if (name.empty()) return "";
+    std::error_code ec;
+    std::lock_guard<std::mutex> lk(g_pkgMx);
+    loadStoreLocked();
+    auto remember = [&](const std::string& folder) {
+        g_store.packages[name] = folder;
+        saveStoreLocked();
+        return folder;
+    };
+    // 1. remembered (still there)
+    if (auto it = g_store.packages.find(name); it != g_store.packages.end() && fs::is_directory(it->second, ec)) return it->second;
+    fs::path from = fs::absolute(fs::path(fromDir), ec);
+    // 2. above the file
+    if (fs::path p = findPackageAbove(from, name); !p.empty()) return p.string();
+    // 3. near it: the folder two levels above (not the drive's root or the home folder itself), a few levels down
+    {
+        const char* home = std::getenv("USERPROFILE");
+        fs::path top = from;
+        for (int i = 0; i < 2; i++) {
+            fs::path up = top.parent_path();
+            if (up.empty() || up == up.root_path() || (home && samePath(up, home)) || up == top) break;
+            top = up;
+        }
+        if (!(home && samePath(top, home)) && top != top.root_path())
+            if (std::string f = lookupLocked(name, top, 4); !f.empty()) return remember(f);
+    }
+    // 4. robot folders, then ROS's package paths
+    for (const std::string& d : g_store.folders)
+        if (std::string f = lookupLocked(name, d, 5); !f.empty()) return remember(f);
+    auto split = [](const char* v) {
+        std::vector<std::string> out;
+        std::string s = v ? v : "", cur;
+        for (char c : s) {
+            if (c == ';') {
+                if (!cur.empty()) out.push_back(cur);
+                cur.clear();
+            } else cur += c;
+        }
+        if (!cur.empty()) out.push_back(cur);
+        return out;
+    };
+    for (const std::string& d : split(std::getenv("ROS_PACKAGE_PATH")))
+        if (std::string f = lookupLocked(name, d, 3); !f.empty()) return remember(f);
+    for (const std::string& d : split(std::getenv("AMENT_PREFIX_PATH")))
+        if (fs::path f = fs::path(d) / "share" / name; fs::exists(f / "package.xml", ec)) return remember(f.string());
+    return "";
+}
+
+std::vector<std::string> missingPackages(const std::string& robotFile) {
+    std::string t = readFile(robotFile);
+    std::set<std::string> names;
+    for (const char* key : {"package://", "$(find "}) {
+        size_t p = 0, kl = strlen(key);
+        while ((p = t.find(key, p)) != std::string::npos) {
+            p += kl;
+            size_t e = p;
+            while (e < t.size() && t[e] != '/' && t[e] != ')' && t[e] != '"' && t[e] != '\\' && !isspace((unsigned char)t[e])) e++;
+            if (e > p && t.find("$(", p) != p) names.insert(t.substr(p, e - p));  // (skip $(find $(arg x)))
+            p = e;
+        }
+    }
+    std::vector<std::string> out;
+    std::string dir = fs::absolute(fs::path(robotFile)).parent_path().string();
+    for (const std::string& n : names)
+        if (findPackage(n, dir).empty()) out.push_back(n);
+    return out;
+}
+
+bool locatePackage(const std::string& name, const std::string& folder, std::string& msg) {
+    std::error_code ec;
+    if (folder.empty() || !fs::is_directory(folder, ec)) {
+        msg = "not a folder: " + folder;
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_pkgMx);
+    loadStoreLocked();
+    std::string found;
+    if (packageNameOf(folder) == name || fs::path(folder).filename().string() == name) found = folder;
+    else {
+        g_scans.erase(fs::path(folder).lexically_normal().string() + "|6");  // (rescan: the user may have just unpacked it)
+        found = lookupLocked(name, folder, 6);
+    }
+    if (std::find(g_store.folders.begin(), g_store.folders.end(), folder) == g_store.folders.end() && found != folder)
+        g_store.folders.push_back(folder);
+    if (found.empty()) {
+        saveStoreLocked();
+        msg = "No package.xml in " + folder + " names the package '" + name + "'";
+        return false;
+    }
+    g_store.packages[name] = found;
+    saveStoreLocked();
+    msg = "ROS package '" + name + "' is " + found;
+    return true;
+}
+
+std::vector<std::string> robotFolders() {
+    std::lock_guard<std::mutex> lk(g_pkgMx);
+    loadStoreLocked();
+    return g_store.folders;
+}
+void addRobotFolder(const std::string& folder) {
+    std::lock_guard<std::mutex> lk(g_pkgMx);
+    loadStoreLocked();
+    if (std::find(g_store.folders.begin(), g_store.folders.end(), folder) == g_store.folders.end()) g_store.folders.push_back(folder);
+    saveStoreLocked();
+}
+void removeRobotFolder(const std::string& folder) {
+    std::lock_guard<std::mutex> lk(g_pkgMx);
+    loadStoreLocked();
+    g_store.folders.erase(std::remove(g_store.folders.begin(), g_store.folders.end(), folder), g_store.folders.end());
+    saveStoreLocked();
+}
+
+Report report(const std::string& robotFile) {
+    std::lock_guard<std::mutex> lk(g_pkgMx);
+    auto it = g_reports.find(fs::absolute(fs::path(robotFile)).lexically_normal().generic_string());
+    return it == g_reports.end() ? Report{} : it->second;
+}
+
 std::string prepare(const std::string& path, std::string& warnings, std::string& err) {
     if (!fs::exists(path)) {
         err = "cannot open " + path;
         return "";
     }
     fs::path dir = fs::absolute(fs::path(path)).parent_path();
+    std::string reportKey = fs::absolute(fs::path(path)).lexically_normal().generic_string();
+    Report rep;
+    auto storeReport = [&] {
+        std::lock_guard<std::mutex> lk(g_pkgMx);
+        g_reports[reportKey] = rep;
+    };
     std::string stem = fs::path(path).stem().string();
     if (endsWith(lower(stem), ".urdf")) stem.resize(stem.size() - 5);
     std::string s;
@@ -258,11 +478,25 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
         // ROS xacro template -> plain URDF (tools/xacro_expand.py, cached per file version)
         fs::path expanded = cacheDir() / (stem + "_" + fileTag(path) + "_xacro.urdf");
         if (!fs::exists(expanded)) {
+            // $(find <pkg>): the script looks above the file itself; packages it cannot find there are looked up here
+            // (the full search) and passed to it, then it runs again
             fs::path log = cacheDir() / "xacro.log";
-            std::string e;
-            if (!runTool("xacro_expand.py", quote(path) + " " + quote(expanded.string()), log, e)) {
-                err = "xacro: " + e;
-                return "";
+            std::string pkgArgs;
+            for (int attempt = 0;; attempt++) {
+                std::string e;
+                if (runTool("xacro_expand.py", quote(path) + " " + quote(expanded.string()) + pkgArgs, log, e)) break;
+                size_t a = e.find("ROS package '");
+                size_t b = a == std::string::npos ? a : e.find('\'', a + 13);
+                std::string pkg = b == std::string::npos ? "" : e.substr(a + 13, b - a - 13);
+                std::string where = pkg.empty() || attempt >= 8 ? "" : findPackage(pkg, dir.string());
+                if (where.empty()) {
+                    if (!pkg.empty()) rep.missingPackages.push_back(pkg), storeReport();
+                    err = pkg.empty() ? "xacro: " + e
+                                      : "the ROS package '" + pkg + "' (needed by this xacro file) was not found. Import it again "
+                                        "and pick the package's folder when Electro asks, or add its folder to your robot folders";
+                    return "";
+                }
+                pkgArgs += " " + quote("--pkg=" + pkg + "=" + where);
             }
         }
         s = readFile(expanded);
@@ -271,7 +505,7 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
         s = readFile(path);
     }
     int droppedVisuals = 0, addedCollisions = 0, converted = 0;
-    std::string missingPkg;
+    std::set<std::string> missingPkgs;
 
     // ---- mesh paths -> absolute
     size_t p = 0;
@@ -284,9 +518,9 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
             std::string rest = f.substr(10);
             size_t slash = rest.find('/');
             std::string pkg = rest.substr(0, slash);
-            fs::path root = findPackage(dir, pkg);
-            if (root.empty()) missingPkg = pkg;
-            else abs = root / (slash == std::string::npos ? "" : rest.substr(slash + 1));
+            std::string root = findPackage(pkg, dir.string());
+            if (root.empty()) missingPkgs.insert(pkg);
+            else abs = fs::path(root) / (slash == std::string::npos ? "" : rest.substr(slash + 1));
         } else if (f.rfind("file://", 0) == 0) {
             abs = f.substr(7);
         } else {
@@ -296,9 +530,46 @@ std::string prepare(const std::string& path, std::string& warnings, std::string&
         s.replace(a, b - a, nf);
         p = a + nf.size();
     }
-    if (!missingPkg.empty()) {
-        err = "mesh paths use package://" + missingPkg + "/, and no folder of that ROS package was found above the file";
-        return "";
+    // ---- parts whose mesh file is missing (package not found, or the file is not there) are left out: the robot
+    // still loads, and report() lists them
+    {
+        std::string kept;
+        size_t pos0 = 0, b0, e0;
+        bool sc0;
+        while (nextElement(s, "link", pos0, b0, e0, sc0)) {
+            kept += s.substr(pos0, b0 - pos0);
+            std::string blk = s.substr(b0, e0 - b0);
+            pos0 = e0;
+            std::string linkName = attr(blk.substr(0, blk.find('>')), "name");
+            for (const char* tag : {"visual", "collision"}) {
+                size_t vp = 0, vb, ve;
+                bool vsc;
+                while (nextElement(blk, tag, vp, vb, ve, vsc)) {
+                    std::string mesh = meshOf(blk.substr(vb, ve - vb));
+                    std::string f = mesh.empty() ? "" : attr(mesh, "filename");
+                    std::error_code ec;
+                    if (!f.empty() && !fs::exists(fs::path(f), ec)) {
+                        if (tag[0] == 'v') rep.missingParts.push_back(linkName + ": " + f);
+                        else rep.missingCollisions++;
+                        blk.erase(vb, ve - vb);
+                        vp = vb;
+                    } else vp = ve;
+                }
+            }
+            kept += blk;
+        }
+        kept += s.substr(pos0);
+        s.swap(kept);
+        rep.missingPackages.assign(missingPkgs.begin(), missingPkgs.end());
+        if (!rep.missingParts.empty() || rep.missingCollisions) {
+            warnings += std::to_string(rep.missingParts.size()) + " part(s) left out: ";
+            if (!missingPkgs.empty()) {
+                warnings += "ROS package";
+                for (const std::string& n : missingPkgs) warnings += " '" + n + "'";
+                warnings += " not found (Robots page: Locate). ";
+            } else warnings += "mesh file(s) not found. ";
+        }
+        storeReport();
     }
 
     // ---- COLLADA meshes -> OBJ (one per material, plus one with everything for collisions)

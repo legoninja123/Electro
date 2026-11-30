@@ -26,5 +26,7 @@ bool saveSceneFile(App& app, const std::string& path);
 bool openSceneFile(App& app, const std::string& path);
 // Properties multi-edit: copies what changed between `was` and `now` (the active object) to the other selected objects.
 bool multiEdit(App& app, const PhysicsObject& was, const PhysicsObject& now);
-bool timelineHovered();  // the mouse is over the Timeline (its arrow keys step frames instead of flying the camera)
+bool timelineHovered();
+// Windows' folder picker ("" when cancelled).
+std::string pickFolder(App& app, const std::string& title);  // the mouse is over the Timeline (its arrow keys step frames instead of flying the camera)
 }  // namespace gui

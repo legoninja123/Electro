@@ -3,6 +3,8 @@
 
 #include "app.h"
 #include "gui.h"
+#include <filesystem>
+#include "urdf_fix.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -445,6 +447,19 @@ uint32_t importRobot(App& a, const std::string& path) {
     }
     if (w.raycast(o, d, 500.0f, h) && h.distance < 80.0f && !h.robotId) pos = h.point;
     if (useCursor) pos = a.cursor3d;
+    // ROS robots: packages the file names that cannot be found are asked for once (remembered); cancelled, the robot
+    // loads without those parts (the Robots page lists them, with Locate)
+    if ((urdf::isUrdf(path) || urdf::isXacro(path)) && a.opt.capture.empty() && a.opt.physScript.empty()) {
+        for (const std::string& pkg : urdf::missingPackages(path)) {
+            std::string folder = gui::pickFolder(a, "Where is the ROS package \"" + pkg + "\"? " +
+                                                        std::filesystem::path(path).filename().string() +
+                                                        " uses it. Pick its folder, or a folder that holds it");
+            if (folder.empty()) continue;
+            std::string msg;
+            urdf::locatePackage(pkg, folder, msg);
+            a.toast(msg);
+        }
+    }
     std::string err, warn;
     uint32_t id = w.addRobot(path, pos, &err, &warn);
     if (!id) {

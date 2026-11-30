@@ -15,9 +15,12 @@ import xacro
 from xacro import substitution_args
 
 START = ""
+PKGS: dict[str, str] = {}  # --pkg=<name>=<folder>: found by the engine's full search
 
 
 def find_package(name: str) -> str:
+    if name in PKGS:
+        return PKGS[name]
     p = os.path.abspath(START)
     while True:
         px = os.path.join(p, "package.xml")
@@ -43,7 +46,11 @@ def main() -> int:
     src, out = sys.argv[1], sys.argv[2]
     START = os.path.dirname(os.path.abspath(src))
     substitution_args._eval_find = find_package
-    mappings = dict(a.split(":=", 1) for a in sys.argv[3:] if ":=" in a)
+    for a in sys.argv[3:]:
+        if a.startswith("--pkg=") and "=" in a[6:]:
+            name, folder = a[6:].split("=", 1)
+            PKGS[name] = folder
+    mappings = dict(a.split(":=", 1) for a in sys.argv[3:] if ":=" in a and not a.startswith("--pkg="))
     try:
         doc = xacro.process_file(src, mappings=mappings)
     except Exception as e:  # (xacro errors are plain text for the engine's toast)

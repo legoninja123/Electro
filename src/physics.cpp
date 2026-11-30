@@ -1171,6 +1171,7 @@ uint64_t PhysicsWorld::structureKey(bool withWalker) const {
     mix(&settings.collisionDetail, sizeof(int));
     mix(&settings.urdfLimits, sizeof(bool));
     mix(&sceneVersion_, sizeof(sceneVersion_));
+    mix(&robotFilesVersion_, sizeof(robotFilesVersion_));
     if (withWalker) {
         mix(&walkerSpawn_, 12);
         mix(&settings.walkerHeight, 4);

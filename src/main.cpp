@@ -6,6 +6,7 @@
 #include "gui.h"
 #include "editor.h"
 #include "paths.h"
+#include "urdf_fix.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <deque>
@@ -21,6 +22,8 @@
 #include <chrono>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1185,6 +1188,103 @@ int main(int argc, char** argv) {
                            view ? "ok" : "FAILED", 10);
                     fflush(stdout);
                     std::filesystem::remove(path);
+                }
+            }
+            // "rospkg": ROS package search on throwaway folders in %TEMP% (BRT_ROS_PACKAGES points the remembered packages
+            // at a temp file): a package downloaded next to the robot, one somewhere else (found after Locate), the old
+            // "above the file" case, a missing mesh file (loads anyway) and a xacro include from another package.
+            if (app.opt.physScript == "rospkg") {
+                static int stage = 0, fails = 0, waitFrames = 0;
+                static uint32_t rid = 0;
+                static std::filesystem::path tmp, urdfPath;
+                PhysicsWorld& w = app.physics;
+                auto check = [&](const char* what, bool ok) {
+                    printf("ROSPKG %-52s %s%c", what, ok ? "ok" : "FAIL", 10);
+                    fails += !ok;
+                };
+                auto put = [](const std::filesystem::path& p, const std::string& text) {
+                    std::filesystem::create_directories(p.parent_path());
+                    std::ofstream(p, std::ios::binary) << text;
+                };
+                const std::string cube =
+                    "v -.1 -.1 -.1\nv .1 -.1 -.1\nv .1 .1 -.1\nv -.1 .1 -.1\nv -.1 -.1 .1\nv .1 -.1 .1\nv .1 .1 .1\nv -.1 .1 .1\n"
+                    "f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n";
+                auto pkgXml = [](const char* name) { return std::string("<package format=\"3\"><name>") + name + "</name></package>\n"; };
+                const char* inertial = "<inertial><mass value=\"1\"/><inertia ixx=\"0.01\" iyy=\"0.01\" izz=\"0.01\" ixy=\"0\" ixz=\"0\" iyz=\"0\"/></inertial>";
+                if (stage == 0) {
+                    tmp = std::filesystem::temp_directory_path() / "electro_rospkg_test";
+                    std::error_code ec;
+                    std::filesystem::remove_all(tmp, ec);
+                    _putenv_s("BRT_ROS_PACKAGES", (tmp / "ros_packages.txt").string().c_str());
+                    // downloaded separately: the URDF in one folder, its package in a repository folder beside it
+                    put(tmp / "ws/Some_Repo-main/package.xml", pkgXml("split_desc"));
+                    put(tmp / "ws/Some_Repo-main/meshes/cube.obj", cube);
+                    put(tmp / "ws/Some_Repo-main/urdf/inc.xacro",
+                        std::string("<robot xmlns:xacro=\"http://www.ros.org/wiki/xacro\"><link name=\"tip\"><visual><geometry><mesh "
+                                    "filename=\"package://split_desc/meshes/cube.obj\"/></geometry></visual>") + inertial + "</link></robot>\n");
+                    // somewhere else entirely
+                    put(tmp / "far/deep/pkgs/far_desc/package.xml", pkgXml("far_desc"));
+                    put(tmp / "far/deep/pkgs/far_desc/meshes/cube.obj", cube);
+                    urdfPath = tmp / "ws/robot_sim/urdf/r.urdf";
+                    put(urdfPath, std::string("<robot name=\"pkgtest\">\n") +
+                                      "<link name=\"base\"><visual><geometry><mesh filename=\"package://split_desc/meshes/cube.obj\"/></geometry></visual>"
+                                      "<collision><geometry><box size=\"0.2 0.2 0.2\"/></geometry></collision>" + inertial + "</link>\n"
+                                      "<link name=\"arm\"><visual><origin xyz=\"0 0 0.3\"/><geometry><mesh filename=\"package://far_desc/meshes/cube.obj\"/></geometry></visual>" +
+                                      inertial + "</link>\n"
+                                      "<joint name=\"j1\" type=\"revolute\"><parent link=\"base\"/><child link=\"arm\"/><axis xyz=\"0 1 0\"/>"
+                                      "<limit lower=\"-1\" upper=\"1\" effort=\"10\" velocity=\"2\"/></joint>\n</robot>\n");
+                    std::vector<std::string> miss = urdf::missingPackages(urdfPath.string());
+                    check("beside the file: found (split_desc)", miss.size() == 1 && miss[0] == "far_desc");
+                    std::string err, warn;
+                    rid = w.addRobot(urdfPath.string(), glm::vec3(0, 0, 0.3f), &err, &warn);
+                    urdf::Report rep = urdf::report(urdfPath.string());
+                    printf("ROSPKG   load: %s %s%c", err.c_str(), warn.c_str(), 10);
+                    check("a package not found: the robot loads anyway", rid != 0);
+                    check("... and lists what is missing", rep.missingPackages.size() == 1 && rep.missingPackages[0] == "far_desc" &&
+                                                                rep.missingParts.size() == 1 && rep.missingParts[0].rfind("arm: ", 0) == 0);
+                    std::string msg;
+                    check("Locate: a folder holding the package", urdf::locatePackage("far_desc", (tmp / "far").string(), msg));
+                    printf("ROSPKG   %s%c", msg.c_str(), 10);
+                    std::string store;
+                    {
+                        std::ifstream f(tmp / "ros_packages.txt");
+                        std::stringstream ss;
+                        ss << f.rdbuf();
+                        store = ss.str();
+                    }
+                    check("remembered (both packages)", store.find("package far_desc") != std::string::npos &&
+                                                            store.find("package split_desc") != std::string::npos);
+                    w.reloadRobotFiles();
+                    stage = 1, waitFrames = 0;
+                } else if (stage == 1 && ++waitFrames > 5 && !w.compiling()) {
+                    urdf::Report rep = urdf::report(urdfPath.string());
+                    check("after Locate the robot is read again, complete", rep.missingPackages.empty() && rep.missingParts.empty() && rid);
+                    // the old case: the package folder above the file
+                    put(tmp / "above/my_desc/package.xml", pkgXml("my_desc"));
+                    put(tmp / "above/my_desc/meshes/cube.obj", cube);
+                    std::filesystem::path a = tmp / "above/my_desc/urdf/a.urdf";
+                    put(a, std::string("<robot name=\"a\"><link name=\"b\"><visual><geometry><mesh filename=\"package://my_desc/meshes/cube.obj\"/>"
+                                       "</geometry></visual>") + inertial + "</link></robot>\n");
+                    check("above the file: still found", urdf::missingPackages(a.string()).empty());
+                    // a mesh file that is not there: loads anyway, listed
+                    std::filesystem::path b = tmp / "above/my_desc/urdf/b.urdf";
+                    put(b, std::string("<robot name=\"b\"><link name=\"b\"><visual><geometry><mesh filename=\"package://my_desc/meshes/gone.stl\"/>"
+                                       "</geometry></visual>") + inertial + "</link></robot>\n");
+                    std::string warn, err;
+                    std::string out = urdf::prepare(b.string(), warn, err);
+                    urdf::Report rb = urdf::report(b.string());
+                    check("a missing mesh file: loads anyway, listed", !out.empty() && rb.missingParts.size() == 1 && rb.missingPackages.empty());
+                    // xacro: $(find split_desc) from a package beside it (the script asks the engine's search)
+                    std::filesystem::path x = tmp / "ws/robot_sim/urdf/x.urdf.xacro";
+                    put(x, "<robot name=\"x\" xmlns:xacro=\"http://www.ros.org/wiki/xacro\">\n"
+                           "  <xacro:include filename=\"$(find split_desc)/urdf/inc.xacro\"/>\n</robot>\n");
+                    warn.clear(), err.clear();
+                    out = urdf::prepare(x.string(), warn, err);
+                    printf("ROSPKG   xacro: %s%c", err.c_str(), 10);
+                    check("xacro $(find) of a package beside it", !out.empty() && urdf::report(x.string()).missingParts.empty());
+                    printf("ROSPKG %s (%d failed)%c", fails ? "FAILED" : "PASSED", fails, 10);
+                    fflush(stdout);
+                    stage = 2;
                 }
             }
             // "timeline": Blender-style playback of the recording (use with --phys-demo 4): Play on an earlier frame replays

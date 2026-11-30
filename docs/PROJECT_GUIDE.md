@@ -116,7 +116,7 @@ tools/train/          Python training side: brt_env.py (vectorized env), rsl_env
                       play.py (checkpoint -> labelled clip), summary.py (curves start vs end), test_env.py,
                       check_env.py, preview_env.py, profile_collect.py, bench_solver.py,
                       export_policy.py (checkpoint -> .policy for the engine), parity_check.py (engine vs Python)
-tools/xacro_expand.py ROS xacro -> URDF without ROS ($(find pkg) resolved like package://); needs `xacro` in the .venv
+tools/xacro_expand.py ROS xacro -> URDF without ROS ($(find pkg): walks up, or --pkg=name=folder from the engine); needs `xacro` in the .venv
 tools/dae_to_obj.py   COLLADA -> OBJ per material + one all-in-one OBJ (standard library only, cached by time stamp)
 runs/                 (git-ignored) training runs: runs/<task>/<date_time>/ events, model_<it>.pt, task.json
 docs/PROJECT_GUIDE.md this file
@@ -559,7 +559,7 @@ Caches that depend on scene changes:
   robot's mass; the grabbed body is found again by name after a model swap.
 - **Robots:**
   - Robot files go through `loadRobotSpec` (physics.cpp) everywhere. `.xacro` is refused with a hint. URDFs:
-    `urdf::prepare` resolves `package://<pkg>/` (folder with package.xml above the file, also `<pkg>-master`) and
+    `urdf::prepare` resolves `package://<pkg>/` (`urdf::findPackage`, below) and
     relative mesh paths to absolute, drops visual meshes MuJoCo cannot read (.dae), copies visuals to collisions for
     links without any, and adds `<mujoco><compiler strippath=false discardvisual=false fusestatic=false boundmass
     boundinertia>`. Then on the spec: visual geoms get no mass, a body with visuals hides its colliding geoms (group 3),
@@ -699,6 +699,21 @@ Caches that depend on scene changes:
   - Test: `--no-test-scene --robot tools/tests/grip_test.urdf --phys-script grip --capture-frames 2400` (a gripper
     with a mimic finger lifts a 5 cm cube 15 cm; `BRT_GRIP_OFF=1`, `BRT_GRIP_SPHERE=1`, `BRT_GRIP_MASS=1.0`). Results:
     before: dropped; now held with 0-1 mm slip with grip assist (0.2 kg cube, 0.5 kg ball, 1 kg cube).
+- **ROS packages (2026-11-30, `urdf_fix.cpp`):** `package://<name>/` and xacro `$(find <name>)` go through
+  `urdf::findPackage`, in order: remembered packages (`%APPDATA%\Electro\ros_packages.txt`: `package <name> <folder>`
+  and `folder <path>` lines; `BRT_ROS_PACKAGES=<file>` overrides it, tests use that), above the file (the old walk
+  up), near it (the folder two levels above, not the drive root or the home folder, scanned 4 levels down for
+  package.xml `<name>`s), the robot folders (5 levels), `ROS_PACKAGE_PATH` (3 levels) and `AMENT_PREFIX_PATH`
+  (`share/<name>`). Scans skip hidden / build / node_modules / AppData folders, stop at 40k entries and are cached;
+  what a scan finds is remembered. Import (`physapp::importRobot`) asks for each package `urdf::missingPackages` cannot
+  find with Windows' folder picker (`gui::pickFolder`, IFileOpenDialog; not in capture / test runs);
+  `urdf::locatePackage` takes the package folder or any folder holding it (that one also becomes a robot folder).
+  Parts whose mesh is still missing are left out so the robot loads anyway; `urdf::report(path)` keeps the missing
+  packages / parts of the last prepare, shown on the Robots page ("Missing parts", Locate... re-reads the robots via
+  `PhysicsWorld::reloadRobotFiles`). Import > ROS package folders lists / adds / removes robot folders. Xacro:
+  `tools/xacro_expand.py` takes `--pkg=<name>=<folder>`; when it reports "ROS package 'x' not found", prepare finds
+  x with the full search and runs it again. Test: `--no-test-scene --phys-script rospkg` (`ROSPKG PASSED`; builds
+  its folders in `%TEMP%\electro_rospkg_test`). `BRT_PAGE=<n>` opens a Properties page for UI captures (12 = Robots).
 - **Optimized collision shapes for imported robots (2026-11-29, `convex_decomp.*`):** `urdf::prepare` splits every
   STL / OBJ collision mesh (the file's own, or the copies made from visuals) into convex pieces that follow the part's
   shape, then writes one `<collision>` per piece (same origin and scale). Algorithm (V-HACD-like, our own code): solid
@@ -966,7 +981,6 @@ toasts; help window.
 
 - **Robot visuals:** no textures (material colour only); plane and height-field geoms are not drawn.
 - **Robot files:**
-  - URDF `package://` mesh paths are not resolved.
   - Robot `<option>` and timestep are ignored (the parent's win).
   - Sensors without names are not listed (MuJoCo's humanoid has none named).
   - Actuators on tendons or sites show no joint link.

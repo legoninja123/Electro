@@ -274,6 +274,8 @@ public:
     // Call after changing any object field or the settings. Applied live during the simulation
     // (the current motion is kept); poses edited while simulating apply on Reset.
     void changed() { dirty_ = true; }
+    // Robot files are read again at the next rebuild (e.g. a ROS package was just located).
+    void reloadRobotFiles() { robotFilesVersion_++, dirty_ = true; }
 
     // Static scene geometry as convex pieces (world-space points; each piece is replaced by its convex hull).
     void setSceneColliders(std::vector<std::vector<glm::vec3>> pieces);
@@ -452,6 +454,7 @@ private:
     float jumpCooldown_ = 0.0f;
 
     uint64_t sceneVersion_ = 1;
+    uint64_t robotFilesVersion_ = 0;
     long long cursor_ = -1;
     void recordFrame();       // after a step: keeps a frame every ~1/60 s of simulated time
     void truncateAtCursor();  // Play after a seek: the recording continues from the shown moment

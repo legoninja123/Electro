@@ -5,6 +5,7 @@
 #include "policy.h"
 #include "settings.h"
 #include "servo_library.h"
+#include "urdf_fix.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -13,6 +14,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_impl_glfw.h>
@@ -1395,6 +1397,48 @@ std::string fileDialog(GLFWwindow* window, bool save, const wchar_t* filter, con
     return out;
 }
 
+// Windows' folder picker (IFileOpenDialog in folder mode); "" when cancelled.
+std::string folderDialog(GLFWwindow* window, const std::string& title) {
+    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    std::string out;
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        int wn = MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, nullptr, 0);
+        std::wstring wt(wn > 0 ? wn : 1, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, wt.data(), wn);
+        dlg->SetTitle(wt.c_str());
+        if (SUCCEEDED(dlg->Show(glfwGetWin32Window(window)))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item))) {
+                PWSTR p = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
+                    out.assign(n > 1 ? n - 1 : 0, '\0');
+                    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, p, -1, out.data(), n, nullptr, nullptr);
+                    CoTaskMemFree(p);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    return out;
+}
+
+// "Locate" a ROS package: pick its folder (or one holding it); the robots are read again.
+void locatePackageUi(App& app, const std::string& pkg) {
+    std::string folder = folderDialog(app.window, "Where is the ROS package \"" + pkg + "\"? Pick its folder, or a folder that holds it");
+    if (folder.empty()) return;
+    std::string msg;
+    bool ok = urdf::locatePackage(pkg, folder, msg);
+    app.toast(msg);
+    if (ok) app.physics.reloadRobotFiles();
+}
+
 std::string openRobotFileDialog(GLFWwindow* window) {
     return fileDialog(window, false, L"Robot files (MJCF, URDF, xacro)\0*.xml;*.urdf;*.mjcf;*.xacro\0All files\0*.*\0", L"Import robot");
 }
@@ -1656,6 +1700,32 @@ void robotPage(App& app) {
         if (i) ImGui::SameLine();
         if (ImGui::Button(ex[i].label, ImVec2(bw, 0))) physapp::importRobot(app, paths::mujocoModels() + ex[i].file);
     }
+    {  // where ROS packages are looked for
+        std::vector<std::string> folders = urdf::robotFolders();
+        char label[64];
+        snprintf(label, sizeof(label), "ROS package folders (%zu)###rosfolders", folders.size());
+        if (ImGui::TreeNode(label)) {
+            ImGui::TextDisabled("Searched for the packages robot files name (package://, $(find)).");
+            for (size_t i = 0; i < folders.size(); i++) {
+                ImGui::PushID((int)i);
+                if (ImGui::SmallButton("Remove")) urdf::removeRobotFolder(folders[i]);
+                ImGui::SameLine();
+                ImGui::TextUnformatted(folders[i].c_str());
+                ImGui::PopID();
+            }
+            if (ImGui::Button("Add folder...")) {
+                std::string f = folderDialog(app.window, "A folder with ROS robot packages (searched a few levels down)");
+                if (!f.empty()) {
+                    urdf::addRobotFolder(f);
+                    app.physics.reloadRobotFiles();
+                }
+            }
+            ImGui::TreePop();
+        }
+        helpMarker("ROS robots name their parts by package (package://ur_description/meshes/...). Electro finds a package "
+                   "above the robot file, near it, in these folders and in ROS_PACKAGE_PATH; when it cannot, it asks you "
+                   "once and remembers the answer (%APPDATA%\\Electro\\ros_packages.txt).");
+    }
 
     sectionLabel("Robots");
     if (w.robots().empty()) ImGui::TextDisabled("No robot loaded yet.");
@@ -1676,6 +1746,29 @@ void robotPage(App& app) {
     if (!rd) return;
     const RobotInfo* info = w.robotInfo(rd->id);
 
+    {  // parts the robot file names but Electro could not find (the robot loaded without them)
+        urdf::Report rep = urdf::report(rd->path);
+        if (!rep.missingPackages.empty() || !rep.missingParts.empty() || rep.missingCollisions) {
+            sectionLabel("Missing parts");
+            ImVec4 red(1.0f, 0.47f, 0.42f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, red);
+            ImGui::TextWrapped("%zu visible part(s)%s left out: the robot works without them, but looks incomplete and may weigh "
+                               "less.", rep.missingParts.size(), rep.missingCollisions ? " and collision shapes" : "");
+            ImGui::PopStyleColor();
+            for (const std::string& pkg : rep.missingPackages) {
+                ImGui::PushID(pkg.c_str());
+                ImGui::AlignTextToFramePadding();
+                ImGui::Text("ROS package '%s' not found", pkg.c_str());
+                ImGui::SameLine();
+                if (ImGui::Button("Locate...")) locatePackageUi(app, pkg);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick the package's folder (or a folder holding it): Electro remembers it");
+                ImGui::PopID();
+            }
+            if (rep.missingPackages.empty()) ImGui::TextDisabled("The mesh files are not where the robot file says.");
+            for (size_t i = 0; i < rep.missingParts.size() && i < 8; i++) ImGui::BulletText("%s", rep.missingParts[i].c_str());
+            if (rep.missingParts.size() > 8) ImGui::TextDisabled("... and %zu more", rep.missingParts.size() - 8);
+        }
+    }
     sectionLabel("Placement");
     const glm::vec3 posWas = rd->position;
     const float yawWas = rd->yaw;
@@ -4866,6 +4959,7 @@ bool openSceneFile(App& app, const std::string& path) {
 }
 bool multiEdit(App& app, const PhysicsObject& was, const PhysicsObject& now) { return propagateEdits(app, was, now); }
 bool timelineHovered() { return tl::g.hovered; }
+std::string pickFolder(App& app, const std::string& title) { return folderDialog(app.window, title); }
 
 void init(App& app) {
     IMGUI_CHECKVERSION();
@@ -4959,6 +5053,8 @@ void newFrame() {
 
 void build(App& app) {
     if (!g_recentLoaded) loadRecent(app);
+    if (const char* pg = std::getenv("BRT_PAGE"); pg && ImGui::GetFrameCount() < 5)  // (UI captures: open a Properties page)
+        g_category = std::clamp(atoi(pg), 0, (int)CAT_COUNT - 1);
     {  // (the physics world resolves preset names: give it the library whenever it changes)
         static size_t sig = 0;
         size_t h = servolib::all().size();
