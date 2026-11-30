@@ -1128,6 +1128,28 @@ int main(int argc, char** argv) {
                     std::filesystem::remove(path);
                 }
             }
+            // "simjoint": joints held from the Robots page while simulating reach their targets (Go2: torque motors).
+            // "collision": collision shapes shown (UI capture).
+            if (app.opt.physScript == "collision") app.showCollision = true;
+            if (app.opt.physScript == "simjoint" && !app.physics.robots().empty()) {
+                static uint64_t f0 = 0;
+                PhysicsWorld& w = app.physics;
+                RobotDesc* r = w.findRobot(w.robots().front().id);
+                const RobotInfo* info = r ? w.robotInfo(r->id) : nullptr;
+                if (info && !f0 && !w.simulating()) {
+                    physapp::play(app);
+                    f0 = frameIndex;
+                } else if (info && f0 && frameIndex == f0 + 30) {
+                    r->jointTarget["FL_hip_joint"] = 0.4f;
+                    r->jointTarget["FR_thigh_joint"] = 1.6f;
+                } else if (info && f0 && frameIndex == f0 + 150) {
+                    for (const RobotJoint& j : info->joints)
+                        if (r->jointTarget.count(j.name))
+                            printf("SIMJOINT %s target=%.3f now=%.3f %s%c", j.name.c_str(), r->jointTarget[j.name], w.jointPosition(j),
+                                   std::fabs(w.jointPosition(j) - r->jointTarget[j.name]) < 0.08f ? "ok" : "FAIL", 10);
+                    fflush(stdout);
+                }
+            }
             static bool menuArmed = false;
             if (app.opt.physScript == "menu" && frameIndex >= 30 && !menuArmed) {
                 menuArmed = true;

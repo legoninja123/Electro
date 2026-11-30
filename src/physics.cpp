@@ -1259,6 +1259,39 @@ void PhysicsWorld::applyControls() {
         }
     }
 
+    // ---- joints held from the Robots page while simulating (see RobotDesc::jointTarget)
+    for (const auto& rt : I.robots) {
+        const RobotDesc* rd = nullptr;
+        for (const RobotDesc& r : robots_)
+            if (r.id == rt.info.id) rd = &r;
+        if (!rd || rd->jointTarget.empty()) continue;
+        for (const auto& [name, target] : rd->jointTarget) {
+            int k = -1;
+            for (size_t i = 0; i < rt.info.joints.size(); i++)
+                if (rt.info.joints[i].name == name) k = (int)i;
+            if (k < 0) continue;
+            const RobotJoint& j = rt.info.joints[k];
+            if (j.type < 2 || j.qpos < 0 || j.dof < 0) continue;  // (hinge / slide only)
+            float t = j.limited ? std::clamp(target, j.lo, j.hi) : target;
+            const RobotActuator* act = nullptr;
+            for (const RobotActuator& a : rt.info.actuators)
+                if (a.joint == k && (a.kind == ActuatorKind::Position || a.kind == ActuatorKind::Motor) && !act) act = &a;
+            if (act && act->kind == ActuatorKind::Position) {
+                d->ctrl[act->index] = act->limited ? std::clamp(t, act->lo, act->hi) : t;
+            } else if (act) {  // torque motor: a stiff, critically damped PD towards the target (6 Hz)
+                double M = std::max(m->dof_M0[j.dof], 1e-4), wn = 2.0 * 3.14159265 * 6.0;
+                double tau = M * wn * wn * (t - d->qpos[j.qpos]) - 2.0 * M * wn * d->qvel[j.dof];
+                double gear = m->actuator_gear[6 * act->index];
+                double u = tau / (std::fabs(gear) > 1e-9 ? gear : 1.0);
+                if (act->limited) u = std::clamp(u, (double)act->lo, (double)act->hi);
+                d->ctrl[act->index] = u;
+            } else {  // no motor: the joint is set (kinematic)
+                d->qpos[j.qpos] = t;
+                d->qvel[j.dof] = 0.0;
+            }
+        }
+    }
+
     // ---- trained policies: observations -> network -> joint targets at the control rate, PD torques every step
     for (auto& rt : I.robots) {
         const RobotDesc* rd = nullptr;
@@ -1914,6 +1947,124 @@ bool PhysicsWorld::geomPose(int geom, glm::mat4& out) const {
     out = glm::mat4(glm::vec4((float)x[0], (float)x[3], (float)x[6], 0.0f), glm::vec4((float)x[1], (float)x[4], (float)x[7], 0.0f),
                     glm::vec4((float)x[2], (float)x[5], (float)x[8], 0.0f), glm::vec4((float)p[0], (float)p[1], (float)p[2], 1.0f));
     return true;
+}
+
+void PhysicsWorld::collisionGeoms(std::vector<CollisionGeom>& out) const {
+    out.clear();
+    const Impl& I = *impl_;
+    const mjModel* m = I.m;
+    if (!m) return;
+    for (int g = 0; g < m->ngeom; g++) {
+        if (m->geom_contype[g] == 0 && m->geom_conaffinity[g] == 0) continue;
+        if (m->geom_type[g] == mjGEOM_PLANE || (I.walkerBody >= 0 && m->geom_bodyid[g] == I.walkerBody)) continue;
+        out.push_back({g, m->geom_type[g] == mjGEOM_MESH});
+    }
+}
+
+bool PhysicsWorld::geomWire(int geom, std::vector<glm::vec3>& S) const {
+    const mjModel* m = impl_->m;
+    S.clear();
+    if (!m || geom < 0 || geom >= m->ngeom) return false;
+    const mjtNum* sz = m->geom_size + 3 * geom;
+    glm::vec3 s((float)sz[0], (float)sz[1], (float)sz[2]);
+    const float kPi2 = 6.2831853f;
+    auto arc = [&](glm::vec3 c, glm::vec3 u, glm::vec3 v, float a0, float a1, int n) {  // c + u cos a + v sin a
+        for (int i = 0; i < n; i++) {
+            float x0 = a0 + (a1 - a0) * i / n, x1 = a0 + (a1 - a0) * (i + 1) / n;
+            S.push_back(c + u * std::cos(x0) + v * std::sin(x0));
+            S.push_back(c + u * std::cos(x1) + v * std::sin(x1));
+        }
+    };
+    const glm::vec3 X(1, 0, 0), Y(0, 1, 0), Z(0, 0, 1);
+    switch (m->geom_type[geom]) {
+        case mjGEOM_BOX:
+            for (int i = 0; i < 8; i++)
+                for (int b = 1; b < 8; b <<= 1)
+                    if (!(i & b)) {
+                        int j = i | b;
+                        S.push_back(glm::vec3((i & 1) ? s.x : -s.x, (i & 2) ? s.y : -s.y, (i & 4) ? s.z : -s.z));
+                        S.push_back(glm::vec3((j & 1) ? s.x : -s.x, (j & 2) ? s.y : -s.y, (j & 4) ? s.z : -s.z));
+                    }
+            return true;
+        case mjGEOM_SPHERE:
+            arc(glm::vec3(0), X * s.x, Y * s.x, 0, kPi2, 32);
+            arc(glm::vec3(0), X * s.x, Z * s.x, 0, kPi2, 32);
+            arc(glm::vec3(0), Y * s.x, Z * s.x, 0, kPi2, 32);
+            return true;
+        case mjGEOM_ELLIPSOID:
+            arc(glm::vec3(0), X * s.x, Y * s.y, 0, kPi2, 32);
+            arc(glm::vec3(0), X * s.x, Z * s.z, 0, kPi2, 32);
+            arc(glm::vec3(0), Y * s.y, Z * s.z, 0, kPi2, 32);
+            return true;
+        case mjGEOM_CAPSULE:
+        case mjGEOM_CYLINDER: {
+            float r = s.x, h = s.y;
+            arc(Z * h, X * r, Y * r, 0, kPi2, 32);
+            arc(-Z * h, X * r, Y * r, 0, kPi2, 32);
+            for (glm::vec3 d : {X, -X, Y, -Y}) {
+                S.push_back(d * r + Z * h);
+                S.push_back(d * r - Z * h);
+            }
+            if (m->geom_type[geom] == mjGEOM_CAPSULE) {  // the rounded ends
+                arc(Z * h, X * r, Z * r, 0, kPi2 * 0.5f, 16);
+                arc(Z * h, Y * r, Z * r, 0, kPi2 * 0.5f, 16);
+                arc(-Z * h, X * r, -Z * r, 0, kPi2 * 0.5f, 16);
+                arc(-Z * h, Y * r, -Z * r, 0, kPi2 * 0.5f, 16);
+            }
+            return true;
+        }
+        case mjGEOM_MESH: {
+            int mesh = m->geom_dataid[geom];
+            if (mesh < 0) return false;
+            int va = m->mesh_vertadr[mesh];
+            std::vector<int> tris;  // vertex indices (relative to the mesh)
+            int ga = m->mesh_graphadr[mesh];
+            if (ga >= 0) {  // the convex hull: numvert, numface, vert_edgeadr, vert_globalid, edge_localid, face_globalid
+                const int* gr = m->mesh_graph + ga;
+                int nv = gr[0], nf = gr[1];
+                const int* faces = gr + 2 + nv + nv + (nv + 3 * nf);
+                tris.assign(faces, faces + 3 * nf);
+            } else {
+                int fa = m->mesh_faceadr[mesh], fn = m->mesh_facenum[mesh];
+                tris.assign(m->mesh_face + 3 * fa, m->mesh_face + 3 * (fa + fn));
+            }
+            auto vert = [&](int i) {
+                const float* p = m->mesh_vert + 3 * (va + i);
+                return glm::vec3(p[0], p[1], p[2]);
+            };
+            // sharp edges only: boundaries and edges between faces more than 20 degrees apart
+            std::unordered_map<uint64_t, std::pair<glm::vec3, int>> edges;  // edge -> first face normal, count
+            std::vector<std::pair<uint64_t, bool>> order;
+            for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+                glm::vec3 a = vert(tris[t]), b = vert(tris[t + 1]), c = vert(tris[t + 2]);
+                glm::vec3 n = glm::cross(b - a, c - a);
+                float l = glm::length(n);
+                if (l < 1e-12f) continue;
+                n /= l;
+                for (int e = 0; e < 3; e++) {
+                    int i0 = tris[t + e], i1 = tris[t + (e + 1) % 3];
+                    uint64_t key = ((uint64_t)std::min(i0, i1) << 32) | (uint32_t)std::max(i0, i1);
+                    auto it = edges.find(key);
+                    if (it == edges.end()) {
+                        edges.emplace(key, std::make_pair(n, 1));
+                        order.push_back({key, true});
+                    } else {
+                        it->second.second++;
+                        if (glm::dot(it->second.first, n) < 0.94f) it->second.second = 1000;  // sharp: keep
+                    }
+                }
+            }
+            for (auto& [key, first] : order) {
+                const auto& e = edges[key];
+                if (e.second != 2) {  // (2 = shared by two faces lying in one plane)
+                    S.push_back(vert((int)(key >> 32)));
+                    S.push_back(vert((int)(key & 0xFFFFFFFFu)));
+                }
+            }
+            return !S.empty();
+        }
+        default: return false;
+    }
 }
 
 bool PhysicsWorld::textureRGBA(int tex, int& w, int& h, std::vector<uint8_t>& rgba) const {

@@ -153,6 +153,7 @@ struct App {
     bool fullscreenRequest = false;
     bool showStats = true;
     bool showGizmo = true;
+    bool showCollision = false;  // collision shapes of every object and robot drawn as outlines
     bool showHelp = false;
     float frameTimes[240] = {};
     int frameTimeIndex = 0;

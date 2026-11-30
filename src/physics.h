@@ -122,6 +122,9 @@ struct RobotDesc {
     glm::vec3 command{0.0f};
     bool hidden = false;  // editor: not drawn and not pickable (still simulated)
     std::string folder;   // editor: Outliner group ("" = none)
+    // While simulating: joints the Robots page holds at a value (rad / m). Joints with a position servo use its
+    // command instead (ctrl); torque motors get a PD torque; joints without a motor are set directly. Not saved.
+    std::unordered_map<std::string, float> jointTarget;
 };
 enum class ActuatorKind { Motor, Position, Velocity, Other };
 const char* actuatorKindName(ActuatorKind k);
@@ -295,6 +298,15 @@ public:
     uint64_t modelGeneration() const { return generation_; }
     const std::vector<RobotVisual>& robotVisuals() const { return robotVisuals_; }
     bool geomPose(int geom, glm::mat4& m) const;
+    // Collision shapes (debug view): the geoms that collide (not the ground plane or the walker), and one geom's
+    // outline as line segments (pairs of points) in its own frame (place it with geomPose). Meshes: the convex hull
+    // MuJoCo collides with, only its sharp edges.
+    struct CollisionGeom {
+        int geom = -1;
+        bool mesh = false;
+    };
+    void collisionGeoms(std::vector<CollisionGeom>& out) const;
+    bool geomWire(int geom, std::vector<glm::vec3>& segments) const;
     bool geomMesh(int geom, std::vector<float>& positions, std::vector<float>& normals, std::vector<float>* uvs = nullptr) const;
     // Pixels of a MuJoCo texture as RGBA8 (rows top to bottom); false if it is not a 2D texture.
     bool textureRGBA(int texture, int& width, int& height, std::vector<uint8_t>& rgba) const;

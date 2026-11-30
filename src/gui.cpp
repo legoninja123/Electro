@@ -1517,12 +1517,26 @@ void robotPage(App& app) {
                 w.changed();
             }
         } else {
-            // simulating: live readout
-            ImGui::BeginDisabled();
-            float d = val * scale;
-            char fb[48];
-            snprintf(fb, sizeof(fb), hinge ? "%%.1f°   %+.0f°/s" : "%%.3f m   %+.2f m/s", w.jointVelocity(j) * scale);
-            ui::SliderFloat(j.name.c_str(), &d, lo * scale, hi * scale, fb, 0);
+            // simulating: drag to move the joint (its servo / motor drives it there, pushing what is in the way);
+            // shows the target, and where the joint is now. A trained policy keeps control of its robot.
+            const RobotActuator* servo = nullptr;
+            for (const RobotActuator& a : info->actuators)
+                if (a.joint == (int)k && a.kind == ActuatorKind::Position && !servo) servo = &a;
+            float target = val;
+            bool held = false;
+            if (auto t = rd->jointTarget.find(j.name); t != rd->jointTarget.end()) target = t->second, held = true;
+            else if (servo)
+                if (auto c = rd->ctrl.find(servo->name); c != rd->ctrl.end()) target = c->second, held = true;
+            bool policyDriven = (bool)w.robotPolicy(rd->id);
+            ImGui::BeginDisabled(policyDriven);
+            float d = target * scale;
+            char fb[64];
+            if (held) snprintf(fb, sizeof(fb), hinge ? "%%.1f°   now %.1f°" : "%%.3f m   now %.3f m", val * scale);
+            else snprintf(fb, sizeof(fb), hinge ? "%%.1f°" : "%%.3f m");
+            if (ui::SliderFloat(j.name.c_str(), &d, lo * scale, hi * scale, fb, 0)) {
+                if (servo) rd->ctrl[servo->name] = d / scale;
+                else rd->jointTarget[j.name] = d / scale;
+            }
             ImGui::EndDisabled();
         }
         if (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))) {
@@ -1534,6 +1548,17 @@ void robotPage(App& app) {
         ImGui::PopID();
     }
     if (!w.simulating()) ImGui::TextDisabled("Sliders set the starting pose (right-click a joint to plot it).");
+    else if (w.robotPolicy(rd->id)) ImGui::TextDisabled("A trained policy drives this robot: the sliders show its joints.");
+    else {
+        ImGui::TextDisabled("Drag a joint to move it while simulating.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Let go")) {  // (back to the starting-pose hold)
+            rd->jointTarget.clear();
+            for (const RobotActuator& a : info->actuators)
+                if (a.kind == ActuatorKind::Position) rd->ctrl.erase(a.name);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Release the joints you moved: servos go back to holding the starting pose");
+    }
 
     // ---- plot
     if (g_plot.robot == rd->id && g_plot.joint >= 0 && g_plot.joint < (int)info->joints.size()) {
@@ -2528,9 +2553,52 @@ void curvesWindow(App& app) {
     ImGui::End();
 }
 
+ImVec2 g_viewMin(0, 0), g_viewMax(0, 0);  // the free viewport area (the dock's central node)
+
+// Collision shapes of everything that collides, as outlines over the viewport (toolbar toggle, View menu).
+void collisionOverlay(App& app) {
+    if (!app.showCollision) return;
+    PhysicsWorld& w = app.physics;
+    static uint64_t gen = ~0ull;
+    static std::vector<PhysicsWorld::CollisionGeom> geoms;
+    static std::unordered_map<int, std::vector<glm::vec3>> meshWires;  // (meshes: built once per model)
+    if (gen != w.modelGeneration()) {
+        gen = w.modelGeneration();
+        meshWires.clear();
+    }
+    w.collisionGeoms(geoms);  // (primitives are rebuilt every frame: their sizes change while editing)
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    dl->PushClipRect(g_viewMin, g_viewMax, true);
+    const ImU32 col = IM_COL32(80, 235, 140, 200);
+    std::vector<glm::vec3> wire;
+    size_t budget = 400000;  // line segments a frame at most (huge scene colliders)
+    for (const PhysicsWorld::CollisionGeom& cg : geoms) {
+        const std::vector<glm::vec3>* segs = &wire;
+        if (cg.mesh) {
+            auto it = meshWires.find(cg.geom);
+            if (it == meshWires.end()) {
+                std::vector<glm::vec3> v;
+                w.geomWire(cg.geom, v);
+                it = meshWires.emplace(cg.geom, std::move(v)).first;
+            }
+            segs = &it->second;
+        } else if (!w.geomWire(cg.geom, wire)) continue;
+        glm::mat4 M;
+        if (!w.geomPose(cg.geom, M)) continue;
+        for (size_t i = 0; i + 1 < segs->size() && budget; i += 2, budget--) {
+            glm::vec2 a, b;
+            if (physapp::project(app, glm::vec3(M * glm::vec4((*segs)[i], 1.0f)), a) &&
+                physapp::project(app, glm::vec3(M * glm::vec4((*segs)[i + 1], 1.0f)), b))
+                dl->AddLine(ImVec2(a.x, a.y), ImVec2(b.x, b.y), col, 1.0f);
+        }
+    }
+    dl->PopClipRect();
+}
+
 // Selection box, grab line and crosshair drawn over the viewport.
 void physicsOverlay(App& app) {
     PhysicsWorld& w = app.physics;
+    collisionOverlay(app);
     tgizmo::draw(app);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();  // (under the panels)
     for (uint32_t sid : app.editor.bodies) {
@@ -2692,7 +2760,6 @@ void pageWindows(App& app) {
 
 // ---- docking: the panels dock around the viewport (its middle stays see-through); the first time (or after
 // View > Reset layout) the Outliner and Properties are docked on the right, UE5-style.
-ImVec2 g_viewMin(0, 0), g_viewMax(0, 0);  // the free viewport area (the dock's central node)
 
 void dockLayout(App& app, ImGuiID id, ImVec2 pos, ImVec2 size) {
     ImGui::DockBuilderRemoveNode(id);
@@ -2845,6 +2912,7 @@ void helpWindow(App& app) {
         row("H / Alt+H", "Hide the selection / show everything");
         row("F", "Frame the selection");
         row("F2 / double-click", "Rename (in the Outliner)");
+        row("Robots page during Play", "Drag a joint slider to move that joint (Let go releases it)");
         row("Ctrl+G / Ctrl+Shift+G", "Group the selection / take it out of its group");
         row("During Play", "Arrows/WASD walk, Space jump, RMB look, LMB grab, wheel push/pull");
         row("N", "Toggle properties");
@@ -3280,6 +3348,7 @@ void topBar(App& app) {
         }
         ImGui::MenuItem("Statistics", nullptr, &app.showStats);
         ImGui::MenuItem("Navigation gizmo", nullptr, &app.showGizmo);
+        ImGui::MenuItem("Collision shapes", nullptr, &app.showCollision);
         ImGui::Separator();
         viewMenuItems(app);
         ImGui::Separator();
@@ -3509,6 +3578,19 @@ void viewportToolbar(App& app) {
         drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), tools[i].icon, c, ImGui::GetFontSize() * 1.2f);
         if (hov) ImGui::SetTooltip("%s", tools[i].tip);
         ImGui::PopID();
+    }
+    {  // ---- display toggles
+        ImVec2 sp = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(bs, 6));
+        dl->AddLine(ImVec2(sp.x + 4, sp.y + 3), ImVec2(sp.x + bs - 4, sp.y + 3), IM_COL32(255, 255, 255, 30));
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##collision", ImVec2(bs, bs))) app.showCollision = !app.showCollision;
+        bool hov = ImGui::IsItemHovered(), on = app.showCollision;
+        if (on) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), col32(kAccent), 5.0f);
+        else if (hov) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 22), 5.0f);
+        drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), 0xec7c /*cube-transparent*/,
+                 on || hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(200, 200, 200, 255), ImGui::GetFontSize() * 1.2f);
+        if (hov) ImGui::SetTooltip("Show collision shapes (%s)\nThe shapes physics uses for every object and robot", on ? "on" : "off");
     }
     ImGui::End();
     ImGui::PopStyleVar(3);

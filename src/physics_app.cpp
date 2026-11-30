@@ -296,6 +296,8 @@ void pause(App& a) { a.physics.pause(); }
 
 void stop(App& a) {
     a.physics.reset();
+    for (const RobotDesc& r : a.physics.robots())  // (joints held from the Robots page let go)
+        if (RobotDesc* d = a.physics.findRobot(r.id)) d->jointTarget.clear();
     a.physDrag = {};
     if (a.physCameraSaved) {
         a.camera = a.physSavedCamera;

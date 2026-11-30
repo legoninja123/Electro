@@ -645,6 +645,16 @@ Caches that depend on scene changes:
   key callback; prints `OUTLINER PASSED`.
 - Test: `--grid 1 --phys-script editor --capture x.bmp --capture-frames 90` prints `EDITOR ... ok` lines and
   `EDITOR PASSED`.
+- **Joints while simulating:** the Robots page's joint sliders stay live during Play. A joint with a position servo
+  gets its command (`ctrl`); otherwise `RobotDesc::jointTarget` (not saved, cleared on Stop): torque motors get a
+  critically damped PD torque at 6 Hz from `dof_M0` (clamped to the motor's range), joints without a motor are
+  set directly. "Let go" releases them. Disabled while a trained policy drives the robot. Test:
+  `--robot <go2> --phys-script simjoint` (`SIMJOINT ... ok`).
+- **Collision shapes** (toolbar toggle under the tools, View > Collision shapes): `PhysicsWorld::collisionGeoms`
+  (every colliding geom except the ground plane and the walker, scene colliders included) and `geomWire` (outline
+  segments in the geom frame: primitives, and for meshes the convex hull MuJoCo collides with, sharp edges only),
+  drawn by `collisionOverlay` on the background draw list (mesh outlines cached per model generation).
+  `--phys-script collision` turns it on for captures.
 - `importRobot()` places a robot where the view centre hits the floor.
 
 ### 7.8 ID ranges (renderer meshes and instances)
@@ -697,7 +707,8 @@ scene bounds.
   Save As, Import (robot, merge another scene), Export (MuJoCo model XML, screenshots). Ctrl+N / Ctrl+O / Ctrl+S /
   Ctrl+Shift+S arrive as `App::fileRequest` (the key callback) and run in the frame (`fileRequests`). Unsaved =
   `editor.version != App::sceneSavedVersion`; New / Open ask "Save changes?" (`unsavedModal`) and clear the undo
-  history. Recent files and the open scene's path: `%APPDATA%\Electroecent.txt`; the window title shows the
+  history. Recent files and the open scene's path: `%APPDATA%\Electro
+ecent.txt`; the window title shows the
   scene name. Test: `--robot <go2> --phys-script scenefile` (`SCENEFILE PASSED`); `--phys-script menu` opens a
   top-bar menu for UI captures (`BRT_MENU_X`).
 - Icons: Phosphor, Fill weight (assets/fonts/phosphor: Phosphor-Fill.ttf from @phosphor-icons/web 2.1.2, MIT
