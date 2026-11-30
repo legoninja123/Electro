@@ -596,6 +596,20 @@ void update(App& a, float dt) {
     }
     if (showGround)
         list.push_back({kGroundMesh, kGroundMesh, glm::translate(glm::mat4(1.0f), glm::vec3(0, 0, w.settings.groundHeight))});
+    // Things at rest still move by rounding noise every step (a robot holding its pose, a box on the floor). A move
+    // smaller than 0.02 mm / 0.001 degrees keeps the last transform, so the renderer does not see a moving object and
+    // keeps its cached shadows (re-rendering the static scene's shadows around a resting robot each frame halved
+    // the frame rate in big scenes).
+    if (list.size() == a.physLastInstances.size())
+        for (size_t i = 0; i < list.size(); i++) {
+            InstanceDesc& x = list[i];
+            const InstanceDesc& y = a.physLastInstances[i];
+            if (x.id != y.id) continue;
+            float d = 0.0f;
+            for (int c = 0; c < 4; c++)
+                for (int r = 0; r < 3; r++) d = std::max(d, std::fabs(x.model[c][r] - y.model[c][r]));
+            if (d < 2e-5f) x.model = y.model;
+        }
     bool same = list.size() == a.physLastInstances.size();
     for (size_t i = 0; same && i < list.size(); i++) {
         const InstanceDesc &x = list[i], &y = a.physLastInstances[i];

@@ -10,6 +10,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <sstream>
+#include <fstream>
 #include <chrono>
 #include <cstdarg>
 #include <cmath>
@@ -83,7 +85,27 @@ struct RobotJob {  // what a background compile needs to know about each robot
     std::string path;
     glm::vec3 pos;
     float yaw;
+    bool grip = false;   // PhysicsSettings::gripAssist
+    int noslip = 0;
 };
+
+// Grip assist on a fixed-base robot's colliding parts: torsional friction (condim 4), at least friction 1, stiffer
+// and harder contacts. Only ever raises what the file has. Returns false for a floating-base robot (left as is).
+static bool gripContacts(mjSpec* c) {
+    for (mjsElement* je = mjs_firstElement(c, mjOBJ_JOINT); je; je = mjs_nextElement(c, je))
+        if (mjs_asJoint(je)->type == mjJNT_FREE) return false;
+    for (mjsElement* ge = mjs_firstElement(c, mjOBJ_GEOM); ge; ge = mjs_nextElement(c, ge)) {
+        mjsGeom* g = mjs_asGeom(ge);
+        if (g->contype == 0 && g->conaffinity == 0) continue;
+        g->condim = std::max(g->condim, 4);
+        g->friction[0] = std::max(g->friction[0], 1.0);
+        g->friction[1] = std::max(g->friction[1], 0.02);
+        if (g->solref[0] > 0.005) g->solref[0] = 0.005;  // (time constant; MuJoCo keeps it >= 2 steps)
+        g->solimp[0] = std::max(g->solimp[0], 0.95);
+        g->solimp[1] = std::max(g->solimp[1], 0.99);
+    }
+    return true;
+}
 
 // A robot file as a spec, ready to attach. URDFs are fixed up first (urdf_fix.h); then, from a test compile of
 // the file alone: visual-only geoms carry no mass, collision copies of visible shapes are hidden (group 3), every
@@ -172,16 +194,109 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
             centred++;
         }
     if (centred) warn += std::to_string(centred) + " joint(s) start mid-range (their zero is at a limit). ";
-    // motors
+    // URDF <mimic>: the joint follows another (q = offset + multiplier * q_other), as a joint equality; it gets no
+    // motor of its own (two-finger grippers close together from one command)
+    std::unordered_map<std::string, bool> mimicking;
+    {
+        std::ifstream in(file);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        std::string txt = ss.str();
+        auto attr = [](const std::string& tag, const char* name) {
+            std::string key = std::string(name) + "=\"";
+            size_t p = tag.find(key);
+            if (p == std::string::npos) return std::string();
+            p += key.size();
+            size_t q = tag.find('"', p);
+            return q == std::string::npos ? std::string() : tag.substr(p, q - p);
+        };
+        for (size_t p = txt.find("<joint"); p != std::string::npos; p = txt.find("<joint", p + 6)) {
+            size_t headEnd = txt.find('>', p);
+            if (headEnd == std::string::npos) break;
+            if (txt[headEnd - 1] == '/') continue;  // (<joint .../> has no children)
+            size_t end = txt.find("</joint>", headEnd);
+            if (end == std::string::npos) break;
+            std::string head = txt.substr(p, headEnd - p), body = txt.substr(headEnd, end - headEnd);
+            size_t mp = body.find("<mimic");
+            if (mp == std::string::npos) continue;
+            std::string mimic = body.substr(mp, body.find('>', mp) - mp);
+            std::string name = attr(head, "name"), other = attr(mimic, "joint");
+            if (name.empty() || other.empty() || mj_name2id(m, mjOBJ_JOINT, name.c_str()) < 0 ||
+                mj_name2id(m, mjOBJ_JOINT, other.c_str()) < 0)
+                continue;
+            std::string mul = attr(mimic, "multiplier"), off = attr(mimic, "offset");
+            mjsEquality* eq = mjs_addEquality(s, nullptr);
+            eq->type = mjEQ_JOINT;
+            mjs_setString(eq->name1, name.c_str());
+            mjs_setString(eq->name2, other.c_str());
+            for (int k = 0; k < 11; k++) eq->data[k] = 0.0;
+            eq->data[0] = off.empty() ? 0.0 : atof(off.c_str());
+            eq->data[1] = mul.empty() ? 1.0 : atof(mul.c_str());
+            eq->solref[0] = 0.005;  // (stiff: the fingers stay together under grip forces)
+            eq->solref[1] = 1.0;
+            eq->solimp[0] = 0.95;
+            eq->solimp[1] = 0.99;
+            mimicking[name] = true;
+        }
+        if (!mimicking.empty()) warn += std::to_string(mimicking.size()) + " mimic joint(s) coupled. ";
+    }
+    // motors: position servos, as stiff as the load needs. Each one is the stiffest of: an 8 Hz response for its own
+    // inertia; holding its part of the arm plus a 0.3 kg payload within ~1 degree (2 mm on a slide); and, on the last
+    // joint of a chain (a gripper finger), squeezing with ~15 N. Rotor inertia (armature) is added where a stiff
+    // servo on a light part would be numerically unstable (kept under 0.3 rad per step at 250 Hz).
     if (m->nu == 0) {
         int added = 0;
+        mjData* dk = mj_makeData(m);
+        mj_kinematics(m, dk);
+        mj_comPos(m, dk);
+        auto descendant = [&](int b, int of) {  // body b is in the subtree of body `of`
+            for (; b > 0; b = m->body_parentid[b])
+                if (b == of) return true;
+            return false;
+        };
         for (int j = 0; j < m->njnt; j++) {
             int t = m->jnt_type[j];
             const char* jn = mj_id2name(m, mjOBJ_JOINT, j);
-            if ((t != mjJNT_HINGE && t != mjJNT_SLIDE) || !jn) continue;
+            if ((t != mjJNT_HINGE && t != mjJNT_SLIDE) || !jn || mimicking.count(jn)) continue;
+            int body = m->jnt_bodyid[j];
+            const mjtNum* ax = dk->xaxis + 3 * j;
+            const mjtNum* an = dk->xanchor + 3 * j;
+            auto lever = [&](const mjtNum* p) {  // distance from the joint axis
+                mjtNum d[3] = {p[0] - an[0], p[1] - an[1], p[2] - an[2]};
+                mjtNum along = d[0] * ax[0] + d[1] * ax[1] + d[2] * ax[2];
+                mjtNum r[3] = {d[0] - along * ax[0], d[1] - along * ax[1], d[2] - along * ax[2]};
+                return std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+            };
+            double rCom = std::max(lever(dk->subtree_com + 3 * body), 0.02), rFar = 0.02;
+            bool leaf = true;
+            for (int b = 1; b < m->nbody; b++)
+                if (descendant(b, body)) {
+                    rFar = std::max(rFar, (double)lever(dk->xpos + 3 * b));
+                    for (int g = m->body_geomadr[b]; g >= 0 && g < m->body_geomadr[b] + m->body_geomnum[b]; g++)
+                        rFar = std::max(rFar, (double)lever(dk->geom_xpos + 3 * g));
+                }
+            for (int j2 = 0; j2 < m->njnt; j2++)
+                if (j2 != j && (m->jnt_type[j2] == mjJNT_HINGE || m->jnt_type[j2] == mjJNT_SLIDE) && descendant(m->jnt_bodyid[j2], body) &&
+                    !mimicking.count(mj_id2name(m, mjOBJ_JOINT, j2) ? mj_id2name(m, mjOBJ_JOINT, j2) : ""))
+                    leaf = false;
+            const double g = 9.81, payload = 0.3, grip = 15.0;
+            double mass = m->body_subtreemass[body];
             double I = std::max(m->dof_M0[m->jnt_dofadr[j]], 1e-5);
             double w = 2.0 * 3.14159265358979 * 8.0;
-            double kp = I * w * w, kv = 2.0 * std::sqrt(kp * I);
+            double kp = I * w * w;
+            if (t == mjJNT_HINGE) {
+                kp = std::max(kp, (mass * rCom + payload * rFar) * g / 0.02);
+                if (leaf) kp = std::max(kp, grip * rFar / 0.05);
+            } else {
+                kp = std::max(kp, (mass + payload) * g / 0.002);
+                if (leaf) kp = std::max(kp, grip / 0.002);
+            }
+            static const bool oldServos = std::getenv("BRT_OLD_SERVOS") != nullptr;  // (A/B tests: inertia-only servos)
+            if (oldServos) kp = I * w * w;
+            double dtRef = 0.004, armature = oldServos ? 0.0 : std::max(0.0, kp * (dtRef / 0.3) * (dtRef / 0.3) - I);
+            if (armature > 0.0)
+                if (mjsJoint* js = mjs_asJoint(mjs_findElement(s, mjOBJ_JOINT, jn))) js->armature = std::max(js->armature, armature);
+            double kv = 2.0 * std::sqrt(kp * (I + armature));
             mjsActuator* a = mjs_addActuator(s, nullptr);
             mjs_setName(a->element, jn);
             a->trntype = mjTRN_JOINT;
@@ -199,6 +314,7 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
             }
             added++;
         }
+        mj_deleteData(dk);
         if (added) warn += std::to_string(added) + " position motor(s) added (the file has none). ";
     }
     mj_deleteModel(m);
@@ -254,6 +370,8 @@ struct PhysicsWorld::Impl {
         std::vector<int> jointIds;         // model joint id of info.joints[k]
         std::vector<float> defaultQ;       // file's starting value of info.joints[k] (first coordinate)
         std::vector<float> holdTarget;     // position servos without a command hold the starting pose
+        std::vector<double> servoCmd;      // position servos: the command as it ramps toward the target (servoSpeed)
+        double servoTime = -1.0;           // sim time of the last ramp step (a reset starts it over)
         // trained policy driving the robot (RobotDesc::policy)
         bool polBound = false;
         std::string polPath, polError;
@@ -681,6 +799,10 @@ static CompileResult compileModel(std::string xml, std::shared_ptr<const std::ve
                 continue;
             }
             children.push_back(c);
+            if (rb.grip && gripContacts(c)) {  // (an arm: grasp-friendly solver options for the whole scene)
+                spec->option.impratio = std::max(spec->option.impratio, 10.0);
+                spec->option.noslip_iterations = std::max(spec->option.noslip_iterations, rb.noslip);
+            }
             mjsBody* world = mjs_findBody(spec, "world");
             mjsFrame* f = mjs_addFrame(world, nullptr);
             f->pos[0] = rb.pos.x, f->pos[1] = rb.pos.y, f->pos[2] = rb.pos.z;
@@ -735,7 +857,8 @@ void PhysicsWorld::requestCompile(bool fresh) {
     I.jobSpawn = walkerSpawn_;
     auto pieces = settings.sceneCollision ? scenePieces_ : nullptr;
     I.jobRobots.clear();
-    for (const RobotDesc& rd : robots_) I.jobRobots.push_back({rd.id, rd.path, rd.position, rd.yaw});
+    for (const RobotDesc& rd : robots_)
+        I.jobRobots.push_back({rd.id, rd.path, rd.position, rd.yaw, settings.gripAssist, std::clamp(settings.noslipIterations, 0, 50)});
     I.job = std::async(std::launch::async, compileModel, buildXml(withWalker), pieces, settings.groundFriction, I.jobRobots);
 }
 
@@ -984,6 +1107,8 @@ uint64_t PhysicsWorld::structureKey(bool withWalker) const {
     mix(&settings.ground, sizeof(bool));
     mix(&settings.sceneCollision, sizeof(bool));
     mix(&settings.sleep, sizeof(bool));
+    mix(&settings.gripAssist, sizeof(bool));
+    mix(&settings.noslipIterations, sizeof(int));
     mix(&sceneVersion_, sizeof(sceneVersion_));
     if (withWalker) {
         mix(&walkerSpawn_, 12);
@@ -1291,6 +1416,27 @@ void PhysicsWorld::applyControls() {
             }
         }
     }
+
+    // ---- position servos: the command ramps toward its target at a limited joint speed (PhysicsSettings::servoSpeed)
+    if (settings.servoSpeed > 0.0f)
+        for (auto& rt : I.robots) {
+            if (rt.pol) continue;  // (a trained policy commands its robot as it was trained)
+            size_t n = rt.info.actuators.size();
+            bool restart = rt.servoCmd.size() != n || d->time < rt.servoTime || rt.servoTime < 0.0;
+            if (restart) rt.servoCmd.assign(n, 0.0);
+            double dt = rt.servoTime >= 0.0 && !restart ? d->time - rt.servoTime : 0.0;
+            rt.servoTime = d->time;
+            for (size_t k = 0; k < n; k++) {
+                const RobotActuator& a = rt.info.actuators[k];
+                if (a.kind != ActuatorKind::Position || a.joint < 0) continue;
+                const RobotJoint& j = rt.info.joints[a.joint];
+                if (restart) rt.servoCmd[k] = j.qpos >= 0 ? d->qpos[j.qpos] : d->ctrl[a.index];  // (from where it is)
+                double vmax = (j.type == 2 ? 0.3 : 2.0) * settings.servoSpeed;
+                double step = vmax * std::max(dt, m->opt.timestep);
+                rt.servoCmd[k] += std::clamp((double)d->ctrl[a.index] - rt.servoCmd[k], -step, step);
+                d->ctrl[a.index] = rt.servoCmd[k];
+            }
+        }
 
     // ---- trained policies: observations -> network -> joint targets at the control rate, PD torques every step
     for (auto& rt : I.robots) {

@@ -1131,6 +1131,102 @@ int main(int argc, char** argv) {
             // "simjoint": joints held from the Robots page while simulating reach their targets (Go2: torque motors).
             // "collision": collision shapes shown (UI capture).
             if (app.opt.physScript == "collision") app.showCollision = true;
+            // "grip": the first robot (tools/tests/grip_test.urdf) closes its fingers on a 5 cm, 0.2 kg cube and lifts it
+            // 15 cm; prints where the cube ends up. BRT_GRIP_OFF=1: without grip assist (comparison).
+            if (app.opt.physScript == "grip" && !app.physics.robots().empty()) {
+                static uint64_t f0 = 0;
+                static uint32_t cube = 0;
+                PhysicsWorld& w = app.physics;
+                RobotDesc* r = w.findRobot(w.robots().front().id);
+                const RobotInfo* info = r ? w.robotInfo(r->id) : nullptr;
+                if (info && !f0 && !w.compiling()) {
+                    const char* off = std::getenv("BRT_GRIP_OFF");
+                    w.settings.gripAssist = !(off && off[0] == '1');
+                    r->initPose["finger_l"] = r->initPose["finger_r"] = r->initPose["lift"] = 0.0f;  // (open, down)
+                    w.settings.walker = false;
+                    bool sphere = std::getenv("BRT_GRIP_SPHERE") != nullptr;  // (a ball: rolls out of a weak grip)
+                    cube = w.add(sphere ? ShapeType::Sphere : ShapeType::Box, r->position + glm::vec3(0.0f, 0.0f, 0.0255f));
+                    PhysicsObject* o = w.find(cube);
+                    o->size = glm::vec3(0.025f);
+                    o->mass = std::getenv("BRT_GRIP_MASS") ? (float)atof(std::getenv("BRT_GRIP_MASS")) : 0.2f;
+                    o->color = glm::vec3(0.9f, 0.4f, 0.2f);
+                    w.changed();
+                    app.camera.pivot = r->position + glm::vec3(0, 0, 0.15f);
+                    f0 = frameIndex;
+                } else if (f0 && frameIndex == f0 + 20) {
+                    if (PhysicsObject* o = w.find(cube)) {  // (under the gripper where it is now: test hooks may move it)
+                        o->position = r->position + glm::vec3(0.0f, 0.0f, 0.0255f);
+                        w.changed();
+                    }
+                    physapp::play(app);
+                } else if (f0 && w.simulating() && w.simTime() > 0.3 && !r->ctrl.count("finger_l")) {
+                    r->ctrl["finger_l"] = 0.03f;  // close (the cube stops them at 0.01)
+                } else if (f0 && std::getenv("BRT_GRIP_TRACE") && w.simulating() && cube) {
+                    static double lastT = -1.0;
+                    if (w.simTime() - lastT > 0.1) {
+                        lastT = w.simTime();
+                        glm::vec3 p;
+                        glm::quat q;
+                        w.pose(cube, p, q);
+                        float fl = 0;
+                        for (const RobotJoint& j : info->joints)
+                            if (j.name == "finger_l") fl = w.jointPosition(j);
+                        printf("TRACE t=%.2f cube=(%.3f %.3f %.3f) rel=(%.3f %.3f) finger_l=%.4f%c", w.simTime(), p.x, p.y, p.z, p.x - r->position.x,
+                               p.y - r->position.y, fl, 10);
+                    }
+                }
+                if (f0 && w.simulating() && w.simTime() > 1.0 && !r->ctrl.count("lift")) {
+                    r->ctrl["lift"] = 0.15f;
+                } else if (f0 && w.simulating() && w.simTime() > 3.0 && info && cube) {
+                    float fl = 0, fr = 0, lift = 0;
+                    for (const RobotJoint& j : info->joints) {
+                        if (j.name == "finger_l") fl = w.jointPosition(j);
+                        if (j.name == "finger_r") fr = w.jointPosition(j);
+                        if (j.name == "lift") lift = w.jointPosition(j);
+                    }
+                    glm::vec3 p;
+                    glm::quat q;
+                    w.pose(cube, p, q);
+                    float rise = p.z - 0.025f - r->position.z;
+                    printf("GRIP assist=%d lift=%.3f finger_l=%.4f finger_r=%.4f (mimic %s) cube_rise=%.3f -> %s%c", (int)w.settings.gripAssist,
+                           lift, fl, fr, std::fabs(fl - fr) < 0.003f ? "ok" : "FAIL", rise, rise > 0.12f ? "HELD" : "DROPPED", 10);
+                    fflush(stdout);
+                    cube = 0;  // (once)
+                }
+            }
+            // "perf": frame rate while editing, then while simulating (robots / objects from the command line).
+            if (app.opt.physScript == "perf" && std::getenv("BRT_COLLISION")) app.showCollision = true;
+            if (app.opt.physScript == "perf") {
+                static uint64_t f0 = 0;
+                static int stage = 0;
+                uint64_t startAt = std::getenv("BRT_PERF_START") ? (uint64_t)atoi(std::getenv("BRT_PERF_START")) : 60;
+                if (stage == 0 && frameIndex > startAt && !app.physics.compiling()) {
+                    printf("PERF edit fps=%.1f cpu=%.2f gpu=%.2f%c", app.fps, app.cpuMs, app.renderer.gpuMs, 10);
+                    printf("PERF edit passes");
+                    for (uint32_t i = 0; i < Renderer::kTimers - 1; i++) printf(" %s=%.2f", Renderer::kTimerNames[i], app.renderer.passMs[i]);
+                    printf("%c", 10);
+                    physapp::play(app);
+                    f0 = frameIndex, stage = 1;
+                } else if (stage == 1 && frameIndex == f0 + 240) {
+                    printf("PERF colliders=%zu%c", app.physics.sceneColliderCount(), 10);
+                    printf("PERF sim passes");
+                    for (uint32_t i = 0; i < Renderer::kTimers - 1; i++) printf(" %s=%.2f", Renderer::kTimerNames[i], app.renderer.passMs[i]);
+                    printf("%c", 10);
+                    for (const RobotDesc& rr : app.physics.robots())
+                        if (const RobotInfo* ri = app.physics.robotInfo(rr.id))
+                            for (const RobotJoint& j : ri->joints) {
+                                auto ip = rr.initPose.find(j.name);
+                                if (ip != rr.initPose.end())
+                                    printf("PERF joint %s start=%.3f now=%.3f vel=%.3f%c", j.name.c_str(), ip->second, app.physics.jointPosition(j),
+                                           app.physics.jointVelocity(j), 10);
+                            }
+                    printf("PERF sim fps=%.1f cpu=%.2f gpu=%.2f step_ms=%.2f steps/frame=%d contacts=%d rt=%.2f%c", app.fps, app.cpuMs,
+                           app.renderer.gpuMs, app.physics.stepMs(), app.physics.stepsLastFrame(), app.physics.contactCount(),
+                           app.physics.realtimeFactor(), 10);
+                    fflush(stdout);
+                    stage = 2;
+                }
+            }
             // "playview": Play keeps the view; Shift+P (first person) moves it and Stop brings it back.
             if (app.opt.physScript == "playview") {
                 static int stage = 0;

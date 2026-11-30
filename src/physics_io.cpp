@@ -16,6 +16,7 @@ bool PhysicsWorld::save(const std::string& path) const {
     fprintf(f, "player %d %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", (int)s.walker, s.walkerHeight, s.walkerRadius, s.walkerMass,
             s.walkSpeed, s.jumpSpeed, s.pushStrength, s.dragStiffness);
     fprintf(f, "perf %d %.9g\n", (int)s.maxSpeed, s.renderHz);
+    fprintf(f, "grip %d %d %.9g\n", (int)s.gripAssist, s.noslipIterations, s.servoSpeed);
     for (const RobotDesc& r : robots_) {
         if (r.transient) continue;
         fprintf(f, "robot %.9g %.9g %.9g %.9g %s\n", r.position.x, r.position.y, r.position.z, r.yaw, r.path.c_str());
@@ -98,6 +99,11 @@ bool PhysicsWorld::load(const std::string& path) {
             if (tag == "rpose") robs.back().initPose[name] = a;
             else if (tag == "rctrl") robs.back().ctrl[name] = a;
             else robs.back().gains[name] = glm::vec2(a, b);
+        } else if (tag == "grip") {
+            int on = 1;
+            ls >> on >> s.noslipIterations;
+            if (!(ls >> s.servoSpeed)) s.servoSpeed = 1.0f;
+            s.gripAssist = on != 0;
         } else if (tag == "perf") {
             int ms = 0;
             ls >> ms >> s.renderHz;

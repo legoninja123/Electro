@@ -653,6 +653,30 @@ Caches that depend on scene changes:
   critically damped PD torque at 6 Hz from `dof_M0` (clamped to the motor's range), joints without a motor are
   set directly. "Let go" releases them. Disabled while a trained policy drives the robot. Test:
   `--robot <go2> --phys-script simjoint` (`SIMJOINT ... ok`).
+- **Grasping (2026-11-29)**, for any robot, not one model:
+  - *Servos added to URDFs without motors* (`loadRobotSpec`): stiffness is the largest of an 8 Hz response for the
+    joint's inertia, holding its subtree plus a 0.3 kg payload within ~1 degree / 2 mm, and on the last joint of a
+    chain (a finger) a ~15 N squeeze; armature is added so stiff servos on light parts stay stable (<= 0.3 rad a
+    step at 250 Hz); critically damped. The old inertia-only servos gave a finger ~0.01 N*m: nothing was held.
+    `BRT_OLD_SERVOS=1` brings them back for A/B tests.
+  - *Servo speed* (`PhysicsSettings::servoSpeed`, Physics page): position-servo commands ramp at 2 rad/s / 0.3 m/s
+    x the factor (0 = instant) from where the joint is (`RobotRt::servoCmd`); skipped for policy-driven robots. A
+    step command used to throw the arm hard enough to tear a held 1 kg object out of the grip.
+  - *Grip assist* (`gripAssist`, `noslipIterations`, saved as `grip` in scene files): for fixed-base robots only
+    (`gripContacts`: no free joint), robot collision geoms get condim 4 (torsional friction), friction >= 1, solref
+    0.005, solimp 0.95/0.99, and the scene gets impratio 10 and MuJoCo's no-slip pass. Legged robots keep the
+    contacts their policies were trained with.
+  - *URDF `<mimic>`* becomes a stiff joint equality (q = offset + multiplier * q_other); the mimicking joint gets no
+    motor.
+  - Test: `--no-test-scene --robot tools/tests/grip_test.urdf --phys-script grip --capture-frames 2400` (a gripper
+    with a mimic finger lifts a 5 cm cube 15 cm; `BRT_GRIP_OFF=1`, `BRT_GRIP_SPHERE=1`, `BRT_GRIP_MASS=1.0`). Results:
+    before: dropped; now held with 0-1 mm slip with grip assist (0.2 kg cube, 0.5 kg ball, 1 kg cube).
+- **Frame rate while simulating:** measured with the user's Blender scene (8078 static colliders) + the Braccio:
+  44 fps editing, 47 fps simulating; physics ~0.7 ms a frame on its worker; the lighting pass of that scene
+  (14-17 ms) sets the frame rate. Ultra performance / Physics as fast as possible redraws at `renderHz` (30) on
+  purpose; the viewport header says so in yellow. Resting objects no longer count as moving for the shadow caches
+  (moves under 0.02 mm / 0.001 degree keep the last transform, `physapp::update`). `--phys-script perf`
+  (`BRT_PERF_START`, `BRT_COLLISION`) prints fps, pass timings, physics cost and joint drift.
 - **Collision shapes** (toolbar toggle under the tools, View > Collision shapes): `PhysicsWorld::collisionGeoms`
   (every colliding geom except the ground plane and the walker, scene colliders included) and `geomWire` (outline
   segments in the geom frame: primitives, and for meshes the convex hull MuJoCo collides with, sharp edges only),

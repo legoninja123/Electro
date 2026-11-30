@@ -1247,6 +1247,15 @@ void physicsPage(App& app) {
         changed = true;
     }
     changed |= ui::SliderInt("Iterations", &ps.iterations, 4, 200);
+    changed |= ui::Checkbox("Grip assist", &ps.gripAssist);
+    helpMarker("For robot arms picking things up: a no-slip solver pass and grasp-friendly friction (held objects "
+               "do not creep out of the grip), torsional friction and stiffer contacts on the arm's parts. Applies to "
+               "robots fixed to the ground; legged robots keep the contacts they were trained with.");
+    if (ps.gripAssist) changed |= ui::SliderInt("No-slip passes", &ps.noslipIterations, 0, 20);
+    ui::SliderFloat("Servo speed", &ps.servoSpeed, 0.0f, 5.0f, ps.servoSpeed > 0.0f ? "%.2fx" : "instant");
+    helpMarker("How fast position servos move to a new command: 1x = 2 rad/s (115 deg/s) on hinges, 0.3 m/s on slides. "
+               "Real servos have a top speed; jumping instantly throws the arm and tears held objects out of the grip. "
+               "0 = instant (the old behaviour). Trained policies are not affected.");
     changed |= ui::Checkbox("Ground plane", &ps.ground);
     if (ps.ground) {
         ImGui::SameLine();
@@ -3538,11 +3547,17 @@ void viewportHeader(App& app) {
 
     // ---- right: frame rate
     {
-        char fps[48];
-        snprintf(fps, sizeof(fps), "%.0f fps", app.fps);
+        char fps[96];
+        bool fast = w.settings.maxSpeed && w.simulating();  // (the redraw rate is capped on purpose: say so)
+        if (fast) snprintf(fps, sizeof(fps), "Fast physics: redraw %.0f Hz   %.0f fps", w.settings.renderHz, app.fps);
+        else snprintf(fps, sizeof(fps), "%.0f fps", app.fps);
         float tw = ImGui::CalcTextSize(fps).x;
         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 10, ImGui::GetWindowWidth() - tw - 14));
-        ImGui::TextDisabled("%s", fps);
+        if (fast) ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.25f, 1), "%s", fps);
+        else ImGui::TextDisabled("%s", fps);
+        if (fast && ImGui::IsItemHovered())
+            ImGui::SetTooltip("Ultra performance / Physics as fast as possible: the window is redrawn %.0f times a second and the "
+                              "rest of the time goes to physics. Turn it off (lightning button) for a smooth view.", w.settings.renderHz);
     }
     ImGui::End();
     ImGui::PopStyleVar();

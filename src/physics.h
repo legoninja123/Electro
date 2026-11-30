@@ -99,6 +99,15 @@ struct PhysicsSettings {
     float dragStiffness = 15.0f; // mouse drag spring (natural frequency, 1/s)
     // Training: physics runs as fast as the CPU allows (not real time); the window is redrawn renderHz times a
     // second and every millisecond in between goes to physics.
+    // Grasping (scenes with a fixed-base robot, e.g. an arm): MuJoCo's no-slip pass and a high friction impedance
+    // ratio (held objects do not creep out of a grip), torsional friction and stiffer contacts on the robot's parts
+    // (a pinched object does not spin or sink in). Legged robots are left as trained.
+    bool gripAssist = true;
+    int noslipIterations = 4;
+    // Position servos move toward their command at a limited joint speed (x 2 rad/s on hinges, x 0.3 m/s on
+    // slides) instead of jumping: a step command no longer throws the arm (and tears a held object out of the
+    // grip). 0 = instant.
+    float servoSpeed = 1.0f;
     bool sleep = true;            // bodies at rest stop costing solver time
     bool maxSpeed = false;
     float renderHz = 30.0f;
