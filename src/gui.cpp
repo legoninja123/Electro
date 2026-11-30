@@ -3913,22 +3913,30 @@ void viewportToolbar(App& app) {
 // Physics warnings in plain words (bottom left of the viewport while simulating). Events (a slip, an overlap,
 // instability) go into a log that stays until Clear or Stop, with when they last happened and how often; states (a
 // joint on its limit, a blocked servo, a motor at full force) are listed while they last. Click one to select it.
+struct HealthEntry {
+    PhysicsIssue issue;
+    double firstReal = 0.0, lastReal = 0.0;  // ImGui time
+    double simTime = 0.0;                    // simulation time it last happened
+    int count = 0;
+    bool active = false;  // seen in the last check
+};
+std::map<std::string, HealthEntry> g_healthLog;
+std::vector<std::pair<double, PhysicsIssue::Kind>> g_healthMarks;  // events on the timeline (sim time)
+float g_timelineH = 0.0f;
+
 void healthPanel(App& app) {
-    struct Entry {
-        PhysicsIssue issue;
-        double firstReal = 0.0, lastReal = 0.0;  // ImGui time
-        double simTime = 0.0;                    // simulation time it last happened
-        int count = 0;
-        bool active = false;  // seen in the last check
-    };
-    static std::map<std::string, Entry> log;
+    using Entry = HealthEntry;
+    auto& log = g_healthLog;
     static bool collapsed = false;
     PhysicsWorld& w = app.physics;
     double now = ImGui::GetTime();
     if (!w.simulating()) {
         log.clear();
+        g_healthMarks.clear();
         return;
     }
+    if (w.state() == SimState::Playing)  // (after a rewind the old future is replaced: its marks go)
+        while (!g_healthMarks.empty() && g_healthMarks.back().first > w.simTime() + 1e-6) g_healthMarks.pop_back();
     auto isEvent = [](const PhysicsIssue& i) {
         return i.kind == PhysicsIssue::Slipping || i.kind == PhysicsIssue::Overlap || i.kind == PhysicsIssue::Unstable;
     };
@@ -3944,6 +3952,7 @@ void healthPanel(App& app) {
             bool fresh = e.count == 0 || (now - e.lastReal) > 0.5;  // (a new occurrence, not the same one going on)
             if (e.count == 0) e.firstReal = now;
             if (fresh) e.count++;
+            if (fresh && isEvent(is)) g_healthMarks.push_back({w.simTime(), is.kind});
             e.issue = is, e.lastReal = now, e.simTime = w.simTime(), e.active = true;
         }
         for (auto it = log.begin(); it != log.end();) {  // states disappear 1.5 s after they end; events stay
@@ -3960,7 +3969,7 @@ void healthPanel(App& app) {
         return a->lastReal > b->lastReal;
     });
     float wrap = ImGui::GetFontSize() * 28.0f;
-    ImGui::SetNextWindowPos(ImVec2(g_viewMin.x + g_toolbarW + 14, g_viewMax.y - 12), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowPos(ImVec2(g_viewMin.x + g_toolbarW + 14, g_viewMax.y - g_timelineH - 12), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
     ImGui::SetNextWindowBgAlpha(0.94f);
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.65f, 0.2f, 0.8f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
@@ -3972,7 +3981,7 @@ void healthPanel(App& app) {
     ImGui::SameLine(0, 16);
     if (ImGui::SmallButton(collapsed ? "Show" : "Hide")) collapsed = !collapsed;
     ImGui::SameLine();
-    if (ImGui::SmallButton("Clear")) log.clear();
+    if (ImGui::SmallButton("Clear")) log.clear(), g_healthMarks.clear();
     if (!collapsed) {
         int n = 0;
         for (const Entry* e : show) {
@@ -4009,6 +4018,107 @@ void healthPanel(App& app) {
     ImGui::End();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
+}
+
+// Timeline (bottom of the viewport while simulating): the recording of this run. Drag along it to see any moment
+// exactly (the simulation pauses there); Play continues from the moment shown. Warning events are marked on it.
+void timelineBar(App& app) {
+    PhysicsWorld& w = app.physics;
+    size_t n = w.recordedFrames();
+    if (!w.simulating() || n == 0) {
+        g_timelineH = 0.0f;
+        return;
+    }
+    float fh = ImGui::GetFrameHeight();
+    float h = fh + 14.0f;
+    g_timelineH = h;
+    ImGui::SetNextWindowPos(ImVec2(g_viewMin.x, g_viewMax.y - h));
+    ImGui::SetNextWindowSize(ImVec2(g_viewMax.x - g_viewMin.x, h));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 7));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(kHeaderBg.x, kHeaderBg.y, kHeaderBg.z, 0.96f));
+    ImGui::Begin("##timeline", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
+    long long cur = w.cursor() >= 0 ? w.cursor() : (long long)n - 1;
+    auto seekTo = [&](long long i) {
+        i = std::clamp(i, 0LL, (long long)n - 1);
+        w.seek((size_t)i);
+    };
+    float bs = fh;
+    if (iconButton("##tlstart", 0xe5a4 /*skip-back*/, ImVec2(bs, bs), "First recorded moment", true)) seekTo(0);
+    ImGui::SameLine(0, 2);
+    if (iconButton("##tlprev", 0xe138 /*caret-left*/, ImVec2(bs, bs), "One frame back (1/60 s)", true)) seekTo(cur - 1);
+    ImGui::SameLine(0, 2);
+    bool playing = w.state() == SimState::Playing;
+    if (iconButton("##tlplay", playing ? ic::Pause : ic::Play, ImVec2(bs, bs),
+                   playing ? "Pause" : w.cursor() >= 0 ? "Continue from this moment (what was recorded after it is replaced)" : "Play", true)) {
+        if (playing) physapp::pause(app);
+        else physapp::play(app);
+    }
+    ImGui::SameLine(0, 2);
+    if (iconButton("##tlnext", 0xe13a /*caret-right*/, ImVec2(bs, bs), "One frame forward", true)) seekTo(cur + 1);
+    ImGui::SameLine(0, 2);
+    if (iconButton("##tlend", ic::Step, ImVec2(bs, bs), "Newest moment", true)) w.live();
+    ImGui::SameLine(0, 10);
+    // ---- the scrub bar
+    double t0 = w.recordedTime(0), t1 = w.recordedTime(n - 1), tc = w.recordedTime((size_t)cur);
+    char label[96];
+    snprintf(label, sizeof(label), "%s  t = %.2f s  (%.1f - %.1f s)   %.1f MB", w.cursor() >= 0 ? "REPLAY" : "LIVE", tc, t0, t1,
+             w.recordingBytes() / 1e6);
+    float lw = ImGui::CalcTextSize(label).x + 16;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float bw = std::max(60.0f, ImGui::GetContentRegionAvail().x - lw);
+    ImGui::InvisibleButton("##scrub", ImVec2(bw, bs));
+    bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+    auto xOf = [&](double t) { return p.x + 6 + (float)((t - t0) / std::max(t1 - t0, 1e-6)) * (bw - 12); };
+    auto timeAtMouse = [&] {
+        float fx = std::clamp((ImGui::GetIO().MousePos.x - p.x - 6) / std::max(bw - 12, 1.0f), 0.0f, 1.0f);
+        return t0 + fx * (t1 - t0);
+    };
+    if (act) {
+        double t = timeAtMouse();
+        long long lo = 0, hi = (long long)n - 1;  // (the frame nearest that time)
+        while (lo < hi) {
+            long long mid = (lo + hi) / 2;
+            if (w.recordedTime((size_t)mid) < t) lo = mid + 1;
+            else hi = mid;
+        }
+        long long best = lo;
+        if (best > 0 && std::fabs(w.recordedTime((size_t)best - 1) - t) < std::fabs(w.recordedTime((size_t)best) - t)) best--;
+        if (best != cur || w.cursor() < 0) seekTo(best);
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float cy = p.y + bs * 0.5f;
+    dl->AddRectFilled(ImVec2(p.x, cy - 4), ImVec2(p.x + bw, cy + 4), IM_COL32(20, 20, 20, 255), 4.0f);
+    dl->AddRectFilled(ImVec2(p.x, cy - 4), ImVec2(xOf(tc), cy + 4), col32(kAccent, hov || act ? 1.0f : 0.8f), 4.0f);
+    for (int s = (int)std::ceil(t0); s <= (int)t1; s++) {  // a tick every second, longer every 5
+        float x = xOf(s);
+        dl->AddLine(ImVec2(x, cy + 5), ImVec2(x, cy + (s % 5 == 0 ? 11 : 8)), IM_COL32(255, 255, 255, 60));
+    }
+    for (auto& [t, kind] : g_healthMarks) {  // warning events
+        if (t < t0 || t > t1) continue;
+        float x = xOf(t);
+        ImU32 c = kind == PhysicsIssue::Slipping ? IM_COL32(255, 180, 60, 255) : IM_COL32(255, 80, 70, 255);
+        dl->AddTriangleFilled(ImVec2(x, cy - 5), ImVec2(x - 5, cy - 13), ImVec2(x + 5, cy - 13), c);
+    }
+    float hx = xOf(tc);
+    dl->AddRectFilled(ImVec2(hx - 2, p.y - 1), ImVec2(hx + 2, p.y + bs + 1), IM_COL32(255, 255, 255, 240), 2.0f);
+    if (hov) {
+        std::string mark;  // (the warning under the mouse)
+        for (auto& [mt, kind] : g_healthMarks)
+            if (std::fabs(xOf(mt) - ImGui::GetIO().MousePos.x) < 6)
+                for (auto& [k, e] : g_healthLog)
+                    if (e.issue.kind == kind) mark = "\n" + e.issue.text;
+        ImGui::SetTooltip("t = %.2f s: drag to see any moment (the simulation pauses there)%s", timeAtMouse(), mark.c_str());
+    }
+    ImGui::SameLine(0, 12);
+    if (w.cursor() >= 0) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.35f, 1), "%s", label);
+    else ImGui::TextDisabled("%s", label);
+    ImGui::End();
+    ImGui::PopStyleVar(3);
 }
 
 void aboutWindow() {
@@ -4177,6 +4287,7 @@ void build(App& app) {
         if (g_showCurves) curvesWindow(app);
         viewportHeader(app);
         viewportToolbar(app);
+        timelineBar(app);
         healthPanel(app);
         servoLibraryWindow(app);
         if (app.showHelp) helpWindow(app);

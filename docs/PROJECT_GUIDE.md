@@ -734,6 +734,22 @@ Caches that depend on scene changes:
     turning gap no longer shows: the engine turns 1.12 rad/s.)
   - Tests: `--phys-script export` (BRT_EXPORT_OUT), `--phys-script servo2` (BRT_SERVO_PRESET), `BRT_SENSOR_NOISE` /
     `BRT_SENSOR_DELAY` with the drive test; scenefile covers the servo fields.
+- **Physics thread, determinism, recording (2026-11-29):**
+  - `PhysicsWorld::startThread`: a persistent thread wakes every ~0.8 ms and calls `update(dt)` with the wall time
+    since its last call (fixed-size MuJoCo steps owed by real time), so physics never waits for frames. The world is
+    shared through `frameLock`: main.cpp takes it before the loop; `physapp::stepBegin` releases it while the frame
+    renders, `stepEnd` takes it back (input callbacks, update, GUI all run under it). `BRT_PHYS_SYNC=1`: no thread.
+  - Determinism: Play from the editor recompiles fresh and reseeds the world's RNG (`Impl::rng`: sensor noise), so
+    the same start gives the same run bit for bit (only live input - drags, keys - differs).
+  - Recording (`settings.record`, `recordSeconds` = 180): after each step, every ~1/60 s of sim time, the
+    `mjSTATE_INTEGRATION` state plus the controllers' memory (`CtrlSnap`: policy last action / phase, servo ramps and
+    delay queues, sensor-delay history, RNG) go into a ring buffer (<= 1 GB). `seek(i)` pauses and restores a frame
+    exactly; Play after a seek drops the recorded future and continues (`truncateAtCursor`). Cleared by Play from
+    the editor, Stop and model rebuilds.
+  - Timeline (`timelineBar`, bottom of the viewport while simulating): first / previous / play-pause / next / newest,
+    a scrub bar with second ticks and warning markers (`g_healthMarks`, events from the warnings panel).
+  - Test: `--robot <go2> --policy <go2 .policy> --phys-demo 4 --phys-script determinism` (run A, run B, rewind to 1 s
+    and continue: the state at 3 s is identical each time; `DETERMINISM PASSED`).
 - **Frame rate while simulating:** measured with the user's Blender scene (8078 static colliders) + the Braccio:
   44 fps editing, 47 fps simulating; physics ~0.7 ms a frame on its worker; the lighting pass of that scene
   (14-17 ms) sets the frame rate. Ultra performance / Physics as fast as possible redraws at `renderHz` (30) on

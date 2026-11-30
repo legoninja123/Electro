@@ -405,10 +405,14 @@ void duplicateSelected(App& a) { editor::duplicateSelection(a); }
 // ------------------------------------------------------------------ per frame
 void stepBegin(App& a, float dt) {
     static const bool sync = getenv("BRT_PHYS_SYNC") != nullptr;
-    if (!sync) a.physics.beginUpdate(dt);
+    if (a.physics.threaded()) a.physics.unlockFrame();  // (the physics thread steps while the frame renders)
+    else if (!sync) a.physics.beginUpdate(dt);
 }
 
-void stepEnd(App& a) { a.physics.finishUpdate(); }
+void stepEnd(App& a) {
+    if (a.physics.threaded()) a.physics.lockFrame();
+    else a.physics.finishUpdate();
+}
 
 void update(App& a, float dt) {
     editor::tick(a);  // (records an undo step when an edit has finished)

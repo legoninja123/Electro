@@ -613,6 +613,12 @@ int main(int argc, char** argv) {
     float physMaxFrameMs = 0.0f;
     float cpuAccum = 0;
 
+    // Physics on its own thread (fixed-size steps at real time, whatever the frame rate); the frame holds the world
+    // except while it renders. BRT_PHYS_SYNC=1: step inside the frame instead (debugging).
+    if (!getenv("BRT_PHYS_SYNC")) {
+        app.physics.startThread();
+        app.physics.lockFrame();
+    }
     while (!glfwWindowShouldClose(app.window)) {
         if (app.training.busy() && app.training.lowViewportRate) {  // leave the CPU to the trainer: 30 fps
             double el = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - last).count();
@@ -1354,6 +1360,52 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // "determinism": the same start gives the same run, and a replay from the middle gives the same future.
+            if (app.opt.physScript == "determinism" && !app.physics.robots().empty()) {
+                static int stage = 0;
+                static uint64_t hashA = 0, hashB = 0, hashC = 0;
+                PhysicsWorld& w = app.physics;
+                RobotDesc* r = w.findRobot(w.robots().front().id);
+                auto frameAt = [&](double t) {  // first recorded frame at or after t
+                    for (size_t i = 0; i < w.recordedFrames(); i++)
+                        if (w.recordedTime(i) >= t - 1e-9) return (long long)i;
+                    return -1LL;
+                };
+                if (stage == 0 && r && w.robotInfo(r->id) && !w.compiling()) {
+                    editor::clearSelection(app);  // (no keyboard driving)
+                    w.settings.walker = false;
+                    r->command = glm::vec3(0.5f, 0.0f, 0.3f);
+                    physapp::play(app);
+                    stage = 1;
+                } else if ((stage == 1 || stage == 3 || stage == 5) && w.simulating() && w.simTime() > 3.1 && frameAt(3.0) >= 0 && w.cursor() < 0) {
+                    long long f = frameAt(3.0);
+                    uint64_t h = f >= 0 ? w.recordedHash((size_t)f) : 0;
+                    if (stage == 1) {
+                        hashA = h;
+                        printf("DETERMINISM run A: frame %lld t=%.4f hash %016llx (%zu frames, %.1f MB)%c", f, w.recordedTime((size_t)f),
+                               (unsigned long long)h, w.recordedFrames(), w.recordingBytes() / 1e6, 10);
+                        physapp::stop(app);
+                        r->command = glm::vec3(0.5f, 0.0f, 0.3f);
+                        physapp::play(app);
+                        stage = 3;
+                    } else if (stage == 3) {
+                        hashB = h;
+                        printf("DETERMINISM run B: frame %lld hash %016llx -> %s%c", f, (unsigned long long)h, hashA == hashB ? "same" : "DIFFERENT", 10);
+                        long long f1 = frameAt(1.0);
+                        bool ok = f1 >= 0 && w.seek((size_t)f1);
+                        printf("DETERMINISM rewind to t=%.4f: %s%c", w.recordedTime((size_t)f1), ok ? "ok" : "FAIL", 10);
+                        physapp::play(app);  // (continues from the shown moment)
+                        stage = 5;
+                    } else {
+                        hashC = h;
+                        printf("DETERMINISM replay from 1 s: frame %lld hash %016llx -> %s%c", f, (unsigned long long)h,
+                               hashC == hashA ? "same" : "DIFFERENT", 10);
+                        printf("DETERMINISM %s%c", hashA == hashB && hashA == hashC && hashA ? "PASSED" : "FAILED", 10);
+                        fflush(stdout);
+                        stage = 6;
+                    }
+                }
+            }
             static bool menuArmed = false;
             if (app.opt.physScript == "menu" && frameIndex >= 30 && !menuArmed) {
                 menuArmed = true;
@@ -1735,6 +1787,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (app.physics.threaded()) {
+        app.physics.unlockFrame();
+        app.physics.stopThread();
+    }
     vkDeviceWaitIdle(app.ctx.device);
     if (!app.opt.hwTest && app.opt.capture.empty()) app.hardware.save(userFile("hardware.json"));
     app.hardware.close();

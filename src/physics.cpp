@@ -382,6 +382,31 @@ struct PhysicsWorld::Impl {
     // background compile
     std::future<CompileResult> job;
     std::future<void> stepJob;  // beginUpdate
+    // physics thread
+    std::thread thread;
+    std::atomic<bool> threadRun{false};
+    std::mutex frameLock;
+    // recording: full integration states with their times
+    std::deque<std::vector<mjtNum>> rec;
+    std::deque<double> recTime;
+    // the controllers' memory at each recorded frame (policy, servo model, noise): a replay continues exactly
+    struct CtrlRt {
+        std::vector<float> polLast, polTarget;
+        int polCount = 0;
+        double polTime = -1.0, servoTime = -1.0;
+        std::vector<double> servoCmd, servoGoal;
+        std::vector<std::deque<std::pair<double, double>>> servoQueue;
+        std::deque<std::pair<double, std::vector<float>>> polHist;
+    };
+    struct CtrlSnap {
+        std::vector<CtrlRt> robots;
+        std::string rng;
+    };
+    std::deque<CtrlSnap> recCtrl;
+    size_t recBytes = 0;
+    uint64_t recGen = ~0ull;
+    double recNext = 0.0;
+    std::mt19937 rng{12345};  // sensor noise (reseeded by Play: runs repeat exactly)
     bool jobFresh = false;
     uint64_t jobKey = 0;
     glm::vec3 jobSpawn{0.0f};
@@ -430,6 +455,7 @@ struct PhysicsWorld::Impl {
 
 PhysicsWorld::PhysicsWorld() : impl_(new Impl) {}
 PhysicsWorld::~PhysicsWorld() {
+    stopThread();
     if (impl_->job.valid()) {
         CompileResult r = impl_->job.get();
         if (r.d) mj_deleteData(r.d);
@@ -1294,9 +1320,13 @@ bool PhysicsWorld::patchGear(const PhysicsObject& o, const void* mapPtr) {
 // ------------------------------------------------------------------ simulation
 void PhysicsWorld::play() {
     if (state_ == SimState::Paused) {
+        truncateAtCursor();  // (after a seek: the future recorded before is replaced by this new run)
         state_ = SimState::Playing;
         return;
     }
+    impl_->rng.seed(12345);  // (same start, same noise: runs repeat exactly)
+    impl_->rec.clear(), impl_->recTime.clear(), impl_->recCtrl.clear(), impl_->recBytes = 0, impl_->recGen = ~0ull;
+    cursor_ = -1;
     if (state_ == SimState::Playing) return;
     state_ = SimState::Playing;
     accumulator_ = 0.0;
@@ -1312,6 +1342,8 @@ void PhysicsWorld::pause() {
 
 void PhysicsWorld::reset() {
     endGrab();
+    impl_->rec.clear(), impl_->recTime.clear(), impl_->recCtrl.clear(), impl_->recBytes = 0, impl_->recGen = ~0ull;
+    cursor_ = -1;
     state_ = SimState::Edit;
     walkerWanted_ = false;
     walkMove_ = glm::vec2(0.0f);
@@ -1384,6 +1416,129 @@ void PhysicsWorld::update(float dt) {
     stepMs_ = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
     stepsLastFrame_ = n;
     stats(n, ts);
+}
+
+void PhysicsWorld::startThread() {
+    Impl& I = *impl_;
+    if (I.threadRun) return;
+    I.threadRun = true;
+    I.thread = std::thread([this] {
+        Impl& J = *impl_;
+        auto last = std::chrono::steady_clock::now();
+        while (J.threadRun) {
+            {
+                std::lock_guard<std::mutex> lk(J.frameLock);
+                auto now = std::chrono::steady_clock::now();
+                float dt = std::chrono::duration<float>(now - last).count();
+                last = now;
+                update(dt);  // (fixed steps owed by real time; fast-forward fills its budget)
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(800));
+        }
+    });
+}
+
+void PhysicsWorld::stopThread() {
+    Impl& I = *impl_;
+    if (!I.threadRun) return;
+    I.threadRun = false;
+    if (I.thread.joinable()) I.thread.join();
+}
+
+bool PhysicsWorld::threaded() const { return impl_->threadRun; }
+void PhysicsWorld::lockFrame() {
+    if (impl_->threadRun) impl_->frameLock.lock();
+}
+void PhysicsWorld::unlockFrame() {
+    if (impl_->threadRun) impl_->frameLock.unlock();
+}
+
+// ------------------------------------------------------------------ recording
+static const int kRecSpec = mjSTATE_INTEGRATION;  // everything mj_step reads: state, controls, applied forces, mocap
+
+void PhysicsWorld::recordFrame() {
+    Impl& I = *impl_;
+    if (!settings.record || !I.m || !I.d) return;
+    if (I.recGen != generation_) {  // (a rebuilt model has another state layout)
+        I.rec.clear(), I.recTime.clear(), I.recCtrl.clear(), I.recBytes = 0;
+        I.recGen = generation_;
+        I.recNext = I.d->time;
+    }
+    if (I.d->time + 1e-9 < I.recNext) return;
+    I.recNext = I.d->time + 1.0 / 60.0;
+    int n = mj_stateSize(I.m, kRecSpec);
+    std::vector<mjtNum> s(n);
+    mj_getState(I.m, I.d, s.data(), kRecSpec);
+    I.recBytes += s.size() * sizeof(mjtNum);
+    I.rec.push_back(std::move(s));
+    I.recTime.push_back(I.d->time);
+    Impl::CtrlSnap cs;
+    for (const auto& rt : I.robots)
+        cs.robots.push_back({rt.polLast, rt.polTarget, rt.polCount, rt.polTime, rt.servoTime, rt.servoCmd, rt.servoGoal, rt.servoQueue, rt.polHist});
+    std::ostringstream rs;
+    rs << I.rng;
+    cs.rng = rs.str();
+    I.recCtrl.push_back(std::move(cs));
+    // keep the last recordSeconds, and at most 1 GB
+    while (!I.rec.empty() && (I.recTime.back() - I.recTime.front() > std::max(settings.recordSeconds, 1.0f) || I.recBytes > (1ull << 30))) {
+        I.recBytes -= I.rec.front().size() * sizeof(mjtNum);
+        I.rec.pop_front(), I.recTime.pop_front(), I.recCtrl.pop_front();
+        if (cursor_ > 0) cursor_--;
+    }
+}
+
+size_t PhysicsWorld::recordedFrames() const { return impl_->rec.size(); }
+double PhysicsWorld::recordedTime(size_t i) const { return i < impl_->recTime.size() ? impl_->recTime[i] : 0.0; }
+size_t PhysicsWorld::recordingBytes() const { return impl_->recBytes; }
+uint64_t PhysicsWorld::recordedHash(size_t i) const {
+    if (i >= impl_->rec.size()) return 0;
+    uint64_t h = 1469598103934665603ull;
+    const auto& v = impl_->rec[i];
+    const uint8_t* p = (const uint8_t*)v.data();
+    for (size_t k = 0; k < v.size() * sizeof(mjtNum); k++) h = (h ^ p[k]) * 1099511628211ull;
+    return h;
+}
+
+bool PhysicsWorld::seek(size_t i) {
+    Impl& I = *impl_;
+    if (!simulating() || !I.m || i >= I.rec.size() || I.recGen != generation_) return false;
+    state_ = SimState::Paused;
+    endGrab();
+    mj_setState(I.m, I.d, I.rec[i].data(), kRecSpec);
+    if (i < I.recCtrl.size() && I.recCtrl[i].robots.size() == I.robots.size()) {
+        const Impl::CtrlSnap& cs = I.recCtrl[i];
+        for (size_t k = 0; k < I.robots.size(); k++) {
+            auto& rt = I.robots[k];
+            const auto& c = cs.robots[k];
+            rt.polLast = c.polLast, rt.polTarget = c.polTarget, rt.polCount = c.polCount, rt.polTime = c.polTime;
+            rt.servoTime = c.servoTime, rt.servoCmd = c.servoCmd, rt.servoGoal = c.servoGoal, rt.servoQueue = c.servoQueue;
+            rt.polHist = c.polHist;
+        }
+        std::istringstream rs(cs.rng);
+        rs >> I.rng;
+    }
+    mj_forward(I.m, I.d);
+    cursor_ = (long long)i;
+    return true;
+}
+
+void PhysicsWorld::live() {
+    Impl& I = *impl_;
+    if (I.rec.empty()) return;
+    seek(I.rec.size() - 1);
+    cursor_ = -1;
+}
+
+void PhysicsWorld::truncateAtCursor() {
+    Impl& I = *impl_;
+    if (cursor_ < 0) return;
+    size_t keep = (size_t)cursor_ + 1;
+    while (I.rec.size() > keep) {
+        I.recBytes -= I.rec.back().size() * sizeof(mjtNum);
+        I.rec.pop_back(), I.recTime.pop_back(), I.recCtrl.pop_back();
+    }
+    I.recNext = I.d ? I.d->time + 1.0 / 60.0 : 0.0;
+    cursor_ = -1;
 }
 
 void PhysicsWorld::beginUpdate(float dt) {
@@ -1630,6 +1785,7 @@ void PhysicsWorld::stepPhysics() {
     Impl& I = *impl_;
     applyControls();
     mj_step(I.m, I.d);
+    recordFrame();
     jumpCooldown_ = std::max(0.0f, jumpCooldown_ - (float)I.m->opt.timestep);
     if (I.walkerGeom >= 0) {
         bool g = false;
@@ -1983,7 +2139,7 @@ void PhysicsWorld::runPolicy(void* rtp, const RobotDesc& rd) {
         }
         // sensors as a real robot has them: noise (the training noise x sensorNoise) and delay
         if (settings.sensorNoise > 0.0f) {
-            static thread_local std::mt19937 rng(12345);
+            std::mt19937& rng = I.rng;
             std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
             float* x = rt.polObs.data();
             for (const policy::Policy::Term& t : P.obs) {

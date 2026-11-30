@@ -119,6 +119,10 @@ struct PhysicsSettings {
     bool sleep = true;            // bodies at rest stop costing solver time
     bool maxSpeed = false;
     float renderHz = 30.0f;
+    // Recording: the full simulation state ~60 times a simulated second while simulating, for the timeline (scrub,
+    // replay, continue from any moment). Kept for the last `recordSeconds` (oldest dropped first).
+    bool record = true;
+    float recordSeconds = 180.0f;
 };
 
 enum class SimState { Edit, Playing, Paused };
@@ -288,6 +292,23 @@ public:
     // finishUpdate (the frame loop starts it right before recording the frame and waits right after).
     void beginUpdate(float dt);
     void finishUpdate();
+    // Physics on its own thread at a fixed rate: it wakes about every millisecond and runs the fixed-size steps
+    // real time asks for, whatever the frame rate. The frame holds the world while it edits / reads it
+    // (lockFrame ... unlockFrame); the thread steps in between (while the frame renders).
+    void startThread();
+    void stopThread();
+    bool threaded() const;
+    void lockFrame();
+    void unlockFrame();
+
+    // ---- recording (timeline): while simulating; cleared by Play from the editor, Stop and model rebuilds
+    size_t recordedFrames() const;
+    double recordedTime(size_t i) const;
+    long long cursor() const { return cursor_; }  // frame being shown after a seek (-1: live)
+    bool seek(size_t i);        // pauses and shows that moment (the exact state)
+    void live();                // back to the newest moment
+    size_t recordingBytes() const;
+    uint64_t recordedHash(size_t i) const;  // (tests: two runs / replays give the same states)
     double simTime() const;
     int stepsLastFrame() const { return stepsLastFrame_; }
     float stepMs() const { return stepMs_; }
@@ -431,6 +452,9 @@ private:
     float jumpCooldown_ = 0.0f;
 
     uint64_t sceneVersion_ = 1;
+    long long cursor_ = -1;
+    void recordFrame();       // after a step: keeps a frame every ~1/60 s of simulated time
+    void truncateAtCursor();  // Play after a seek: the recording continues from the shown moment
     bool startPending_ = false;  // Play pressed, waiting for its model
     void requestCompile(bool fresh);  // background compile; fresh = start from the editor poses
     bool pollCompile(bool wait);      // swaps in a finished model; true if one was handled
