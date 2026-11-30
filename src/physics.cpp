@@ -128,6 +128,17 @@ static mjSpec* loadRobotSpec(const std::string& path, std::string& err, std::str
                 if (g->contype != 0 || g->conaffinity != 0) g->group = 3;
             }
     }
+    // URDF links never collide with the link they hang from (MuJoCo only skips that when the parent moves: a base
+    // welded to the world would grind against the first joint's link)
+    for (mjsElement* be = mjs_firstElement(s, mjOBJ_BODY); be; be = mjs_nextElement(s, be)) {
+        mjsBody* parent = mjs_getParent(be);
+        mjString* pn = parent ? mjs_getName(parent->element) : nullptr;
+        mjString* bn = mjs_getName(be);
+        if (!pn || !bn || !mjs_getString(pn)[0] || !mjs_getString(bn)[0] || strcmp(mjs_getString(pn), "world") == 0) continue;
+        mjsExclude* ex = mjs_addExclude(s);
+        mjs_setString(ex->bodyname1, mjs_getString(pn));
+        mjs_setString(ex->bodyname2, mjs_getString(bn));
+    }
     mjSpec* c = mj_copySpec(s);
     mjModel* m = c ? mj_compile(c, nullptr) : nullptr;
     if (!m) {
@@ -1467,6 +1478,7 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
     std::string err;
     std::unordered_map<std::string, float> startPose;
     mjSpec* s = loadRobotSpec(path, err, warnings, &startPose);
+    float lift = 0.0f;  // raise so nothing starts below the floor (e.g. a URDF base plate under the file's origin)
     if (s) {
         mjSpec* c = mj_copySpec(s);
         mjModel* m = c ? mj_compile(c, nullptr) : nullptr;
@@ -1474,7 +1486,27 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
             err = c ? mjs_getError(c) : "cannot copy the robot";
             mj_deleteSpec(s);
             s = nullptr;
-        } else mj_deleteModel(m);
+        } else {
+            mjData* d = mj_makeData(m);
+            for (int j = 0; j < m->njnt; j++) {
+                const char* jn = mj_id2name(m, mjOBJ_JOINT, j);
+                auto sp = jn ? startPose.find(jn) : startPose.end();
+                if (sp != startPose.end()) d->qpos[m->jnt_qposadr[j]] = sp->second;
+            }
+            mj_kinematics(m, d);
+            float minZ = 0.0f;
+            for (int g = 0; g < m->ngeom; g++) {
+                if (m->geom_type[g] == mjGEOM_PLANE || (m->geom_contype[g] == 0 && m->geom_conaffinity[g] == 0)) continue;
+                const mjtNum* R = d->geom_xmat + 9 * g;
+                const mjtNum* a = m->geom_aabb + 6 * g;  // local centre, half sizes
+                double z = d->geom_xpos[3 * g + 2] + R[6] * a[0] + R[7] * a[1] + R[8] * a[2] -
+                           (std::fabs(R[6]) * a[3] + std::fabs(R[7]) * a[4] + std::fabs(R[8]) * a[5]);
+                minZ = std::min(minZ, (float)z);
+            }
+            if (minZ < -1e-4f) lift = -minZ;
+            mj_deleteData(d);
+            mj_deleteModel(m);
+        }
         if (c) mj_deleteSpec(c);
     }
     if (!s) {
@@ -1484,7 +1516,7 @@ uint32_t PhysicsWorld::addRobot(const std::string& path, const glm::vec3& positi
     RobotDesc rd;
     rd.id = nextRobotId_++;
     rd.path = path;
-    rd.position = position;
+    rd.position = position + glm::vec3(0.0f, 0.0f, lift);
     rd.initPose = startPose;
     const char* mn = s->modelname ? mjs_getString(s->modelname) : nullptr;
     if (mn && mn[0] && strcmp(mn, "MuJoCo Model") != 0 && !urdf::isUrdf(path)) rd.name = mn;  // (URDF names are often generic)
@@ -1844,7 +1876,9 @@ bool PhysicsWorld::geomMesh(int geom, std::vector<float>& P, std::vector<float>&
             if (ni && nn > 0 && ni[k] >= 0 && ni[k] < nn) {
                 const float* q = m->mesh_normal + 3 * (na + ni[k]);
                 glm::vec3 s(q[0], q[1], q[2]);
-                if (glm::dot(s, s) > 1e-12f) n = glm::normalize(s);
+                // MuJoCo smooths across hard CAD edges (STL): keep the smooth normal only near the face's own
+                // (40 degree crease), else shading turns into dark blotches on flat faces with long thin triangles
+                if (glm::dot(s, s) > 1e-12f && glm::dot(glm::normalize(s), fnrm) > 0.766f) n = glm::normalize(s);
             }
             N.insert(N.end(), {n.x, n.y, n.z});
         }

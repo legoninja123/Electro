@@ -13,3 +13,4 @@ tools/tests/*.dll
 third_party/menagerie/
 runs/
 MUJOCO_LOG.TXT
+blender_rt_ui.ini

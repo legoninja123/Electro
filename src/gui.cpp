@@ -1318,14 +1318,22 @@ void robotPage(App& app) {
         ui::Checkbox("Servo gains", &g_showGains);
     }
     for (const RobotActuator& a : info->actuators) {
+        ImGui::PushID("act");  // (URDF motors are named after their joints, which have sliders below)
         ImGui::PushID(a.index);
         auto c = rd->ctrl.find(a.name);
         float v = c != rd->ctrl.end() ? c->second : 0.0f;
         if (c == rd->ctrl.end() && a.kind == ActuatorKind::Position && a.joint >= 0) v = w.jointPosition(info->joints[a.joint]);
         float lo = a.limited ? a.lo : -1.0f, hi = a.limited ? a.hi : 1.0f;
         char fmtBuf[64];
-        snprintf(fmtBuf, sizeof(fmtBuf), "%%.2f    %.1f", w.actuatorForce(a.index));
-        if (ui::SliderFloat(a.name.c_str(), &v, lo, hi, fmtBuf, 0)) rd->ctrl[a.name] = v;
+        if (w.simulating()) snprintf(fmtBuf, sizeof(fmtBuf), "%%.2f    %.1f", w.actuatorForce(a.index));
+        else snprintf(fmtBuf, sizeof(fmtBuf), "%%.2f");  // (forces only mean something while simulating)
+        if (ui::SliderFloat(a.name.c_str(), &v, lo, hi, fmtBuf, 0)) {
+            rd->ctrl[a.name] = v;
+            if (!w.simulating() && a.kind == ActuatorKind::Position && a.joint >= 0) {  // editing: the arm goes there now
+                rd->initPose[info->joints[a.joint].name] = v;
+                w.changed();
+            }
+        }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s\nCommand range %.2f .. %.2f   (right number: force / torque now)", actuatorKindName(a.kind), lo, hi);
         if (g_showGains && (a.kind == ActuatorKind::Position || a.kind == ActuatorKind::Velocity)) {
@@ -1342,6 +1350,7 @@ void robotPage(App& app) {
                 w.changed();
             }
         }
+        ImGui::PopID();
         ImGui::PopID();
     }
 

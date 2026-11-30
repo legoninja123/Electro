@@ -164,7 +164,7 @@ build\blender_rt.exe                    # empty floor, waits for Blender (Scene 
 | `--ultra` / `--cheap-render` | start in Ultra performance mode / only its cheap rendering part |
 | `--phys-demo N` | add a box pyramid with N rows + a sphere, capsule and cylinder |
 | `--phys-play N` | press Play N frames after the scene is ready |
-| `--phys-script walk / walkcam / grab / add / addnone / wave / gizmo / gears` | scripted tests (walker; walker spawning from the camera; grab spring; add shapes during Play + hitch measure; same without adds; render-path stress; gizmo drags through the real input path, prints `GIZMO` lines, `BRT_GIZMO_ROTATE=1` leaves the rotate tool on for the capture; an upright motor-driven train of four gears, prints `GEARS` rpm per gear) |
+| `--phys-script walk / walkcam / grab / add / addnone / wave / gizmo / gears / servo` | scripted tests (servo: every motor of the first robot commanded to 25% of its range, prints `SERVO name target joint force` at 2 s; walker; walker spawning from the camera; grab spring; add shapes during Play + hitch measure; same without adds; render-path stress; gizmo drags through the real input path, prints `GIZMO` lines, `BRT_GIZMO_ROTATE=1` leaves the rotate tool on for the capture; an upright motor-driven train of four gears, prints `GEARS` rpm per gear) |
 | `--phys-stress N` | drop N small boxes (stress test) |
 | `--phys-nosleep` | disable MuJoCo sleeping for the stress test |
 | `--robot path` (repeatable) | load robot files (test placement: `(0, -2.5 - 2k, 0)`); capture prints `ROBOT name t= parts_z=[lo hi]` |
@@ -502,6 +502,12 @@ Caches that depend on scene changes:
     matter after attach), joints whose zero sits on a limit start mid-range (`RobotDesc::initPose`), and a URDF
     without actuators gets a position servo per hinge / slide (kp = I (2 pi 8 Hz)^2 from `dof_M0`, kv critical,
     ctrlrange = joint range). The toast lists what was guessed. URDF robots are named after the file.
+    URDF links get contact excludes with their parent link (MuJoCo's parent filter skips world-welded parents, so
+    a fixed base plate would lock the first joint).
+  - `addRobot` lifts the placement so no colliding geom of the starting pose is below the robot's origin
+    (`geom_aabb` at the start pose); saved scenes keep their saved positions.
+  - Robots tab: while editing, a position servo's slider also sets that joint's starting pose (visible at once).
+  - Robot mesh normals: MuJoCo's smoothed STL normals are used only within 40 degrees of the face normal.
   - `addRobot(path, pos)` validates by loading and compiling the robot alone (errors in a toast, nothing added); a
     robot that still breaks the scene compile shows "failed" plus the error in the Robots tab. `compileModel` attaches every top body of the file
     under a frame (`mjs_attach`), prefixing names with `r<id>/`; unnamed roots are named `r<id>/rootK`.

@@ -128,6 +128,7 @@ bool PhysicsWorld::load(const std::string& path) {
     for (const RobotDesc& r : robs) {
         uint32_t id = addRobot(r.path, r.position);
         if (RobotDesc* d = findRobot(id)) {
+            d->position = r.position;  // (as saved: addRobot may have lifted it)
             d->yaw = r.yaw;
             d->initPose = r.initPose;
             d->ctrl = r.ctrl;

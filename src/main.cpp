@@ -654,7 +654,7 @@ int main(int argc, char** argv) {
                 float off = 0.0f;
                 for (const std::string& r : app.opt.robots) {
                     uint32_t id = physapp::importRobot(app, r);
-                    if (RobotDesc* d = app.physics.findRobot(id)) d->position = glm::vec3(0.0f, -2.5f - off, 0.0f);  // fixed for tests
+                    if (RobotDesc* d = app.physics.findRobot(id)) d->position = glm::vec3(0.0f, -2.5f - off, d->position.z);  // fixed for tests (height: as lifted)
                     off += 2.0f;
                 }
                 app.opt.robots.clear();
@@ -895,6 +895,22 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // "servo": every motor of the first robot gets a command at 25% of its range; at 2 s each joint is printed
+            if (physPlayFrame && app.opt.physScript == "servo" && !app.physics.robots().empty()) {
+                static bool printed = false;
+                RobotDesc* rd = app.physics.findRobot(app.physics.robots().front().id);
+                const RobotInfo* ri = rd ? app.physics.robotInfo(rd->id) : nullptr;
+                if (ri && !printed) {
+                    for (const RobotActuator& a : ri->actuators) rd->ctrl[a.name] = a.lo + 0.25f * (a.hi - a.lo);
+                    if (app.physics.simTime() > 2.0) {
+                        printed = true;
+                        for (const RobotActuator& a : ri->actuators)
+                            if (a.joint >= 0)
+                                printf("SERVO %s target=%.3f joint=%.3f force=%.2f%c", a.name.c_str(), rd->ctrl[a.name],
+                                       app.physics.jointPosition(ri->joints[a.joint]), app.physics.actuatorForce(a.index), 10);
+                    }
+                }
+            }
             // "wave": render-path stress (editor poses moved every frame, no physics)
             if (app.opt.physScript == "wave" && physStartFrame && frameIndex > physStartFrame + 5) {
                 float t = (float)(frameIndex - physStartFrame) * 0.05f;
@@ -1005,13 +1021,15 @@ int main(int argc, char** argv) {
                     }
                     for (const RobotDesc& r : app.physics.robots()) {  // robots: how high their parts reach (fallen or standing)
                         float lo = 1e9f, hi = -1e9f;
+                        int parts = 0;
                         for (const RobotVisual& v : app.physics.robotVisuals()) {
                             glm::mat4 m;
                             if (v.robotId != r.id || !app.physics.geomPose(v.geom, m)) continue;
+                            parts++;
                             lo = std::min(lo, m[3].z);
                             hi = std::max(hi, m[3].z);
                         }
-                        printf("ROBOT %s t=%.3f parts_z=[%.3f %.3f]%c", r.name.c_str(), app.physics.simTime(), lo, hi, 10);
+                        printf("ROBOT %s t=%.3f parts=%d parts_z=[%.3f %.3f]%c", r.name.c_str(), app.physics.simTime(), parts, lo, hi, 10);
                     }
                     if (!app.physics.objects().empty())
                         printf("PHYS objects=%zu t=%.3f contacts=%d max_speed=%.4f z=[%.3f %.3f] step_ms=%.3f steps=%d pieces=%zu compile_ms=%.1f err='%s'\n",
