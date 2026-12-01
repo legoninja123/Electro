@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 #include "paths.h"
 
@@ -64,7 +65,7 @@ std::string stripAnsi(const std::string& s) {
 
 // Starts a hidden process with stdout / stderr going to logPath. Only the log handle is inherited (not the engine's
 // sockets, which would otherwise keep its ports busy after it exits).
-HANDLE launch(const std::string& cmdline, const std::string& cwd, const std::string& logPath, std::string& err) {
+HANDLE launch(const std::string& cmdline, const std::string& cwd, const std::string& logPath, std::string& err, bool lowPriority = false) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE log = CreateFileW(widen(logPath).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -88,7 +89,8 @@ HANDLE launch(const std::string& cmdline, const std::string& cwd, const std::str
     si.lpAttributeList = attrs;
     PROCESS_INFORMATION pi{};
     std::wstring cmd = widen(cmdline);
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+    DWORD flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | (lowPriority ? BELOW_NORMAL_PRIORITY_CLASS : 0);
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags,
                              nullptr, widen(cwd).c_str(), &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(attrs);
     CloseHandle(log);
@@ -137,6 +139,28 @@ int countTerms(const json& d, const char* section) {
     return n;
 }
 
+// An evaluation.json (tools/train/evaluate.py --json) in one line.
+std::string evaluationLine(const std::string& path) {
+    try {
+        std::ifstream f(path);
+        json e = json::parse(f);
+        int n = std::max(1, e.value("episodes", 0));
+        char b[400];
+        int k = e.value("has_success", false)
+                    ? snprintf(b, sizeof(b), "success %.0f%%, failed %.0f%%, out of time %.0f%%", 100.0 * e.value("success", 0) / n,
+                               100.0 * e.value("failed", 0) / n, 100.0 * e.value("timeout", 0) / n)
+                    : snprintf(b, sizeof(b), "failed %.0f%% of %d episodes", 100.0 * e.value("failed", 0) / n, e.value("episodes", 0));
+        json metrics = e.value("metrics", json::object()), curriculum = e.value("curriculum", json::object());  // (kept alive)
+        for (auto& [m, v] : metrics.items())
+            k += snprintf(b + k, sizeof(b) - std::min<size_t>(k, sizeof(b)), ", %s %.3g", m.c_str(), v.get<double>());
+        for (auto& [m, v] : curriculum.items())
+            k += snprintf(b + k, sizeof(b) - std::min<size_t>(k, sizeof(b)), ", %s %.3g", m.c_str(), v.get<double>());
+        return b;
+    } catch (...) {
+        return "";
+    }
+}
+
 }  // namespace
 
 struct Training::Impl {
@@ -147,7 +171,8 @@ struct Training::Impl {
     double checkAt = 0.0;                    // when to run the next check (0: none scheduled)
     SOCKET listenSock = INVALID_SOCKET, client = INVALID_SOCKET;
     std::string rx;
-    HANDLE proc = nullptr, clipProc = nullptr, tbProc = nullptr, exportProc = nullptr;
+    HANDLE proc = nullptr, clipProc = nullptr, tbProc = nullptr, exportProc = nullptr, evalProc = nullptr;
+    std::string evalRun;  // the run being evaluated
     std::string exportOut;      // .policy being written
     uint32_t exportRobot = 0;   // robot that gets it
     bool exportPlay = false;    // then start the simulation
@@ -437,6 +462,12 @@ bool Training::newTask(const std::string& fileName, const std::string& robot, co
 }
 
 // ------------------------------------------------------------------ training run
+int Training::trainingThreads() const {
+    int cores = (int)std::max(1u, std::thread::hardware_concurrency());
+    return cpuUse == 0 ? cores : cpuUse == 2 ? std::max(1, cores / 2) : std::max(1, cores - 1);
+}
+
+
 bool Training::start(App& app, std::string& err) {
     Impl& I = *impl_;
     if (busy()) {
@@ -492,9 +523,9 @@ bool Training::start(App& app, std::string& err) {
     }
     std::string cmd = quote(py.string()) + " -u -I tools\\train\\train.py --task " + quote("tasks\\" + taskFiles[taskIndex]) +
                       " --envs " + std::to_string(envs) + " " + extra + " --stream 127.0.0.1:" + std::to_string(port) +
-                      " --view " + std::to_string(std::clamp(viewRobots, 0, 16)) + model +
+                      " --view " + std::to_string(std::clamp(viewRobots, 0, 16)) + model + " --threads " + std::to_string(trainingThreads()) +
                       (resumeFrom.empty() ? "" : " --resume " + quote(resumeFrom));
-    I.proc = launch(cmd, root, I.logPath, err);
+    I.proc = launch(cmd, root, I.logPath, err, true);  // (below-normal priority: Windows and Electro come first)
     if (!I.proc) {
         I.closeSockets();
         return false;
@@ -528,7 +559,7 @@ void Training::shutdown(App* app) {
         I.send("STOP\n");
         if (WaitForSingleObject(I.proc, 15000) != WAIT_OBJECT_0) TerminateProcess(I.proc, 1);
     }
-    for (HANDLE* h : {&I.proc, &I.clipProc, &I.tbProc, &I.exportProc, &I.catalogProc, &I.checkProc}) {
+    for (HANDLE* h : {&I.proc, &I.clipProc, &I.tbProc, &I.exportProc, &I.catalogProc, &I.checkProc, &I.evalProc}) {
         if (*h) {
             if (h != &I.proc && !exited(*h)) TerminateProcess(*h, 0);
             CloseHandle(*h);
@@ -662,6 +693,13 @@ void Training::update(App& app) {
         if (!I.checkProc) I.check = json{{"ok", false}, {"error", err}};
     }
     // ---- clip rendering, TensorBoard
+    if (I.evalProc && exited(I.evalProc)) {
+        CloseHandle(I.evalProc);
+        I.evalProc = nullptr;
+        fs::path out = fs::path(I.evalRun) / "evaluation.json";
+        evalStatus = fs::exists(out) ? "Evaluated: " + evaluationLine(out.string()) : "Evaluation failed (runs/_evaluate.log).";
+        scanRuns();
+    }
     if (I.clipProc && exited(I.clipProc)) {
         CloseHandle(I.clipProc);
         I.clipProc = nullptr;
@@ -934,9 +972,11 @@ void Training::scanRuns() {
                     std::ifstream tf(rd.path() / "task.json");
                     json tj = json::parse(tf);
                     r.robot = (fs::path(root) / tj.value("robot", "")).lexically_normal().string();
+                    r.task = tj.value("name", td.path().filename().string());
                 } catch (...) {
                 }
             }
+            if (fs::exists(rd.path() / "evaluation.json", ec)) r.evaluation = evaluationLine((rd.path() / "evaluation.json").string());
             if (!ck.empty()) runs.push_back(std::move(r));
         }
     }
@@ -1013,6 +1053,41 @@ bool Training::renderClip(const std::string& checkpoint, std::string& err) {
     if (!I.clipProc) return false;
     clipStatus = "Rendering a clip of " + ck.filename().string() + "...";
     return true;
+}
+
+bool Training::evalBusy() const { return impl_->evalProc != nullptr; }
+
+bool Training::evaluate(const Run& run, std::string& err) {
+    Impl& I = *impl_;
+    if (evalBusy()) {
+        err = "an evaluation is already running";
+        return false;
+    }
+    fs::path py = paths::python();
+    I.evalRun = run.dir;
+    std::string cmd = quote(py.string()) + " -u -I tools\\train\\evaluate.py " + quote(run.latest) + " --envs 64 --seconds 30 --json " +
+                      quote((fs::path(run.dir) / "evaluation.json").string());
+    I.evalProc = launch(cmd, root, (fs::path(root) / "runs" / "_evaluate.log").string(), err, true);
+    if (!I.evalProc) return false;
+    evalStatus = "Evaluating " + fs::path(run.latest).filename().string() + " (64 robots, 30 s)...";
+    return true;
+}
+
+bool Training::continueRun(App& app, const Run& run, std::string& err) {
+    int idx = -1;
+    scanTasks();
+    for (int i = 0; i < (int)taskFiles.size(); i++)
+        if (taskFiles[i] == run.task + ".json") idx = i;
+    if (idx < 0) {
+        err = "tasks/" + run.task + ".json is gone: nothing to continue";
+        return false;
+    }
+    if (idx != taskIndex && !loadTask(idx, err)) return false;
+    resumeFrom = run.latest;
+    bool ok = start(app, err);
+    resumeFrom.clear();
+    if (ok) status_ = "Continuing " + run.task + " from " + fs::path(run.latest).filename().string() + "...";
+    return ok;
 }
 
 void Training::openPath(const std::string& path) {

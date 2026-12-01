@@ -376,6 +376,36 @@ by the task's name patterns, joints by the action's pattern, the base by the fre
   engine knows (`export_policy.ENGINE_OBS`); export refuses others with a clear message for now.
 - Format 1 (the first go2_walk layout, runs before 2026-11-30) is upgraded on load (`task_format.upgrade`): same
   parts as its name rules, its `termination` reward weight / dt (format 1 added it once per step, not times dt).
+#### Electro runs every trained policy; Continue, Evaluate, CPU use (2026-12-01)
+
+- Policy files format 2 (`export_policy.py`, `src/policy.h`): `base` floating / fixed, `actions` (groups: joint_position
+  with kp / kd, joint_velocity with kv, joint_torque; their joints, scale, clip, offsets and the training model's force
+  limits), `idle` (motors no group drives: the control training gave them), `obs_joints` / `obs_default` (joint_pos /
+  joint_vel), `command` (base_velocity with ranges and min_speed, or target_position with x / y / z ranges and its
+  body), `objects` (shape, half size, centre from the robot's start, yaw, fixed, mass, friction, colour; at the
+  curriculum level in curriculum.json), the observation terms (body_position with its body, object_position with its
+  object). Format-1 files load as one position group. The engine (`physics.cpp` bindPolicy / runPolicy) computes
+  base_height, body_position and object_position too, runs fixed-base robots (base from its body), drives each group
+  through a motor (PD / speed servo / torque computed by Electro) or a servo of the group's kind (its own gains), adds the
+  policy's objects to the scene when none of that name is there, draws a target point (red) and the Robot tab shows
+  target sliders (reach) or speed sliders (walk) within the trained ranges. The drive test keeps its commands inside
+  them (a balancer told to go sideways, never trained, blew up the physics).
+- Parity (`parity_check.py`): each recorded state is set in training's own environment (base, joints, objects;
+  a fixed base: objects relative to it), the observation computed by the training code: Go2 walk (actions 1.2e-6),
+  balancer (wheel torques, 1.4e-7), arm (fixed base, 4 of 6 motors, target command, 5.5e-7): PARITY OK.
+- Bug fixed: joint_position read a position servo's control range (radians) as its force limit (Electro's arm: 1.6
+  N m for a shoulder that may give 15): `actions._torque` uses the force range, a plain motor's control range, else no
+  limit. The arm then learned in minutes: Electro run (15 min) evaluated at 2.9 cm hand error (was 17 cm).
+- go2_cube: `above_object` `while_off` (no reward for a raised foot once on the cube: robots stood on three legs).
+- Continue training (Runs): the run's task file as it is now, from the latest checkpoint (`train.py --resume`); the
+  curriculum continues from curriculum.json (written whenever it steps). Evaluate (Runs): evaluate.py on 64 robots for
+  30 s in the background, kept in the run's evaluation.json and shown under the run.
+- CPU use (Run card): all cores, all but one (default) or half (`train.py --threads`); the trainer runs at below-normal
+  priority. Measured: 5 of 6 cores 4,142 robot-steps/s against 4,850. The PC crashed three times during long trainings
+  (blue screens 0x0A / 0x139: a driver or hardware instability under load, not the load itself).
+- Unattended (tests, long runs): `--train-task <file> [--train-minutes N] [--train-resume <ckpt>] [--train-cpu 0-2]`
+  (the Start button's code, quits when done), `--eval-run <run folder part>` (the Evaluate button's).
+
 #### Task editor in the Training tab (2026-11-30)
 
 - Every part of a format-2 task is edited in Electro (Training tab > Task settings, `src/gui_task_editor.inc`, included

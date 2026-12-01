@@ -545,6 +545,8 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--train-task") o.trainTask = next();
         else if (a == "--train-minutes") o.trainMinutes = (float)atof(next());
         else if (a == "--train-resume") o.trainResume = next();
+        else if (a == "--eval-run") o.evalRun = next();
+        else if (a == "--train-cpu") o.trainCpu = atoi(next());
         else if (a == "--hw-test") o.hwTest = true;
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
@@ -829,6 +831,7 @@ int main(int argc, char** argv) {
                         if (tr.taskFiles[i] == app.opt.trainTask) idx = i;
                     if (idx < 0 || !tr.loadTask(idx, e)) printf("TRAINTASK load failed: %s %s%c", app.opt.trainTask.c_str(), e.c_str(), 10);
                     tr.minutes = app.opt.trainMinutes;
+                    tr.cpuUse = std::clamp(app.opt.trainCpu, 0, 2);
                     tr.resumeFrom = app.opt.trainResume;
                     if (!tr.start(app, e)) {
                         printf("TRAINTASK start failed: %s%c", e.c_str(), 10);
@@ -840,6 +843,31 @@ int main(int argc, char** argv) {
                     stage = 2;
                     printf("TRAINTASK finished: %s run %s%c", tr.statusText().c_str(), tr.runDir().c_str(), 10);
                     for (const std::string& l : tr.logTail()) printf("  %s%c", l.c_str(), 10);
+                    fflush(stdout);
+                    glfwSetWindowShouldClose(app.window, 1);
+                }
+            }
+            // --eval-run: Evaluate as the Training tab's button does; print the result line and quit
+            if (!app.opt.evalRun.empty()) {
+                static int stage = 0;
+                train::Training& tr = app.training;
+                if (stage == 0) {
+                    stage = 1;
+                    tr.scanRuns();
+                    std::string e = "no run folder contains " + app.opt.evalRun;
+                    bool ok = false;
+                    for (const train::Run& r : tr.runs)
+                        if (r.dir.find(app.opt.evalRun) != std::string::npos) {
+                            ok = tr.evaluate(r, e);
+                            break;
+                        }
+                    if (!ok) {
+                        printf("EVAL failed: %s%c", e.c_str(), 10);
+                        glfwSetWindowShouldClose(app.window, 1);
+                    }
+                } else if (stage == 1 && !tr.evalBusy()) {
+                    stage = 2;
+                    printf("EVAL %s%c", tr.evalStatus.c_str(), 10);
                     fflush(stdout);
                     glfwSetWindowShouldClose(app.window, 1);
                 }

@@ -40,7 +40,9 @@ struct Options {
     // --train-task <file> [--train-minutes N] [--train-resume <checkpoint>]: the Training tab's Start on that task
     // (Electro's physics, its settings), then quit when the run finishes (unattended training through Electro).
     std::string trainTask, trainResume;
-    float trainMinutes = 10.0f;  // test: the Training tab's task editor on this task file (see main.cpp)
+    float trainMinutes = 10.0f;
+    std::string evalRun;  // --eval-run <part of a run folder>: the Training tab's Evaluate on that run, then quit
+    int trainCpu = 1;     // --train-cpu 0/1/2: the Training tab's CPU use for --train-task  // test: the Training tab's task editor on this task file (see main.cpp)
     bool hwTest = false;      // test: hardware input (simulated device) mapped onto the first robot  // test: Training tab's Render clip + TensorBoard (no windows opened)
     std::string driveRun;  // test: Training::driveInScene with the newest run whose folder contains this ("-": any)
     std::string policy;  // tests: .policy file for the first --robot ("drive" script: a command sequence)

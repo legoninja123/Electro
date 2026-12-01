@@ -2844,6 +2844,14 @@ void trainingPage(App& app) {
     helpMarker("The trainer uses the robot exactly as Electro simulates it (Electro's floor, time step, solver and "
                "contact settings, URDF fixes, servos and collision shapes), so a policy behaves the same when you play it "
                "here. Off: the robot file with the task's own physics settings (older runs).");
+    {
+        const char* uses[] = {"All cores (fastest)", "All but one core", "Half the cores (coolest)"};
+        ui::Combo("CPU use", &tr.cpuUse, uses, 3);
+        helpMarker("How many CPU cores step the training robots. All cores trains fastest but keeps the CPU at full load "
+                   "and heat. All but one (default) leaves a core to Windows and Electro. Half the cores: much less heat, "
+                   "for a PC that overheats or crashes under full load. The trainer always runs at below-normal priority, "
+                   "so the rest of the PC stays responsive.");
+    }
     ui::Checkbox("Cap the viewport at 60 fps", &tr.lowViewportRate);
     helpMarker("While training, redraw at most 60 times a second so the CPU cores go to the training robots (an "
                "uncapped viewport slowed training about 6x; 60 fps costs it nothing measurable).");
@@ -2990,6 +2998,7 @@ void trainingPage(App& app) {
     helpMarker("Opens TensorBoard in your browser with every run's curves (it takes a few seconds to start).");
     if (!tr.clipStatus.empty()) ImGui::TextDisabled("%s", tr.clipStatus.c_str());
     if (!tr.policyStatus.empty()) ImGui::TextDisabled("%s", tr.policyStatus.c_str());
+    if (!tr.evalStatus.empty()) ImGui::TextDisabled("%s", tr.evalStatus.c_str());
     if (tr.runs.empty()) ImGui::TextDisabled("No runs yet.");
     int shown = 0;
     for (const train::Run& r : tr.runs) {
@@ -3038,6 +3047,31 @@ void trainingPage(App& app) {
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Folder", ImVec2(qw, 0))) tr.openPath(r.dir);
+        float hw = (ImGui::GetContentRegionAvail().x - sp) / 2;
+        ImGui::BeginDisabled(tr.busy());
+        if (ImGui::Button("Continue training", ImVec2(hw, 0))) {
+            std::string err;
+            message = tr.continueRun(app, r, err) ? "" : err;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Train this run's task further from its latest checkpoint, with the task as it is now (changed "
+                              "rewards apply); a curriculum goes on from the level it reached.");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(tr.evalBusy());
+        if (ImGui::Button("Evaluate", ImVec2(hw, 0))) {
+            std::string err;
+            if (!tr.evaluate(r, err)) message = err;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Run the latest checkpoint on 64 robots for 30 s: how often they succeed, fail or run out of time, "
+                              "and how well they follow their commands.");
+        if (!r.evaluation.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.72f, 0.78f, 0.72f, 1));
+            ImGui::TextWrapped("%s", r.evaluation.c_str());
+            ImGui::PopStyleColor();
+        }
         ImGui::PopID();
     }
 }

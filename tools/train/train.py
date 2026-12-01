@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--resume", default="", help="checkpoint .pt to continue from (its run's curriculum level too)")
     ap.add_argument("--torch-threads", type=int, default=1)
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads stepping the robots (0: every core)")
     ap.add_argument("--stream", default="", help="host:port of Blender RT's training link (live stats, poses, Stop)")
     ap.add_argument("--view", type=int, default=6, help="environments streamed to the engine for the live view")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -113,7 +114,7 @@ def main():
     torch.manual_seed(args.seed)
     # The network runs on the GPU; PyTorch's CPU thread pool would only compete with MuJoCo's stepping threads.
     torch.set_num_threads(args.torch_threads)
-    env = RslEnv(task, num_envs=args.envs, seed=args.seed, device=args.device)
+    env = RslEnv(task, num_envs=args.envs, seed=args.seed, device=args.device, threads=args.threads or None)
     env.env.curriculum_file = os.path.join(log_dir, "curriculum.json")
     if env.env.curriculum.terms:
         with open(env.env.curriculum_file, "w", encoding="utf-8") as f:

@@ -52,6 +52,8 @@ struct Run {
     std::string clip;
     std::string policy;  // exported policy of the latest checkpoint (model_<it>.policy), "" if not exported yet
     std::string robot;   // the task's robot file (absolute)
+    std::string task;    // the task's name (tasks/<task>.json is what Continue trains further)
+    std::string evaluation;  // the last Evaluate's results in one line ("" = not evaluated yet)
 };
 
 enum class State { Idle, Starting, Training, Stopping, Finished, Failed };
@@ -106,6 +108,11 @@ public:
     float viewLag() const { return view_.empty() ? 0.0f : (float)(view_[0].simT - playT_); }  // shown behind newest (s)
     bool lowViewportRate = true;  // redraw at viewportFps while training (CPU cores go to the trainer)
     int viewportFps = 60;
+    // CPU cores the trainer steps robots on: 0 all (fastest), 1 all but one (default: Windows and Electro keep one),
+    // 2 half (coolest, for a PC that overheats or crashes under full load). The trainer also runs at below-normal
+    // priority.
+    int cpuUse = 1;
+    int trainingThreads() const;
     bool engineModel = true;      // train on the model exactly as Electro simulates it (PhysicsWorld::exportRobotModel)
 
     // ---- training run
@@ -128,6 +135,14 @@ public:
     std::vector<Run> runs;
     void scanRuns();
     bool renderClip(const std::string& checkpoint, std::string& err);
+    // Evaluate: the run's latest checkpoint on 64 robots for 30 s (tools/train/evaluate.py, in the background):
+    // success / failure / time-out shares and the commands' errors, kept in the run's evaluation.json.
+    bool evaluate(const Run& run, std::string& err);
+    bool evalBusy() const;
+    std::string evalStatus;
+    // Continue: trains the run's task further from its latest checkpoint (its curriculum level too), with the task
+    // file as it is now (tuned settings apply).
+    bool continueRun(App& app, const Run& run, std::string& err);
     bool clipBusy() const;
     std::string clipStatus;
     void openPath(const std::string& path);  // file or folder with the shell
