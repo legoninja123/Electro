@@ -1595,21 +1595,31 @@ void policySection(App& app, RobotDesc& rd) {
         helpMarker("A trained policy moves this robot while the simulation runs: 50 times a second it reads the robot's "
                    "sensors (body rotation and spin, joint angles and speeds, the command) and sets the joint targets; "
                    "the motors follow them with the gains it was trained with. The motor sliders below have no effect.");
-        ui::Checkbox("Drive with keyboard", &app.policyDrive);
-        helpMarker("While simulating, with this robot selected: W / S forward and back, A / D turn, Q / E sideways, "
-                   "Shift for full speed.");
-        ui::Checkbox("Camera follows", &app.policyFollow);
-        ImGui::BeginDisabled(app.policyDrive && w.simulating());
-        ui::SliderFloat("Forward m/s", &rd.command.x, P->velX[0], P->velX[1], "%.2f");
-        ui::SliderFloat("Sideways m/s", &rd.command.y, P->velY[0], P->velY[1], "%.2f");
-        ui::SliderFloat("Turn rad/s", &rd.command.z, P->yawRate[0], P->yawRate[1], "%.2f");
-        ImGui::EndDisabled();
-        glm::vec3 p, v, av;
-        glm::quat q;
-        if (w.simulating() && w.robotBase(rd.id, p, q, &v, &av))
-            ImGui::TextDisabled("Now: forward %+.2f, sideways %+.2f m/s, turn %+.2f rad/s", v.x, v.y, av.z);
-        else if (app.policyDrive)
-            ImGui::TextDisabled("Press Play, then W A S D (Q / E sideways, Shift faster).");
+        if (P->command == policy::Cmd::Velocity) {
+            ui::Checkbox("Drive with keyboard", &app.policyDrive);
+            helpMarker("While simulating, with this robot selected: W / S forward and back, A / D turn, Q / E sideways, "
+                       "Shift for full speed.");
+            ui::Checkbox("Camera follows", &app.policyFollow);
+            ImGui::BeginDisabled(app.policyDrive && w.simulating());
+            if (P->velX[0] < P->velX[1]) ui::SliderFloat("Forward m/s", &rd.command.x, P->velX[0], P->velX[1], "%.2f");
+            if (P->velY[0] < P->velY[1]) ui::SliderFloat("Sideways m/s", &rd.command.y, P->velY[0], P->velY[1], "%.2f");
+            if (P->yawRate[0] < P->yawRate[1]) ui::SliderFloat("Turn rad/s", &rd.command.z, P->yawRate[0], P->yawRate[1], "%.2f");
+            ImGui::EndDisabled();
+            glm::vec3 p, v, av;
+            glm::quat q;
+            if (w.simulating() && w.robotBase(rd.id, p, q, &v, &av))
+                ImGui::TextDisabled("Now: forward %+.2f, sideways %+.2f m/s, turn %+.2f rad/s", v.x, v.y, av.z);
+            else if (app.policyDrive)
+                ImGui::TextDisabled("Press Play, then W A S D (Q / E sideways, Shift faster).");
+        } else if (P->command == policy::Cmd::Target) {  // a point to reach, in the robot's frame
+            ui::SliderFloat("Target x (forward)", &rd.command.x, P->targetX[0], P->targetX[1], "%.2f m");
+            ui::SliderFloat("Target y (left)", &rd.command.y, P->targetY[0], P->targetY[1], "%.2f m");
+            ui::SliderFloat("Target z (up)", &rd.command.z, P->targetZ[0], P->targetZ[1], "%.2f m");
+            helpMarker(("Where the robot's " + std::string(P->targetBody.empty() ? "hand" : P->targetBody) +
+                        " should go, from its base (the ranges it was trained on). Drawn as a red ball.").c_str());
+        } else {
+            ImGui::TextDisabled("No command: the task's own goal (%zu object%s in its scene).", P->objects.size(), P->objects.size() == 1 ? "" : "s");
+        }
         if (ImGui::Button("Remove policy")) w.setRobotPolicy(rd.id, "");
     } else if (!rd.policy.empty() && !perr.empty()) {
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", perr.c_str());
@@ -3545,6 +3555,24 @@ void collisionOverlay(App& app) {
 }
 
 // The shapes of the training-profile part being edited, outlined in orange over the viewport.
+// A policy's target point (a reach task's command, in the robot's base frame): a red ball where the hand should go.
+void policyTargetOverlay(App& app) {
+    PhysicsWorld& w = app.physics;
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    for (const RobotDesc& rd : w.robots()) {
+        if (rd.transient) continue;
+        std::shared_ptr<const policy::Policy> P = w.robotPolicy(rd.id);
+        if (!P || P->command != policy::Cmd::Target) continue;
+        glm::vec3 p;
+        glm::quat q;
+        if (!w.robotBase(rd.id, p, q)) p = rd.position, q = glm::angleAxis(rd.yaw, glm::vec3(0, 0, 1));  // (a fixed base)
+        glm::vec2 s;
+        if (!physapp::project(app, p + q * rd.command, s)) continue;
+        dl->AddCircleFilled(ImVec2(s.x, s.y), 7.0f, IM_COL32(235, 60, 45, 230));
+        dl->AddCircle(ImVec2(s.x, s.y), 7.0f, IM_COL32(0, 0, 0, 160), 0, 1.5f);
+    }
+}
+
 void profileOverlay(App& app) {
     if (g_profileHi.frame < ImGui::GetFrameCount() - 1 || g_profileHi.part < 0) return;
     PhysicsWorld& w = app.physics;
@@ -3747,6 +3775,7 @@ void physicsOverlay(App& app) {
     }
     collisionOverlay(app);
     profileOverlay(app);
+    policyTargetOverlay(app);
     contactOverlay(app);
     tgizmo::draw(app);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();  // (under the panels)

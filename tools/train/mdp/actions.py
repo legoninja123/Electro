@@ -41,10 +41,14 @@ def select_actuators(model, joints: str | list[str] | None = ".*", group: str | 
 
 
 def _torque(src, k) -> float:
-    """The most force an actuator of the robot file may give: its control range (motors) or force range."""
+    """The most force an actuator of the robot file may give: its force range, else (a plain motor, whose control
+    is a force) its control range. A servo's control range is a position or speed, never a force: a servo without a
+    force range is unlimited. (Reading a position servo's range in radians as newton-metres left Electro's arm, whose
+    shoulder may give 15 N m, with 1.6 N m: too weak to lift its own arm.)"""
     if src.actuator_forcelimited[k]:
         return float(np.max(np.abs(src.actuator_forcerange[k])))
-    return float(np.max(np.abs(src.actuator_ctrlrange[k]))) if src.actuator_ctrllimited[k] else 1e4
+    servo = int(src.actuator_biastype[k]) != int(mujoco.mjtBias.mjBIAS_NONE)
+    return float(np.max(np.abs(src.actuator_ctrlrange[k]))) if src.actuator_ctrllimited[k] and not servo else 1e4
 
 
 class _JointAction:
@@ -73,7 +77,7 @@ class joint_position(_JointAction):
     offset   "default": around the default pose; "zero": absolute positions
     clip     actions are clipped to +-clip first
     kp, kd   the servos' stiffness and damping; the motors become torque-limited PD servos (torque limit: the
-             robot file's control range)"""
+             robot file's force range, or a plain motor's control range)"""
 
     def __init__(self, env, joints=".*", group=None, scale=0.25, offset="default", clip=10.0, kp=35.0, kd=0.5):
         if offset not in ("default", "zero"):
@@ -88,7 +92,7 @@ class joint_position(_JointAction):
         """Before compiling the training model: turn the selected motors into PD position servos."""
         for k in select_actuators(src, joints, group, groups):
             a = spec.actuators[int(k)]
-            torque = float(np.max(np.abs(src.actuator_ctrlrange[k]))) if src.actuator_ctrllimited[k] else 1e4
+            torque = _torque(src, k)
             a.set_to_position(kp=float(kp), kv=float(kd))
             a.ctrllimited = mujoco.mjtLimited.mjLIMITED_FALSE
             a.forcelimited = mujoco.mjtLimited.mjLIMITED_TRUE

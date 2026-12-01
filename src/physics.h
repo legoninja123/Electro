@@ -243,7 +243,14 @@ struct PolicyProbe {
     int steps = 0;                    // control steps since the start
     float command[3] = {0, 0, 0};     // RobotDesc::command at that step
     std::vector<float> obs, action;   // network input (scaled) and output (before clipping)
-    std::vector<float> qpos, qvel;    // root free joint (7 / 6) then the policy's joints, in its order
+    std::vector<float> last;          // the previous action (clipped), as last_action saw it
+    std::vector<float> qpos, qvel;    // the base (position, quaternion / linear, angular velocity) then the policy's
+                                      // observed joints (Policy::obsJoints), in its order
+    struct Thing {
+        std::string name;
+        float pose[7] = {0, 0, 0, 1, 0, 0, 0};  // position, quaternion (w x y z)
+    };
+    std::vector<Thing> objects;       // the scene objects the policy was trained with
 };
 // A robot part to draw (its visual geoms: MuJoCo groups 0-2).
 struct RobotVisual {

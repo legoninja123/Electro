@@ -67,7 +67,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=0.0, help="stop after this much wall time (0 = use --iterations)")
     ap.add_argument("--iterations", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--resume", default="", help="checkpoint .pt to continue from")
+    ap.add_argument("--resume", default="", help="checkpoint .pt to continue from (its run's curriculum level too)")
     ap.add_argument("--torch-threads", type=int, default=1)
     ap.add_argument("--stream", default="", help="host:port of Blender RT's training link (live stats, poses, Stop)")
     ap.add_argument("--view", type=int, default=6, help="environments streamed to the engine for the live view")
@@ -84,6 +84,16 @@ def main():
     except ValueError as e:
         raise SystemExit(f"task {task_path}: {e}")
     args.envs = args.envs or int(task.get("learning", {}).get("envs", 1024))
+    if args.resume:  # continue: the curriculum starts where the earlier run got to (not at its start again)
+        reached_path = os.path.join(os.path.dirname(os.path.abspath(args.resume)), "curriculum.json")
+        if os.path.exists(reached_path):
+            with open(reached_path, encoding="utf-8") as f:
+                reached = json.load(f)
+            for k, c in task.get("curriculum", {}).items():
+                if isinstance(c, dict) and k in reached:
+                    c["start"] = reached[k]
+                    print(f"curriculum {k}: continuing at {reached[k]}")
+        task["resumed_from"] = os.path.relpath(os.path.abspath(args.resume), ROOT).replace("\\", "/")
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     log_dir = os.path.join(ROOT, "runs", task["name"], stamp)
     os.makedirs(log_dir, exist_ok=True)
@@ -104,6 +114,10 @@ def main():
     # The network runs on the GPU; PyTorch's CPU thread pool would only compete with MuJoCo's stepping threads.
     torch.set_num_threads(args.torch_threads)
     env = RslEnv(task, num_envs=args.envs, seed=args.seed, device=args.device)
+    env.env.curriculum_file = os.path.join(log_dir, "curriculum.json")
+    if env.env.curriculum.terms:
+        with open(env.env.curriculum_file, "w", encoding="utf-8") as f:
+            json.dump(env.env.curriculum.values(), f, indent=2)
     from rsl_rl.runners import OnPolicyRunner
 
     runner = OnPolicyRunner(env, env.train_cfg(json.loads(json.dumps(cfg))), log_dir=log_dir, device=args.device)

@@ -43,7 +43,7 @@
 
   "rewards": {
     "approach": {"type": "approach_object", "object": "cube", "sigma": 0.5, "weight": 1.0},
-    "front_feet_up": {"type": "above_object", "part": "feet", "object": "cube", "shapes": [0, 1], "weight": 1.0},
+    "front_feet_up": {"type": "above_object", "part": "feet", "object": "cube", "shapes": [0, 1], "while_off": true, "weight": 1.0},
     "feet_on_cube": {"type": "on_object", "part": "feet", "object": "cube", "weight": 3.0},
     "body_over_cube": {"type": "base_height_exp", "object": "cube", "height": 0.27, "sigma": 0.02, "weight": 1.0},
     "steady_landing": {"type": "steady_on_object", "part": "feet", "object": "cube", "weight": 1.0},

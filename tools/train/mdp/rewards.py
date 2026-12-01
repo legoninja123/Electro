@@ -187,18 +187,23 @@ def on_object(env, part, object, tolerance=0.01):
 
 
 @register("reward")
-def above_object(env, part, object, margin=0.02, shapes=None):
+def above_object(env, part, object, margin=0.02, shapes=None, while_off=False):
     """Share (0-1) of a part's shapes held above an object's top (e.g. the front feet lifted over a step: the first
     move of climbing).
 
-    margin   how far above the top (m)
-    shapes   which of the part's shapes count, by their place in the part (e.g. [0, 1]: the first two, a Go2's
-             front feet); empty: all"""
+    margin      how far above the top (m)
+    shapes      which of the part's shapes count, by their place in the part (e.g. [0, 1]: the first two, a Go2's
+                front feet); empty: all
+    while_off   only until the part touches the object: no reward for holding a foot up once standing on it (without
+                this a Go2 on a 12.5 cm cube learned to stand on three legs, front foot raised, and never succeeded)"""
     geoms = env.part(part)
     if shapes:
         geoms = geoms[list(shapes)]
     z = env.geom_pos(geoms)[:, :, 2]
-    return np.mean(z > env.object_top(object)[:, None] + margin, axis=1)
+    r = np.mean(z > env.object_top(object)[:, None] + margin, axis=1)
+    if while_off:
+        r = r * ~(env.contacts(part, object) > 0).any(axis=1)
+    return r
 
 
 @register("reward")

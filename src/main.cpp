@@ -542,6 +542,9 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--drive-run") o.driveRun = next();
         else if (a == "--tools-test") o.toolsTest = true;
         else if (a == "--editor-test") o.editorTest = next();
+        else if (a == "--train-task") o.trainTask = next();
+        else if (a == "--train-minutes") o.trainMinutes = (float)atof(next());
+        else if (a == "--train-resume") o.trainResume = next();
         else if (a == "--hw-test") o.hwTest = true;
         else if (a == "--debug") o.debugMode = atoi(next());
         else if (a == "--set") o.sets.push_back(next());
@@ -811,6 +814,34 @@ int main(int argc, char** argv) {
                     printf("TRAIN failed: %s%c", app.training.statusText().c_str(), 10);
                     for (const std::string& l : app.training.logTail()) printf("  %s%c", l.c_str(), 10);
                     app.renderer.requestCapture(app.opt.capture);
+                }
+            }
+            // --train-task: start the task as the Training tab's Start button does; quit when the run ends
+            if (!app.opt.trainTask.empty()) {
+                static int stage = 0;
+                train::Training& tr = app.training;
+                if (stage == 0) {
+                    stage = 1;
+                    std::string e;
+                    tr.scanTasks();
+                    int idx = -1;
+                    for (int i = 0; i < (int)tr.taskFiles.size(); i++)
+                        if (tr.taskFiles[i] == app.opt.trainTask) idx = i;
+                    if (idx < 0 || !tr.loadTask(idx, e)) printf("TRAINTASK load failed: %s %s%c", app.opt.trainTask.c_str(), e.c_str(), 10);
+                    tr.minutes = app.opt.trainMinutes;
+                    tr.resumeFrom = app.opt.trainResume;
+                    if (!tr.start(app, e)) {
+                        printf("TRAINTASK start failed: %s%c", e.c_str(), 10);
+                        glfwSetWindowShouldClose(app.window, 1);
+                    } else
+                        printf("TRAINTASK started %s, %d robots, %.0f min%c", app.opt.trainTask.c_str(), tr.envs, tr.minutes, 10);
+                    fflush(stdout);
+                } else if (stage == 1 && !tr.busy()) {
+                    stage = 2;
+                    printf("TRAINTASK finished: %s run %s%c", tr.statusText().c_str(), tr.runDir().c_str(), 10);
+                    for (const std::string& l : tr.logTail()) printf("  %s%c", l.c_str(), 10);
+                    fflush(stdout);
+                    glfwSetWindowShouldClose(app.window, 1);
                 }
             }
             // --editor-test <task file>: the Training tab's task editor without the mouse: a new blank task (checked),
@@ -2218,6 +2249,19 @@ int main(int argc, char** argv) {
                 if (rd && phase < nPhases) {
                     const Phase& ph = phases[phase];
                     rd->command = ph.cmd;
+                    if (auto P = app.physics.robotPolicy(rd->id)) {  // (commands the policy was trained on)
+                        if (P->command == policy::Cmd::Velocity) {
+                            rd->command.x = std::clamp(rd->command.x, P->velX[0], P->velX[1]);
+                            rd->command.y = std::clamp(rd->command.y, P->velY[0], P->velY[1]);
+                            rd->command.z = std::clamp(rd->command.z, P->yawRate[0], P->yawRate[1]);
+                        } else if (P->command == policy::Cmd::Target) {  // a point per phase, spread over the trained box
+                            static const float f[6][3] = {{0.5f, 0.5f, 0.5f}, {0.9f, 0.2f, 0.3f}, {0.2f, 0.8f, 0.8f},
+                                                          {0.5f, 0.1f, 0.6f}, {0.8f, 0.9f, 0.2f}, {0.3f, 0.5f, 0.9f}};
+                            auto lerp = [](const float* r, float t) { return r[0] + (r[1] - r[0]) * t; };
+                            rd->command = glm::vec3(lerp(P->targetX, f[phase][0]), lerp(P->targetY, f[phase][1]), lerp(P->targetZ, f[phase][2]));
+                        } else
+                            rd->command = glm::vec3(0.0f);
+                    }
                     glm::vec3 p, v, av;
                     glm::quat q;
                     if (t > ph.t1 - 2.0 && app.physics.robotBase(rd->id, p, q, &v, &av)) {
@@ -2239,7 +2283,11 @@ int main(int argc, char** argv) {
                         snprintf(head, sizeof(head), "{\"time\":%.6f,\"step\":%d,\"command\":", pr.time, pr.steps);
                         probes += std::string(probes.empty() ? "" : ",\n") + head + arr(pr.command, 3) + ",\"obs\":" +
                                   arr(pr.obs.data(), pr.obs.size()) + ",\"action\":" + arr(pr.action.data(), pr.action.size()) +
-                                  ",\"qpos\":" + arr(pr.qpos.data(), pr.qpos.size()) + ",\"qvel\":" + arr(pr.qvel.data(), pr.qvel.size()) + "}";
+                                  ",\"qpos\":" + arr(pr.qpos.data(), pr.qpos.size()) + ",\"qvel\":" + arr(pr.qvel.data(), pr.qvel.size()) +
+                                  ",\"last\":" + arr(pr.last.data(), pr.last.size()) + ",\"objects\":{";
+                        for (size_t oi = 0; oi < pr.objects.size(); oi++)
+                            probes += std::string(oi ? "," : "") + "\"" + pr.objects[oi].name + "\":" + arr(pr.objects[oi].pose, 7);
+                        probes += "}}";
                         nextProbe += 0.7;
                     }
                     if (t >= ph.t1) {
@@ -2247,8 +2295,8 @@ int main(int argc, char** argv) {
                         glm::vec3 bp(0.0f);
                         glm::quat bq;
                         app.physics.robotBase(rd->id, bp, bq);
-                        printf("DRIVE %-13s cmd=(%+.2f %+.2f %+.2f) got=(%+.2f %+.2f %+.2f) base_z=%.3f t=%.2f%c", ph.name, ph.cmd.x, ph.cmd.y,
-                               ph.cmd.z, avg.x, avg.y, avg.z, bp.z, t, 10);
+                        printf("DRIVE %-13s cmd=(%+.2f %+.2f %+.2f) got=(%+.2f %+.2f %+.2f) base_z=%.3f t=%.2f%c", ph.name, rd->command.x, rd->command.y,
+                               rd->command.z, avg.x, avg.y, avg.z, bp.z, t, 10);
                         phase++;
                         sum = glm::vec3(0.0f);
                         cnt = 0;

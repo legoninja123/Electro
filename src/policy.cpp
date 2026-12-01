@@ -48,23 +48,78 @@ std::shared_ptr<const Policy> load(const std::string& path, std::string& err) {
         P->task = h.value("task", "");
         P->robot = h.value("robot", "");
         P->checkpoint = h.value("checkpoint", "");
-        P->joints = h.at("joints").get<std::vector<std::string>>();
-        P->defaultPos = h.at("default_joint_pos").get<std::vector<float>>();
-        P->torqueLimit = h.at("torque_limit").get<std::vector<float>>();
-        P->kp = h.at("kp");
-        P->kd = h.at("kd");
-        P->actionScale = h.at("action_scale");
-        P->actionClip = h.at("action_clip");
+        int format = h.value("format", 1);
         P->controlDt = h.at("control_dt");
         P->physicsDt = h.value("physics_dt", 0.004f);
         P->baseHeight = h.value("base_height", 0.3f);
-        const json& c = h.at("commands");
-        for (int k = 0; k < 2; k++) {
-            P->velX[k] = c.at("lin_vel_x")[k];
-            P->velY[k] = c.at("lin_vel_y")[k];
-            P->yawRate[k] = c.at("ang_vel_z")[k];
+        auto range = [](const json& c, const char* k, float* out) {
+            if (c.contains(k) && c[k].is_array() && c[k].size() == 2) out[0] = c[k][0], out[1] = c[k][1];
+        };
+        if (format < 2) {  // the first exports: every motor one position group, a velocity command, a free base
+            Policy::Group g;
+            g.type = Act::Position;
+            g.joints = h.at("joints").get<std::vector<std::string>>();
+            g.offset = h.at("default_joint_pos").get<std::vector<float>>();
+            g.torqueLimit = h.at("torque_limit").get<std::vector<float>>();
+            g.kp = h.at("kp"), g.kd = h.at("kd"), g.scale = h.at("action_scale"), g.clip = h.at("action_clip");
+            g.size = (int)g.joints.size();
+            P->groups.push_back(g);
+            P->obsJoints = g.joints, P->obsDefault = g.offset;
+            P->command = Cmd::Velocity;
+            const json& c = h.at("commands");
+            range(c, "lin_vel_x", P->velX), range(c, "lin_vel_y", P->velY), range(c, "ang_vel_z", P->yawRate);
+        } else {
+            P->floating = h.value("base", std::string("floating")) == "floating";
+            for (const json& a : h.at("actions")) {
+                Policy::Group g;
+                std::string t = a.at("type");
+                g.type = t == "joint_position" ? Act::Position : t == "joint_velocity" ? Act::Velocity : t == "joint_torque" ? Act::Torque
+                                                                                                         : throw std::runtime_error("unknown action " + t);
+                g.joints = a.at("joints").get<std::vector<std::string>>();
+                g.offset = a.at("offset").get<std::vector<float>>();
+                g.torqueLimit = a.at("torque_limit").get<std::vector<float>>();
+                g.scale = a.value("scale", 1.0f), g.clip = a.value("clip", 100.0f);
+                g.kp = a.value("kp", 0.0f), g.kd = a.value("kd", 0.0f), g.kv = a.value("kv", 0.0f);
+                g.size = (int)g.joints.size();
+                if ((int)g.offset.size() != g.size || (int)g.torqueLimit.size() != g.size) throw std::runtime_error("action group sizes");
+                P->groups.push_back(g);
+            }
+            for (const json& i : h.value("idle", json::array())) P->idle.push_back({i.at("joint"), i.at("ctrl")});
+            P->obsJoints = h.at("obs_joints").get<std::vector<std::string>>();
+            P->obsDefault = h.at("obs_default").get<std::vector<float>>();
+            const json& c = h.value("command", json());
+            if (c.is_object()) {
+                std::string t = c.at("type");
+                if (t == "base_velocity") {
+                    P->command = Cmd::Velocity;
+                    range(c, "lin_vel_x", P->velX), range(c, "lin_vel_y", P->velY), range(c, "ang_vel_z", P->yawRate);
+                    P->minSpeed = c.value("min_speed", 0.1f);
+                } else if (t == "target_position") {
+                    P->command = Cmd::Target;
+                    range(c, "x", P->targetX), range(c, "y", P->targetY), range(c, "z", P->targetZ);
+                    if (c.contains("body") && c["body"].is_string()) P->targetBody = c["body"];
+                } else
+                    throw std::runtime_error("unknown command " + t);
+            }
+            for (const json& o : h.value("objects", json::array())) {
+                Policy::Object ob;
+                ob.name = o.at("name"), ob.shape = o.at("shape");
+                for (int i = 0; i < 3; i++) ob.halfSize[i] = o.at("half_size")[i], ob.pos[i] = o.at("pos")[i];
+                ob.yawDeg = o.value("yaw_deg", 0.0f), ob.mass = o.value("mass", 1.0f), ob.friction = o.value("friction", 1.0f);
+                ob.fixed = o.value("fixed", true);
+                if (o.contains("color"))
+                    for (int i = 0; i < 3; i++) ob.color[i] = o["color"][i];
+                P->objects.push_back(ob);
+            }
         }
-        P->numActions = (int)P->joints.size();
+        int start = 0;
+        for (Policy::Group& g : P->groups) {
+            g.start = start;
+            start += g.size;
+            P->joints.insert(P->joints.end(), g.joints.begin(), g.joints.end());
+            for (int i = 0; i < g.size; i++) P->defaultPos.push_back(g.type == Act::Position ? g.offset[i] : 0.0f);
+        }
+        P->numActions = start;
         for (const json& t : h.at("observations")) {
             std::string n = t.at("term");
             Policy::Term term{Obs::BaseAngVel, t.at("size"), t.value("noise", -1.0f)};
@@ -75,6 +130,9 @@ std::shared_ptr<const Policy> load(const std::string& path, std::string& err) {
             else if (n == "joint_pos") term.kind = Obs::JointPos;
             else if (n == "joint_vel") term.kind = Obs::JointVel;
             else if (n == "last_action") term.kind = Obs::LastAction;
+            else if (n == "base_height") term.kind = Obs::BaseHeight;
+            else if (n == "body_position") term.kind = Obs::BodyPosition, term.name = t.at("body");
+            else if (n == "object_position") term.kind = Obs::ObjectPosition, term.name = t.at("object");
             else throw std::runtime_error("unknown observation " + n);
             P->obs.push_back(term);
             P->numObs += term.size;
@@ -111,7 +169,7 @@ std::shared_ptr<const Policy> load(const std::string& path, std::string& err) {
         }
         if (P->layers.empty() || P->layers.front().in != P->numObs || P->layers.back().out != P->numActions ||
             (int)P->obsScale.size() != P->numObs || (int)P->obsMean.size() != P->numObs || (int)P->defaultPos.size() != P->numActions ||
-            (int)P->torqueLimit.size() != P->numActions)
+            P->obsJoints.size() != P->obsDefault.size())
             throw std::runtime_error("sizes do not match");
         for (size_t i = 1; i < P->layers.size(); i++)
             if (P->layers[i].in != P->layers[i - 1].out) throw std::runtime_error("layers do not chain");

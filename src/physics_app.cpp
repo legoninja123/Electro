@@ -922,6 +922,7 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     if (w.simulating() && a.selectedRobot) {
         RobotDesc* r = w.findRobot(a.selectedRobot);
         std::shared_ptr<const policy::Policy> P = r ? w.robotPolicy(r->id) : nullptr;
+        if (P && P->command != policy::Cmd::Velocity) P = nullptr;  // (the keys drive speeds; a target is set in the Robot tab)
         if (P && a.policyDrive) {
             driving = true;
             glm::vec3 want(0.0f);

@@ -492,7 +492,8 @@ bool Training::start(App& app, std::string& err) {
     }
     std::string cmd = quote(py.string()) + " -u -I tools\\train\\train.py --task " + quote("tasks\\" + taskFiles[taskIndex]) +
                       " --envs " + std::to_string(envs) + " " + extra + " --stream 127.0.0.1:" + std::to_string(port) +
-                      " --view " + std::to_string(std::clamp(viewRobots, 0, 16)) + model;
+                      " --view " + std::to_string(std::clamp(viewRobots, 0, 16)) + model +
+                      (resumeFrom.empty() ? "" : " --resume " + quote(resumeFrom));
     I.proc = launch(cmd, root, I.logPath, err);
     if (!I.proc) {
         I.closeSockets();

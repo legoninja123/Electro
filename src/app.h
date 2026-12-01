@@ -36,7 +36,11 @@ struct Options {
     std::string pivot;  // "x,y,z": orbit pivot for test captures (default 0,0,1)
     int trainTest = 0;  // test: start a small training run, capture after this many training iterations
     bool toolsTest = false;
-    std::string editorTest;  // test: the Training tab's task editor on this task file (see main.cpp)
+    std::string editorTest;
+    // --train-task <file> [--train-minutes N] [--train-resume <checkpoint>]: the Training tab's Start on that task
+    // (Electro's physics, its settings), then quit when the run finishes (unattended training through Electro).
+    std::string trainTask, trainResume;
+    float trainMinutes = 10.0f;  // test: the Training tab's task editor on this task file (see main.cpp)
     bool hwTest = false;      // test: hardware input (simulated device) mapped onto the first robot  // test: Training tab's Render clip + TensorBoard (no windows opened)
     std::string driveRun;  // test: Training::driveInScene with the newest run whose folder contains this ("-": any)
     std::string policy;  // tests: .policy file for the first --robot ("drive" script: a command sequence)

@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--envs", type=int, default=64)
     ap.add_argument("--seconds", type=float, default=30.0)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--json", default="", help="also write the results here (the Training tab's Evaluate)")
     args = ap.parse_args()
     run_dir = os.path.dirname(os.path.abspath(args.checkpoint))
     task = load_task(os.path.join(run_dir, "task.json"))
@@ -75,6 +76,14 @@ def main():
               f"average episode {np.mean(lengths):.1f} s of {task['episode_s']:.0f} s")
     for k, v in metrics.items():
         print(f"  {k}: {np.mean(v):.3f}")
+    if args.json:
+        out = {"checkpoint": os.path.basename(args.checkpoint), "robots": args.envs, "seconds": args.seconds,
+               "episodes": ended, "success": succeeded, "failed": fell, "timeout": ended - succeeded - fell,
+               "average_episode_s": float(np.mean(lengths)) if lengths else 0.0, "episode_s": float(task["episode_s"]),
+               "has_success": any(t.cfg.get("success") for t in e.termination_list),
+               "metrics": {k: float(np.mean(v)) for k, v in metrics.items()}, "curriculum": reached}
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=1)
 
 
 if __name__ == "__main__":

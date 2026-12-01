@@ -94,6 +94,7 @@ public:
 
     // ---- run settings
     int envs = 1024;
+    std::string resumeFrom;  // a checkpoint to continue from ("" = a new run); its curriculum level carries over
     float minutes = 10.0f;  // 0 = until Stop
     int viewRobots = 6;
     bool viewInPlace = true;  // keep viewed robots on their spot (treadmill) instead of walking off

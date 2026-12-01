@@ -4,7 +4,7 @@
 
 The .policy file holds everything the engine needs to run the robot the way it was trained, without Python:
 
-    line 1   "BRTPOLICY 1"
+    line 1   "BRTPOLICY 1" (the line stays; the header's "format" is 2 since the engine runs any task's blocks)
     line 2   a JSON header (one line): robot file, joint names in action order, keyframe pose, PD gains, torque limits,
              action scale / clip, control rate, the observation layout and scales, the network layers, the arrays
              that follow (name and float count) and a few check samples (observation -> action)
@@ -27,11 +27,12 @@ from brt_env import ROOT, BrtEnv  # noqa: E402
 from task_format import load_task, remove_type  # noqa: E402
 
 EPS = 1e-2  # rsl_rl's EmpiricalNormalization: (x - mean) / (std + eps)
-# What the engine's playback can compute and drive so far (src/physics.cpp): policies using other blocks train,
-# but cannot be exported for the engine yet.
-ENGINE_OBS = {"base_ang_vel", "base_lin_vel", "projected_gravity", "command", "joint_pos", "joint_vel", "last_action"}
-ENGINE_ACTIONS = {"joint_position"}
-ENGINE_COMMANDS = {"base_velocity"}
+# What the engine's playback computes and drives (src/physics.cpp runPolicy): a policy using other blocks trains
+# but is refused here with the reason.
+ENGINE_OBS = {"base_ang_vel", "base_lin_vel", "projected_gravity", "command", "joint_pos", "joint_vel", "last_action",
+              "base_height", "body_position", "object_position"}
+ENGINE_ACTIONS = {"joint_position", "joint_velocity", "joint_torque"}
+ENGINE_COMMANDS = {"base_velocity", "target_position"}
 
 
 def actor_layers(sd: dict) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -72,7 +73,15 @@ def export(ckpt: str, out: str | None = None) -> str:
     den = sd["obs_normalizer._std"].double().numpy().reshape(-1) + EPS
     layers = actor_layers(sd)
 
-    # A few environments for the layout and for real observations to check against.
+    # A few environments for the layout and for real observations to check against; objects at the size the run's
+    # curriculum reached (curriculum.json, kept as training goes).
+    reached_path = os.path.join(run_dir, "curriculum.json")
+    if os.path.exists(reached_path):
+        with open(reached_path, encoding="utf-8") as f:
+            reached = json.load(f)
+        for k, c in task.get("curriculum", {}).items():
+            if isinstance(c, dict) and k in reached:
+                c["start"] = c["end"] = reached[k]
     clean = json.loads(json.dumps(task))
     remove_type(clean, "events", "push")
     env = BrtEnv(clean, num_envs=4, seed=3, threads=1)
@@ -80,22 +89,61 @@ def export(ckpt: str, out: str | None = None) -> str:
     unsupported = [o["term"] for o in env.obs_layout("policy") if o["term"] not in ENGINE_OBS]
     unsupported += [f"action {a.type}" for a in env.action_terms if a.impl.term_name not in ENGINE_ACTIONS]
     unsupported += [f"command {c.type}" for c in env.command_terms.values() if c.impl.term_name not in ENGINE_COMMANDS]
-    if len(env.action_terms) != 1 or env.action_terms[0].impl.size != m.nu:
-        unsupported.append("anything but one joint_position action driving every motor")
-    if env.action_terms and not np.array_equal(env.action_terms[0].impl.offset, env.default_joint):
-        unsupported.append("joint targets not offset from the keyframe pose")
-    if len(env.command_terms) != 1:
-        unsupported.append("anything but one base_velocity command")
+    if len(env.command_terms) > 1:
+        unsupported.append("more than one command (the engine gives a robot one)")
     if unsupported:
         raise SystemExit("the engine cannot run this policy yet: " + ", ".join(unsupported))
-    joints_term = env.action_terms[0].impl
-    cmd = env.command()
-    jnt = m.actuator_trnid[:, 0]
-    joints = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, int(j)) for j in jnt]
+    jname = lambda j: mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, int(j))  # noqa: E731
+    bname = lambda b: mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, int(b))  # noqa: E731
+    obs_joints = [jname(j) for j in m.actuator_trnid[:, 0]]  # (joint_pos / joint_vel: every actuated joint)
+    # action groups: their joints, how they are driven, and the training model's force limits (after edit_spec)
+    groups, joints, default_pos = [], [], []
+    for a in env.action_terms:
+        t = a.impl
+        names = [jname(m.actuator_trnid[k, 0]) for k in t.actuators]
+        lim = [float(max(abs(m.actuator_forcerange[k][0]), abs(m.actuator_forcerange[k][1]))) if m.actuator_forcelimited[k]
+               else float(max(abs(m.actuator_ctrlrange[k][0]), abs(m.actuator_ctrlrange[k][1]))) if m.actuator_ctrllimited[k]
+               else 1e4 for k in t.actuators]
+        g = {"type": t.term_name, "joints": names, "scale": float(t.scale), "clip": float(t.clip),
+             "offset": [float(v) for v in t.offset], "torque_limit": lim}
+        if t.term_name == "joint_position":
+            g["kp"], g["kd"] = float(t.kp), float(t.kd)
+        if t.term_name == "joint_velocity":
+            g["kv"] = float(t.kv)
+        groups.append(g)
+        joints += names
+        default_pos += g["offset"]
+    taken = {int(k) for a in env.action_terms for k in a.impl.actuators}  # motors no group drives: their control
+    idle = [{"joint": jname(m.actuator_trnid[k, 0]), "ctrl": float(env.default_ctrl[k])} for k in range(m.nu) if k not in taken]
+    command = None
+    if env.command_terms:
+        c = env.command()
+        if c.term_name == "base_velocity":
+            command = {"type": "base_velocity", "min_speed": float(c.min_speed),
+                       **{k: [float(v) for v in r] for k, r in zip(("lin_vel_x", "lin_vel_y", "ang_vel_z"), c.ranges)}}
+        else:
+            command = {"type": "target_position", "body": c.body,
+                       **{k: [float(v) for v in r] for k, r in zip(("x", "y", "z"), c.ranges)}}
     layout, obs_scale = [], []
-    for o in env.obs_layout("policy"):
-        layout.append({"term": o["term"], "size": o["size"], "noise": o["noise"]})
+    for term, o in zip(env.obs_groups["policy"], env.obs_layout("policy")):
+        e = {"term": o["term"], "size": o["size"], "noise": o["noise"]}
+        cfg = term.cfg
+        if o["term"] == "body_position":
+            e["body"] = bname(env.body_id(cfg["body"]))  # (a part such as "hand": its first body)
+        if o["term"] == "object_position":
+            e["object"] = cfg["object"]
+        layout.append(e)
         obs_scale += o["scale"]
+    objects = []  # the scene the policy was trained in, at the size the curriculum reached
+    for name, o in env.objects.items():
+        gt = int(m.geom_type[o.geom])
+        shape = {int(mujoco.mjtGeom.mjGEOM_BOX): "box", int(mujoco.mjtGeom.mjGEOM_SPHERE): "sphere",
+                 int(mujoco.mjtGeom.mjGEOM_CYLINDER): "cylinder", int(mujoco.mjtGeom.mjGEOM_CAPSULE): "capsule"}[gt]
+        objects.append({"name": name, "shape": shape, "half_size": [float(v) for v in m.geom_size[o.geom]],
+                        "pos": [float(v) for v in o.pos], "yaw_deg": float(o.cfg.get("yaw", 0.0)),
+                        "fixed": o.mocap >= 0, "mass": float(o.cfg.get("mass", 1.0)),
+                        "friction": float(o.cfg.get("friction", 1.0)),
+                        "color": [float(v) for v in o.cfg.get("color", [0.85, 0.55, 0.25])]})
     assert len(obs_scale) == env.num_obs == layers[0][0].shape[1], "observation size mismatch"
 
     # Check samples: observations along a short rollout (the policy driving, commands as in training).
@@ -110,7 +158,7 @@ def export(ckpt: str, out: str | None = None) -> str:
     env.close()
 
     key = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, task.get("keyframe", "home"))
-    base_z = float(m.key_qpos[key][2]) if key >= 0 else float(m.qpos0[2])
+    base_z = (float(m.key_qpos[key][2]) if key >= 0 else float(m.qpos0[2])) if env.base_qadr is not None else 0.0
     # Starting height in the engine: the keyframe pose lifted until no geom is inside the floor (the Menagerie Go2
     # keyframe has its feet 1.8 cm in the ground, which training's soft contacts absorb but stiffer ground throws).
     d = mujoco.MjData(m)
@@ -126,18 +174,21 @@ def export(ckpt: str, out: str | None = None) -> str:
         layer_desc.append({"in": int(w.shape[1]), "out": int(w.shape[0]),
                            "activation": activation if i < len(layers) - 1 else "linear"})
     header = {
-        "format": 1,
+        "format": 2,
         "task": task["name"],
         "checkpoint": os.path.relpath(os.path.abspath(ckpt), ROOT).replace("\\", "/"),
         "robot": task["robot"],
-        "joints": joints,
-        "default_joint_pos": [float(v) for v in env.default_joint],
-        "torque_limit": [float(v) for v in env.model_info["torque_limit"]],
-        "kp": joints_term.kp, "kd": joints_term.kd,
-        "action_scale": joints_term.scale, "action_clip": joints_term.clip,
+        "base": "floating" if env.base_qadr is not None else "fixed",
+        "joints": joints,  # (every action group's joints, in action order)
+        "default_joint_pos": default_pos,
+        "actions": groups,
+        "idle": idle,
+        "obs_joints": obs_joints,
+        "obs_default": [float(v) for v in env.default_joint],
+        "command": command,
+        "objects": objects,
         "control_dt": float(env.dt), "physics_dt": float(m.opt.timestep),
         "base_height": base_z,
-        "commands": {k: [float(v) for v in r] for k, r in zip(("lin_vel_x", "lin_vel_y", "ang_vel_z"), cmd.ranges)},
         "observations": layout,
         "obs_scale": obs_scale,
         "layers": layer_desc,

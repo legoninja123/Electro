@@ -83,6 +83,11 @@ class Curriculum:
                     nxt = it.value + (it.step if it.end > it.value else -it.step)
                     it.value = min(nxt, it.end) if it.end > it.start else max(nxt, it.end)
                     self._apply(it)
+                    if getattr(env, "curriculum_file", None):  # (the level reached, kept as it happens: Continue)
+                        import json
+
+                        with open(env.curriculum_file, "w", encoding="utf-8") as f:
+                            json.dump(self.values(), f, indent=2)
                 it.ended, it.total = 0, 0.0
 
     # ---- setting a value in the task and in what was built from it
