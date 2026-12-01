@@ -91,7 +91,7 @@ void applyTheme(float scale) {
     s.ScrollbarRounding = 4.0f;
     s.WindowBorderSize = 1.0f;
     s.ChildBorderSize = 0.0f;
-    s.FrameBorderSize = 1.0f;
+    s.FrameBorderSize = 0.0f;  // (Blender's widget outline is the panel's grey: no visible edge)
     s.PopupBorderSize = 1.0f;
     s.WindowPadding = ImVec2(12, 10);
     s.FramePadding = ImVec2(8, 4);
@@ -196,6 +196,7 @@ CardState g_card;
 ImFont* g_headingFont = nullptr;  // semibold, for page titles
 
 ImU32 col32(const ImVec4& c, float alphaMul = 1.0f);
+void chevron(ImDrawList* dl, ImVec2 c, float r, bool down, ImU32 col);
 
 // A sub-section inside a card (collapsible): a quiet tinted bar, not the accent colour.
 bool subHeader(const char* label, ImGuiTreeNodeFlags flags = 0) {
@@ -233,11 +234,11 @@ void sectionLabel(const char* text, bool defaultOpen = true) {
     bool collapsed = storage->GetBool(id, !defaultOpen);
     float pad = ImGui::GetFontSize() * 0.8f;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kCardBg);
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.25f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, 0.0f));
-    ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders,
+    ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(2);
@@ -257,34 +258,31 @@ void sectionLabel(const char* text, bool defaultOpen = true) {
         collapsed = !collapsed;
         storage->SetBool(id, collapsed);
     }
-    dl->AddRectFilled(wp, ImVec2(wp.x + ww, wp.y + hh), col32(hov ? ImVec4(0.27f, 0.27f, 0.27f, 1.0f) : kCardHeader), 4.0f,
-                      collapsed ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersTop);
+    // Blender's panel: header and body one grey (#3D3D3D), a lighter top edge, a thin chevron, the title in
+    // regular text, the drag grip (::::) on the right; no line under the header
+    if (hov) dl->AddRectFilled(wp, ImVec2(wp.x + ww, wp.y + hh), IM_COL32(255, 255, 255, 6), 4.0f,
+                               collapsed ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersTop);
+    dl->AddLine(ImVec2(wp.x + 3, wp.y + 0.5f), ImVec2(wp.x + ww - 3, wp.y + 0.5f), IM_COL32(74, 74, 74, 255));
     float fs = ImGui::GetFontSize();
-    // chevron
-    float cx = wp.x + pad + fs * 0.3f, cy = wp.y + hh * 0.5f, r = fs * 0.22f;
-    ImU32 chev = col32(ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
-    if (collapsed) dl->AddTriangleFilled(ImVec2(cx - r * 0.6f, cy - r), ImVec2(cx - r * 0.6f, cy + r), ImVec2(cx + r * 0.8f, cy), chev);
-    else dl->AddTriangleFilled(ImVec2(cx - r, cy - r * 0.6f), ImVec2(cx + r, cy - r * 0.6f), ImVec2(cx, cy + r * 0.8f), chev);
-    // title + count
-    ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 0.95f);
+    float cx = wp.x + pad + fs * 0.25f, cy = wp.y + hh * 0.5f;
+    chevron(dl, ImVec2(cx, cy), fs * 0.22f, !collapsed, IM_COL32(205, 205, 205, 255));
     ImVec2 ts = ImGui::CalcTextSize(title.c_str());
-    float tx = wp.x + pad + fs * 1.1f, ty = wp.y + (hh - ts.y) * 0.5f;
-    dl->AddText(ImVec2(tx, ty), col32(ImVec4(0.92f, 0.92f, 0.92f, 1.0f)), title.c_str());
-    ImGui::PopFont();
+    float tx = wp.x + pad + fs * 0.95f, ty = wp.y + (hh - ts.y) * 0.5f;
+    dl->AddText(ImVec2(tx, ty), IM_COL32(229, 229, 229, 255), title.c_str());
     if (!count.empty()) {
         ImVec2 cs = ImGui::CalcTextSize(count.c_str());
-        float bx = tx + ts.x + fs * 0.55f, by = wp.y + (hh - cs.y) * 0.5f;
-        dl->AddRectFilled(ImVec2(bx - fs * 0.35f, by - 1), ImVec2(bx + cs.x + fs * 0.35f, by + cs.y + 1), col32(ImVec4(1, 1, 1, 0.06f)),
-                          cs.y);
-        dl->AddText(ImVec2(bx, by), col32(ImVec4(0.66f, 0.66f, 0.66f, 1.0f)), count.c_str());
+        dl->AddText(ImVec2(tx + ts.x + fs * 0.45f, wp.y + (hh - cs.y) * 0.5f), IM_COL32(140, 140, 140, 255), count.c_str());
     }
+    for (int gy = 0; gy < 2; gy++)  // grip
+        for (int gx = 0; gx < 4; gx++)
+            dl->AddRectFilled(ImVec2(wp.x + ww - pad - 10 + gx * 3.0f, cy - 2 + gy * 3.0f), ImVec2(wp.x + ww - pad - 9 + gx * 3.0f, cy - 1 + gy * 3.0f),
+                              IM_COL32(110, 110, 110, 255));
     ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, wp.y + hh));
     if (collapsed) {
         g_card.savedMax = ImVec2(wp.x + pad, wp.y + hh);
         ImGui::PushClipRect(ImVec2(0, 0), ImVec2(0, 0), false);  // the content still runs, invisibly
     } else {
-        dl->AddLine(ImVec2(wp.x + pad, wp.y + hh), ImVec2(wp.x + ww - pad, wp.y + hh), col32(ImVec4(0, 0, 0, 0.18f)));
-        ImGui::Dummy(ImVec2(0, fs * 0.35f));
+        ImGui::Dummy(ImVec2(0, fs * 0.15f));
     }
 }
 
@@ -317,6 +315,49 @@ void segmented(const char* const* labels, int count, int* value) {
     ImGui::Dummy(ImVec2(w, 0));
 }
 
+// Blender's chevrons: thin strokes, > (closed / right) or v (open / down).
+void chevron(ImDrawList* dl, ImVec2 c, float r, bool down, ImU32 col) {
+    float t = std::max(1.2f, r * 0.32f);
+    if (down) {
+        ImVec2 pts[3] = {ImVec2(c.x - r, c.y - r * 0.45f), ImVec2(c.x, c.y + r * 0.55f), ImVec2(c.x + r, c.y - r * 0.45f)};
+        dl->AddPolyline(pts, 3, col, 0, t);
+    } else {
+        ImVec2 pts[3] = {ImVec2(c.x - r * 0.45f, c.y - r), ImVec2(c.x + r * 0.55f, c.y), ImVec2(c.x - r * 0.45f, c.y + r)};
+        dl->AddPolyline(pts, 3, col, 0, t);
+    }
+}
+
+// Blender's drop-down menus: a dark field (#282828), the choice on the left, a small chevron on the right.
+bool beginCombo(const char* id, const char* preview, ImGuiComboFlags flags = 0) {
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.157f, 0.157f, 0.157f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.196f, 0.196f, 0.196f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.196f, 0.196f, 0.196f, 1.0f));
+    bool open = ImGui::BeginCombo(id, preview, flags | ImGuiComboFlags_NoArrowButton);
+    ImGui::PopStyleColor(3);
+    ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    float h = b.y - a.y;
+    chevron(ImGui::GetWindowDrawList(), ImVec2(b.x - h * 0.5f, (a.y + b.y) * 0.5f), h * 0.16f, true, IM_COL32(205, 205, 205, 255));
+    return open;
+}
+
+// A number field drawn with only some corners rounded (Blender's joined X / Y / Z columns).
+bool joinedDrag(const char* id, float* v, float speed, float lo, float hi, const char* fmt, ImDrawFlags corners) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->ChannelsSplit(2);
+    dl->ChannelsSetCurrent(1);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    bool r = ImGui::DragFloat(id, v, speed, lo, hi, fmt);
+    ImGui::PopStyleColor(3);
+    ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    ImGuiCol c = ImGui::IsItemActive() ? ImGuiCol_FrameBgActive : ImGui::IsItemHovered() ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg;
+    dl->ChannelsSetCurrent(0);
+    dl->AddRectFilled(a, b, ImGui::GetColorU32(c), ImGui::GetStyle().FrameRounding, corners);
+    dl->ChannelsMerge();
+    return r;
+}
+
 namespace ui {
 // Property rows: label on the left (muted), control filling the right column.
 float labelWidth() { return std::max(ImGui::GetContentRegionAvail().x * 0.40f, ImGui::GetFontSize() * 6.5f); }
@@ -333,7 +374,6 @@ bool row(const char* label, F&& control) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     float h = ImGui::GetFrameHeight();
     ImVec4 tc = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-    tc.w *= 0.80f;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 ts = ImGui::CalcTextSize(label, end);
     float ty = p.y + (h - ts.y) * 0.5f;
@@ -396,15 +436,41 @@ bool DragFloat(const char* label, float* v, float speed = 1.0f, float lo = 0.0f,
                ImGuiSliderFlags flags = 0) {
     return row(label, [&](const char* id) { return ImGui::DragFloat(id, v, speed, lo, hi, fmt, flags); });
 }
+// Vectors stacked like Blender's: "Location X", "Y", "Z", one field each, joined into one column.
 bool DragFloat3(const char* label, float* v, float speed = 1.0f, float lo = 0.0f, float hi = 0.0f, const char* fmt = "%.3f",
                 ImGuiSliderFlags flags = 0) {
-    return row(label, [&](const char* id) { return ImGui::DragFloat3(id, v, speed, lo, hi, fmt, flags); });
+    const char* end = ImGui::FindRenderedTextEnd(label);
+    if (end == label) return row(label, [&](const char* id) { return ImGui::DragFloat3(id, v, speed, lo, hi, fmt, flags); });
+    std::string base(label, end);
+    bool changed = false;
+    ImGui::PushID(label);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 1.0f));
+    static const char* axes[3] = {"X", "Y", "Z"};
+    for (int i = 0; i < 3; i++) {
+        ImGui::PushID(i);
+        std::string l = i == 0 ? base + " X" : axes[i];
+        ImDrawFlags corners = i == 0 ? ImDrawFlags_RoundCornersTop : i == 2 ? ImDrawFlags_RoundCornersBottom : ImDrawFlags_RoundCornersNone;
+        if (i == 2) ImGui::PopStyleVar();  // (the usual gap after the last one)
+        changed |= row(l.c_str(), [&](const char* id) { return joinedDrag(id, &v[i], speed, lo, hi, fmt, corners); });
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+    return changed;
 }
 bool DragFloat2(const char* label, float* v, float speed = 1.0f, float lo = 0.0f, float hi = 0.0f, const char* fmt = "%.3f") {
     return row(label, [&](const char* id) { return ImGui::DragFloat2(id, v, speed, lo, hi, fmt); });
 }
 bool Combo(const char* label, int* current, const char* const items[], int count, int popupMax = -1) {
-    return row(label, [&](const char* id) { return ImGui::Combo(id, current, items, count, popupMax); });
+    (void)popupMax;
+    return row(label, [&](const char* id) {
+        bool ch = false;
+        if (beginCombo(id, *current >= 0 && *current < count ? items[*current] : "")) {
+            for (int i = 0; i < count; i++)
+                if (ImGui::Selectable(items[i], i == *current)) *current = i, ch = true;
+            ImGui::EndCombo();
+        }
+        return ch;
+    });
 }
 bool InputText(const char* label, char* buf, size_t size) {
     return row(label, [&](const char* id) { return ImGui::InputText(id, buf, size); });
@@ -566,6 +632,16 @@ constexpr uint32_t Magnet = 0xe680, Eye = 0xe220, EyeSlash = 0xe224, PopOut = 0x
 
 // Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
 // leave icons visibly off-centre in square buttons).
+uint32_t shapeIcon(ShapeType s) {  // Phosphor: cube, sphere, pill (capsule), cylinder, gear
+    switch (s) {
+        case ShapeType::Sphere: return 0xee66;
+        case ShapeType::Capsule: return 0xe700;
+        case ShapeType::Cylinder: return 0xe8fc;
+        case ShapeType::Gear: return 0xe270;
+        default: return 0xe1da;
+    }
+}
+
 void drawIcon(ImDrawList* dl, ImVec2 center, uint32_t cp, ImU32 col, float size = 0.0f) {
     ImFont* f = ImGui::GetFont();
     if (size <= 0.0f) size = ImGui::GetFontSize() * 1.06f;
@@ -1442,7 +1518,7 @@ bool presetCombo(const char* id, std::string& value, const char* none) {
     std::string shown = value.empty() ? none : value;
     bool changed = false;
     ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::BeginCombo(id, shown.c_str())) {
+    if (beginCombo(id, shown.c_str())) {
         if (ImGui::Selectable(none, value.empty())) value.clear(), changed = true;
         for (const ServoPreset& p : servolib::all()) {
             if (ImGui::Selectable(p.name.c_str(), value == p.name)) value = p.name, changed = true;
@@ -1723,7 +1799,7 @@ void policySection(App& app, RobotDesc& rd) {
             return r.label + "   it " + std::to_string(r.latestIt) + (r.policy.empty() ? "   (export)" : "");
         };
         ImGui::SetNextItemWidth(-FLT_MIN);
-        if (ImGui::BeginCombo("##polrun", runLabel(tr.runs[pick]).c_str())) {
+        if (beginCombo("##polrun", runLabel(tr.runs[pick]).c_str())) {
             for (int i = 0; i < (int)tr.runs.size(); i++)
                 if (ImGui::Selectable(runLabel(tr.runs[i]).c_str(), i == pick)) pick = i;
             ImGui::EndCombo();
@@ -2582,7 +2658,7 @@ void hardwarePage(App& app) {
         ImGui::BeginDisabled(L.connected());
         float full = ImGui::GetContentRegionAvail().x;
         ImGui::SetNextItemWidth(full - bw - ImGui::GetStyle().ItemSpacing.x);
-        if (ImGui::BeginCombo("##port", L.port.c_str())) {
+        if (beginCombo("##port", L.port.c_str())) {
             for (const std::string& p : L.ports)
                 if (ImGui::Selectable(p.c_str(), p == L.port)) {
                     L.port = p;
@@ -2697,7 +2773,7 @@ void hardwarePage(App& app) {
         // channel
         if (ui::row("Channel", [&](const char*) {
                 bool ch = false;
-                if (ImGui::BeginCombo("##ch", channelLabel(m.channel).c_str())) {
+                if (beginCombo("##ch", channelLabel(m.channel).c_str())) {
                     for (const hw::Channel& c : L.channels)
                         if (ImGui::Selectable(channelLabel(c.key).c_str(), c.key == m.channel)) m.channel = c.key, ch = true;
                     ImGui::EndCombo();
@@ -2710,7 +2786,7 @@ void hardwarePage(App& app) {
         // robot and joint
         if (ui::row("Robot", [&](const char*) {
                 bool ch = false;
-                if (ImGui::BeginCombo("##rb", m.robot.empty() ? "(choose)" : m.robot.c_str())) {
+                if (beginCombo("##rb", m.robot.empty() ? "(choose)" : m.robot.c_str())) {
                     for (const RobotDesc& r : w.robots())
                         if (!r.transient && ImGui::Selectable(r.name.c_str(), r.name == m.robot)) m.robot = r.name, ch = true;
                     ImGui::EndCombo();
@@ -2723,7 +2799,7 @@ void hardwarePage(App& app) {
             if (r.name == m.robot && !r.transient) info = w.robotInfo(r.id);
         if (ui::row("Joint", [&](const char*) {
                 bool ch = false;
-                if (ImGui::BeginCombo("##jt", m.joint.empty() ? "(choose)" : m.joint.c_str())) {
+                if (beginCombo("##jt", m.joint.empty() ? "(choose)" : m.joint.c_str())) {
                     if (info)
                         for (const RobotJoint& j : info->joints)
                             if ((j.type == 2 || j.type == 3) && ImGui::Selectable(j.name.c_str(), j.name == m.joint)) {
@@ -3353,6 +3429,15 @@ struct OutFrame {  // what one Outliner frame collects
 
 const ImGuiSelectableFlags kRowSel = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap | ImGuiSelectableFlags_AllowDoubleClick;
 
+// Outliner rows like Blender's: text #C2C2C2, the active item's name orange, object type icons orange, robots green,
+// groups (collections) white; rows alternate #282828 / #2B2B2B.
+const ImVec4 kOutText(0.761f, 0.761f, 0.761f, 1.0f), kOutActive(1.0f, 0.686f, 0.161f, 1.0f);
+void outIcon(uint32_t cp, ImU32 col) {
+    ImVec2 cp0 = ImGui::GetCursorScreenPos();
+    float h = ImGui::GetTextLineHeight();
+    drawIcon(ImGui::GetWindowDrawList(), ImVec2(cp0.x + h * 0.5f, cp0.y + h * 0.5f), cp, col, h * 0.95f);
+}
+
 void objectRow(App& app, const PhysicsObject& o, OutFrame& fr, float indent) {
     fr.rows.push_back({o.id, 0});
     ImGui::PushID((int)o.id);
@@ -3360,27 +3445,25 @@ void objectRow(App& app, const PhysicsObject& o, OutFrame& fr, float indent) {
     ImGui::TableNextColumn();
     ImGui::Indent(indent);
     if (!renameField(app, o.id, 0)) {
-        ImVec2 cp = ImGui::GetCursorScreenPos();
-        float r = ImGui::GetFontSize() * 0.28f;
-        ImGui::Indent(r * 2 + 8);
-        if (o.hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1));
+        float ih = ImGui::GetTextLineHeight() + 6;
+        outIcon(shapeIcon(o.shape), o.hidden ? IM_COL32(196, 136, 87, 110) : IM_COL32(196, 136, 87, 255));
+        ImGui::Indent(ih);
+        ImVec4 tcol = o.id == app.selectedBody ? kOutActive : kOutText;
+        if (o.hidden) tcol.w = 0.5f;
+        ImGui::PushStyleColor(ImGuiCol_Text, tcol);
         if (ImGui::Selectable(o.name.c_str(), editor::isSelectedBody(app, o.id), kRowSel)) {
             fr.clicked = true;
             fr.hit = {o.id, 0};
         }
-        if (o.hidden) ImGui::PopStyleColor();
+        ImGui::PopStyleColor();
         spot(0, o.id);
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0) && rowClickable()) beginRename(app, o.id, 0);
         dragSource(app, o.id, 0, o.name);
         dropInto(app, o.folder);
         outlinerContext(app, o.id, 0, o.hidden, o.folder);
-        ImGui::Unindent(r * 2 + 8);
-        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(cp.x + r + 2, cp.y + ImGui::GetTextLineHeight() * 0.5f), r,
-                                                    ImGui::ColorConvertFloat4ToU32(ImVec4(o.color.r, o.color.g, o.color.b, o.hidden ? 0.4f : 1.0f)));
+        ImGui::Unindent(ih);
     }
     ImGui::Unindent(indent);
-    ImGui::TableNextColumn();
-    ImGui::TextDisabled("%s%s", shapeName(o.shape), o.type == BodyType::Static ? ", static" : o.type == BodyType::Kinematic ? ", kinematic" : "");
     ImGui::TableNextColumn();
     itemEye(app, o.id, 0, o.hidden);
     ImGui::PopID();
@@ -3399,9 +3482,17 @@ void robotRow(App& app, const RobotDesc& r, OutFrame& fr, float indent) {
         ImGuiTreeNodeFlags nf = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_AllowOverlap |
                                 (editor::isSelectedRobot(app, r.id) ? ImGuiTreeNodeFlags_Selected : 0) |
                                 (info && !info->joints.empty() ? 0 : ImGuiTreeNodeFlags_Leaf);
-        if (r.hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1));
-        open = ImGui::TreeNodeEx("##robot", nf, "%s %s", icon(ic::Robots).c_str(), r.name.c_str());
-        if (r.hidden) ImGui::PopStyleColor();
+        ImVec4 tcol = r.id == app.selectedRobot && !app.selectedBody ? kOutActive : kOutText;
+        if (r.hidden) tcol.w = 0.5f;
+        ImGui::PushStyleColor(ImGuiCol_Text, tcol);
+        open = ImGui::TreeNodeEx("##robot", nf, "     %s", r.name.c_str());
+        ImGui::PopStyleColor();
+        {  // its icon (green, like Blender's object data), drawn after the arrow
+            ImVec2 a = ImGui::GetItemRectMin();
+            float h = ImGui::GetTextLineHeight();
+            drawIcon(ImGui::GetWindowDrawList(), ImVec2(a.x + ImGui::GetTreeNodeToLabelSpacing() + h * 0.5f, a.y + ImGui::GetItemRectSize().y * 0.5f),
+                     ic::Robots, r.hidden ? IM_COL32(9, 178, 139, 110) : IM_COL32(9, 178, 139, 255), h * 0.95f);
+        }
         spot(1, r.id);
         if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen() && rowClickable()) {
             fr.clicked = true;
@@ -3413,9 +3504,7 @@ void robotRow(App& app, const RobotDesc& r, OutFrame& fr, float indent) {
         outlinerContext(app, 0, r.id, r.hidden, r.folder);
     }
     ImGui::Unindent(indent);
-    ImGui::TableNextColumn();
-    if (info) ImGui::TextDisabled("Robot, %zu joints", info->joints.size());
-    else ImGui::TextDisabled("%s", w.compiling() || w.error().empty() ? "loading" : "failed");
+    if (!info && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", w.compiling() || w.error().empty() ? "Loading" : "Failed to load");
     ImGui::TableNextColumn();
     itemEye(app, 0, r.id, r.hidden);
     if (open) {
@@ -3427,8 +3516,10 @@ void robotRow(App& app, const RobotDesc& r, OutFrame& fr, float indent) {
                 ImGui::Indent(indent);
                 ImGui::PushID((int)k);
                 bool plotted = g_plot.robot == r.id && g_plot.joint == (int)k;
+                ImGui::PushStyleColor(ImGuiCol_Text, kOutText);
                 ImGui::TreeNodeEx("##joint", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAllColumns |
                                                  (plotted ? ImGuiTreeNodeFlags_Selected : 0), "%s", j.name.c_str());
+                ImGui::PopStyleColor();
                 if (ImGui::IsItemClicked()) {  // selects the robot and plots this joint on the Robots page
                     editor::select(app, 0, r.id);
                     if (j.type >= 2) {
@@ -3439,10 +3530,11 @@ void robotRow(App& app, const RobotDesc& r, OutFrame& fr, float indent) {
                 }
                 if (ImGui::IsItemHovered() && j.type >= 2) ImGui::SetTooltip("Click: plot it on the Robots page");
                 ImGui::PopID();
+                if (ImGui::IsItemHovered() && j.type < 2) {
+                    const char* jt[] = {"free joint", "ball joint"};
+                    ImGui::SetTooltip("%s", jt[std::clamp(j.type, 0, 1)]);
+                }
                 ImGui::Unindent(indent);
-                ImGui::TableNextColumn();
-                const char* jt[] = {"free joint", "ball joint", "slide joint", "hinge joint"};
-                ImGui::TextDisabled("%s", jt[std::clamp(j.type, 0, 3)]);
                 ImGui::TableNextColumn();
             }
         ImGui::TreePop();
@@ -3476,7 +3568,7 @@ void folderRows(App& app, const std::string& folder, int index, OutFrame& fr) {
         ImGuiTreeNodeFlags nf = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAllColumns |
                                 ImGuiTreeNodeFlags_AllowOverlap | (count && selected == count ? ImGuiTreeNodeFlags_Selected : 0);
         bool isOpen = ImGui::TreeNodeGetOpen(ImGui::GetID("##folder"));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.93f, 0.80f, 0.45f, allHidden ? 0.5f : 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.86f, 0.86f, 0.86f, allHidden ? 0.5f : 1.0f));  // (Blender's white collection icon)
         open = ImGui::TreeNodeEx("##folder", nf, "%s", icon(isOpen ? 0xe256 : 0xe24a).c_str());
         ImGui::PopStyleColor();
         spot(4, (uint32_t)index);
@@ -3497,11 +3589,9 @@ void folderRows(App& app, const std::string& folder, int index, OutFrame& fr) {
             if (ImGui::MenuItem("Delete group and contents")) editor::deleteFolder(app, folder);
             ImGui::EndPopup();
         }
-        ImGui::SameLine(0, 2);  // (the name after the folder icon)
-        ImGui::TextUnformatted(folder.c_str());
+        ImGui::SameLine(0, 4);  // (the name after the folder icon)
+        ImGui::TextColored(kOutText, "%s", folder.c_str());
     }
-    ImGui::TableNextColumn();
-    ImGui::TextDisabled("Group, %d", count);
     ImGui::TableNextColumn();
     if (eyeButton("##feye", allHidden)) {
         for (const PhysicsObject& o : w.objects())
@@ -3533,8 +3623,16 @@ void outlinerWindow(App& app) {
     PhysicsWorld& w = app.physics;
     float fh = ImGui::GetFrameHeight();
     float sp = ImGui::GetStyle().ItemSpacing.x;
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fh * 2 - sp * 2);
-    ImGui::InputTextWithHint("##filter", "Search", g_out.filter, sizeof(g_out.filter));
+    {  // Blender's header search: a rounded field with a magnifier
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fh * 2 - sp * 2);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.247f, 0.247f, 0.247f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(fh * 1.05f, ImGui::GetStyle().FramePadding.y));
+        ImGui::InputTextWithHint("##filter", "Search", g_out.filter, sizeof(g_out.filter));
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ImVec2 a = ImGui::GetItemRectMin();
+        drawIcon(ImGui::GetWindowDrawList(), ImVec2(a.x + fh * 0.55f, a.y + fh * 0.5f), ic::Search, IM_COL32(170, 170, 170, 255), ImGui::GetFontSize() * 0.95f);
+    }
     ImGui::SameLine();
     ImGui::BeginDisabled(editor::selectionCount(app) == 0);
     if (iconButton("##group", 0xe24a, ImVec2(fh, fh), "Group the selection (Ctrl+G)")) editor::groupSelection(app);
@@ -3556,14 +3654,13 @@ void outlinerWindow(App& app) {
     OutFrame fr;
     g_eyeHoverPrev = g_eyeHoverNow;
     g_eyeHoverNow = false;
-    const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable;
-    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ImVec4(1, 1, 1, 0.018f));
-    if (ImGui::BeginTable("##outliner", 3, tf, ImVec2(0, -ImGui::GetTextLineHeightWithSpacing() - 4))) {
-        ImGui::TableSetupScrollFreeze(0, 1);
+    const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
+    ImGui::PushStyleColor(ImGuiCol_TableRowBg, ImVec4(0.157f, 0.157f, 0.157f, 1.0f));     // #282828
+    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ImVec4(0.169f, 0.169f, 0.169f, 1.0f));  // #2B2B2B
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4.0f, 2.0f));
+    if (ImGui::BeginTable("##outliner", 2, tf, ImVec2(0, 0))) {
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 6.5f);
         ImGui::TableSetupColumn("##vis", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize, ImGui::GetFontSize() * 1.4f);
-        ImGui::TableHeadersRow();
 
         std::vector<std::string> fs = editor::folders(app);
         for (int i = 0; i < (int)fs.size(); i++) folderRows(app, fs[i], i, fr);
@@ -3577,9 +3674,7 @@ void outlinerWindow(App& app) {
         if (sceneN) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("   Scene meshes  (%zu)", sceneN);
-            ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", app.bridge.connected() ? "Blender" : "static");
+            ImGui::TextDisabled("   Scene meshes  (%zu, %s)", sceneN, app.bridge.connected() ? "Blender" : "static");
             ImGui::TableNextColumn();
         }
         if (w.objects().empty() && nRobotsShown(app) == 0) {
@@ -3587,15 +3682,26 @@ void outlinerWindow(App& app) {
             ImGui::TableNextColumn();
             ImGui::TextDisabled("Empty: add objects with + or import a robot.");
         }
-        // ---- the space below the rows: dropping there takes items out of their group
+        // ---- the space below the rows: dropping there takes items out of their group; Blender's stripes go on
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
+        {
+            ImVec2 a = ImGui::GetCursorScreenPos();
+            float rh = ImGui::GetTextLineHeight() + 4.0f, ww = ImGui::GetWindowWidth(), wy1 = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->PushClipRect(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ww, wy1), false);
+            int k = (int)fr.rows.size() + 1;
+            for (float y = a.y - 2; y < wy1; y += rh, k++)
+                if (k % 2) dl->AddRectFilled(ImVec2(ImGui::GetWindowPos().x, y), ImVec2(ImGui::GetWindowPos().x + ww, y + rh), IM_COL32(43, 43, 43, 255));
+            dl->PopClipRect();
+        }
         ImGui::Dummy(ImVec2(ImGui::GetContentRegionAvail().x, std::max(ImGui::GetContentRegionAvail().y, ImGui::GetFrameHeight() * 2)));
         spot(6, 0);
         dropInto(app, "");
         ImGui::EndTable();
     }
-    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
 
     if (fr.clicked) {
         ImGuiIO& io = ImGui::GetIO();
@@ -3626,7 +3732,6 @@ void outlinerWindow(App& app) {
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseClicked(0) && !ImGui::IsAnyItemActive() &&
         !ImGui::IsAnyItemHovered())
         editor::clearSelection(app);
-    ImGui::TextDisabled("%zu objects · %zu robots · %d selected", w.objects().size(), nRobotsShown(app), editor::selectionCount(app));
     ImGui::End();
 }
 
@@ -3963,6 +4068,19 @@ void physicsOverlay(App& app) {
 }
 
 bool g_popped[CAT_COUNT] = {};  // pages open in their own panel
+// Tab icons in Blender's colours.
+ImU32 categoryColor(int cat, bool bright) {
+    switch (cat) {
+        case CAT_WORLD: return IM_COL32(168, 87, 95, 255);
+        case CAT_OBJECT: return IM_COL32(225, 150, 88, 255);
+        case CAT_SIM:
+        case CAT_PHYSICS:
+        case CAT_TRAIN: return IM_COL32(99, 135, 210, 255);
+        case CAT_ROBOT: return IM_COL32(6, 175, 136, 255);
+        default: return bright ? IM_COL32(220, 220, 220, 255) : IM_COL32(169, 169, 169, 255);
+    }
+}
+
 std::string pageTitle(int cat) { return std::string(kCategories[cat].name) + "###page" + std::to_string(cat); }
 
 // Selection tabs show only while something is selected (the Robot tab: a robot), like Blender's object tabs.
@@ -3984,13 +4102,9 @@ void selectionContext(App& app, int cat) {
     float fs = ImGui::GetFontSize(), h = ImGui::GetFrameHeight();
     std::string name = o ? o->name : r->name, kind = o ? std::string(shapeName(o->shape)) + (o->type == BodyType::Dynamic ? "" : std::string(", ") + bodyTypeName(o->type)) : "Robot";
     float w0 = ImGui::GetContentRegionAvail().x;
-    dl->AddRectFilled(p, ImVec2(p.x + w0, p.y + h), col32(ImVec4(1, 1, 1, 0.04f)), 4.0f);
+    dl->AddRectFilled(p, ImVec2(p.x + w0, p.y + h), IM_COL32(29, 29, 29, 255), 4.0f);
     float x = p.x + fs * 0.6f, cy = p.y + h * 0.5f;
-    if (o) {
-        dl->AddCircleFilled(ImVec2(x + fs * 0.3f, cy), fs * 0.3f, col32(ImVec4(o->color.r, o->color.g, o->color.b, 1)));
-    } else {
-        drawIcon(dl, ImVec2(x + fs * 0.3f, cy), ic::Robots, col32(ImVec4(0.75f, 0.75f, 0.75f, 1)), fs);
-    }
+    drawIcon(dl, ImVec2(x + fs * 0.3f, cy), o ? shapeIcon(o->shape) : ic::Robots, o ? IM_COL32(225, 150, 88, 255) : IM_COL32(6, 175, 136, 255), fs);
     x += fs * 1.0f;
     float ty = p.y + (h - ImGui::GetTextLineHeight()) * 0.5f;
     dl->AddText(ImVec2(x, ty), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
@@ -4054,13 +4168,15 @@ void propertiesPanel(App& app) {
     ImVec2 wp = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
 
     // ---- vertical icon rail
-    float tabW = ImGui::GetFontSize() * 2.9f;
+    // Blender's tab strip: dark (#181818), the open tab a block of the editor's grey joined to the page, the icons
+    // in Blender's colours (object orange, world red, physics blue, data green, the rest grey)
+    float tabW = ImGui::GetFontSize() * 2.4f;
     ImDrawList* wdl = ImGui::GetWindowDrawList();
-    wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + avail.y), ImGui::GetColorU32(ImVec4(0.114f, 0.114f, 0.114f, 1.0f)));
+    wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + avail.y), IM_COL32(24, 24, 24, 255));
     ImGui::BeginChild("##tabs", ImVec2(tabW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
     ImGui::Dummy(ImVec2(0, 8));
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    float bs = tabW - 14;
+    float bs = tabW - 8;
     for (int i = 0; i < CAT_COUNT; i++) {
         if (!tabShown(app, i)) continue;
         bool active = g_category == i && !g_popped[i];
@@ -4069,7 +4185,7 @@ void propertiesPanel(App& app) {
             dl->AddLine(ImVec2(sp.x + 14, sp.y + 3), ImVec2(sp.x + tabW - 14, sp.y + 3), IM_COL32(255, 255, 255, 22));
             ImGui::Dummy(ImVec2(0, 8));
         }
-        ImGui::SetCursorPosX(7);
+        ImGui::SetCursorPosX(5);
         ImGui::PushID(i);
         ImVec2 p = ImGui::GetCursorScreenPos();
         if (ImGui::InvisibleButton("##cat", ImVec2(bs, bs))) {
@@ -4077,10 +4193,12 @@ void propertiesPanel(App& app) {
             else g_category = i;
         }
         bool hov = ImGui::IsItemHovered();
-        if (active) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), col32(ImVec4(0.33f, 0.33f, 0.33f, 1.0f)), 5.0f);
-        else if (hov) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 18), 5.0f);
-        ImVec4 tc = active ? ImVec4(0.95f, 0.95f, 0.95f, 1.0f) : hov ? ImVec4(0.93f, 0.93f, 0.93f, 1) : ImVec4(0.58f, 0.58f, 0.58f, 1);
-        drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), kCategories[i].icon, col32(tc), ImGui::GetFontSize() * 1.15f);
+        if (active)  // (reaches past the strip's edge into the page, like Blender's)
+            wdl->AddRectFilled(ImVec2(p.x, p.y), ImVec2(wp.x + tabW + 1, p.y + bs), ImGui::GetColorU32(ImGuiCol_WindowBg), 4.0f,
+                               ImDrawFlags_RoundCornersLeft);
+        else if (hov) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 14), 4.0f);
+        ImU32 tc = categoryColor(i, active || hov);
+        drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), kCategories[i].icon, tc, ImGui::GetFontSize() * 1.05f);
         if (g_popped[i]) dl->AddCircleFilled(ImVec2(p.x + bs - 5, p.y + 5), 2.5f, col32(kAccent));  // (has its own panel)
         if (hov) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 5));
@@ -4096,15 +4214,15 @@ void propertiesPanel(App& app) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 14));
     ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
     {
-        ImGui::PushFont(g_headingFont, ImGui::GetStyle().FontSizeBase * 1.3f);
-        float th = ImGui::GetTextLineHeight();
+        // Blender's context line: the page's icon and name in regular text
+        float th = ImGui::GetFrameHeight();
         ImVec2 ip = ImGui::GetCursorScreenPos();
         drawIcon(ImGui::GetWindowDrawList(), ImVec2(ip.x + th * 0.5f, ip.y + th * 0.5f), kCategories[g_category].icon,
-                 col32(ImVec4(0.95f, 0.95f, 0.95f, 1.0f)), th * 0.95f);
+                 categoryColor(g_category, true), ImGui::GetFontSize() * 1.05f);
         ImGui::Dummy(ImVec2(th, th));
-        ImGui::SameLine(0, 10);
+        ImGui::SameLine(0, 6);
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(kCategories[g_category].name);
-        ImGui::PopFont();
         float bsz = ImGui::GetFrameHeight();
         ImGui::SameLine(ImGui::GetContentRegionMax().x - bsz + 4);
         if (iconButton("##popout", ic::PopOut, ImVec2(bsz, bsz), "Open this page in its own panel (dock it anywhere)", true))
@@ -5333,7 +5451,7 @@ void viewportHeader(App& app) {
         const char* orient[2] = {"Global", "Local"};
         int o = st.local ? 1 : 0;
         std::string preview = icon(st.local ? ic::Local : ic::World) + "  " + orient[o];
-        if (ImGui::BeginCombo("##orient", preview.c_str())) {
+        if (beginCombo("##orient", preview.c_str())) {
             for (int i = 0; i < 2; i++)
                 if (ImGui::Selectable(orient[i], o == i)) st.local = i == 1;
             ImGui::EndCombo();
@@ -5575,6 +5693,7 @@ const ImU32 kSel = IM_COL32(0x47, 0x72, 0xB3, 255);       // wcol inner_sel
 constexpr double kFps = 60.0;
 struct State {
     double v0 = -25.0, v1 = 625.0;  // visible frames
+    double fitHi = 600.0, fitLo = 0.0, lastStep = 0.0;  // (the fitted view's end, the label spacing last drawn)
     bool autoFit = true;            // until the view is zoomed / panned (Home: back)
     bool seconds = false, markers = true, cache = true, follow = true;
     bool hovered = false, scrubbing = false, wasPlaying = false;
@@ -5915,9 +6034,13 @@ void timelineArea(App& app) {
     // view: everything recorded (or 10 s), until zoomed / panned
     double newest = n ? w.recordedTime(n - 1) * kFps : 0.0, first = n ? w.recordedTime(0) * kFps : 0.0;
     if (g.autoFit) {
+        // The fitted view grows in jumps (25 % of headroom when the recording passes its end), not every frame: a
+        // view that stretched a little each frame moved every frame number by a fraction of a pixel, and the labels
+        // flickered as they rounded to different pixels.
         double lo = std::min((double)app.frameStart, first), hi = std::max({newest, cur, 600.0});
-        double pad = (hi - lo) * 0.04 + 5.0;
-        g.v0 = lo - pad, g.v1 = hi + pad;
+        if (hi > g.fitHi || hi < g.fitHi * 0.4 || lo != g.fitLo) g.fitHi = std::max(600.0, lo + (hi - lo) * 1.25), g.fitLo = lo;
+        double pad = (g.fitHi - lo) * 0.04 + 5.0;
+        g.v0 = lo - pad, g.v1 = g.fitHi + pad;
     } else if (g.follow && physapp::isPlaying(app) && (cur > g.v1 || cur < g.v0)) {  // (page on: Follow current frame)
         double span = g.v1 - g.v0;
         g.v0 = app.replayDir < 0 ? cur - span * 0.9 : cur - span * 0.1;
@@ -5947,6 +6070,9 @@ void timelineArea(App& app) {
             break;
         }
     if (step == 0.0) step = 1e6;
+    // keep the last spacing while it still fits (no flip-flopping between two spacings at the boundary)
+    if (g.lastStep > 0.0 && g.lastStep != step && g.lastStep * ppf >= minPx * 0.9 && g.lastStep * ppf <= minPx * 2.8) step = g.lastStep;
+    g.lastStep = step;
     dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, ys), kScrub);
     if (step * 0.5 * ppf >= 16.0 && step >= 2.0)
         for (double f = std::floor(g.v0 / (step * 0.5)) * step * 0.5; f <= g.v1; f += step * 0.5)
@@ -5961,7 +6087,7 @@ void timelineArea(App& app) {
             else snprintf(t, sizeof(t), "%d:%02d", (int)(sec / 60.0), (int)std::fmod(std::fabs(sec), 60.0));
         } else snprintf(t, sizeof(t), "%d", (int)f);
         ImVec2 ts = ImGui::CalcTextSize(t);
-        dl->AddText(ImVec2(x - ts.x * 0.5f, y0 + (scrubH - ts.y) * 0.5f), kScrubText, t);
+        dl->AddText(ImVec2(std::round(x - ts.x * 0.5f), std::round(y0 + (scrubH - ts.y) * 0.5f)), kScrubText, t);
     }
     // cache strip: the recording (rigid-body cache orange), the frame range faint behind it
     float cacheH = 4.0f;
@@ -6007,7 +6133,7 @@ void timelineArea(App& app) {
         ImVec2 ts = ImGui::CalcTextSize(t);
         float bwid = std::max(ts.x + 12.0f, scrubH * 1.2f);
         dl->AddRectFilled(ImVec2(x - bwid * 0.5f, y0 + 2), ImVec2(x + bwid * 0.5f, ys - 2), kPlayhead, 4.0f);
-        dl->AddText(ImVec2(x - ts.x * 0.5f, y0 + (scrubH - ts.y) * 0.5f), IM_COL32_WHITE, t);
+        dl->AddText(ImVec2(std::round(x - ts.x * 0.5f), std::round(y0 + (scrubH - ts.y) * 0.5f)), IM_COL32_WHITE, t);
     }
     dl->PopClipRect();
 

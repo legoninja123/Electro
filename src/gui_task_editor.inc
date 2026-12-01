@@ -92,7 +92,7 @@ bool edCombo(const char* label, std::string& v, const std::vector<std::string>& 
     }
     return ui::row(label, [&](const char* id) {
         bool ch = false;
-        if (ImGui::BeginCombo(id, v.empty() ? none : v.c_str())) {
+        if (beginCombo(id, v.empty() ? none : v.c_str())) {
             if (optional && ImGui::Selectable(none, v.empty())) v.clear(), ch = true;
             for (const std::string& s : items)
                 if (ImGui::Selectable(s.c_str(), s == v)) v = s, ch = true;
