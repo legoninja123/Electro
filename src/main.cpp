@@ -512,7 +512,7 @@ static bool recreateSwapchain(App& a) {
 
 static Options parseArgs(int argc, char** argv) {
     Options o;
-    int testScene = -1;  // -1: only for automated runs (--capture / --grid), 0 / 1: forced
+    int testScene = -1;  // -1: only with --grid, 0 / 1: forced (--no-test-scene / --test-scene)
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
@@ -555,8 +555,9 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--phys-nosleep") o.physNoSleep = true;
         else if (a == "--phys-stress") o.physStress = atoi(next());
     }
-    // A normal launch starts with an empty floor; the procedural rock grid is for tests (or Scene tab > Load test scene).
-    o.testScene = testScene >= 0 ? testScene == 1 : !o.capture.empty();
+    // Every launch starts with an empty floor (captures too); the procedural rock grid is a renderer test, loaded
+    // only on request (--test-scene, --grid N, or Scene tab > Load test scene).
+    o.testScene = testScene == 1;
     return o;
 }
 
@@ -637,9 +638,12 @@ int main(int argc, char** argv) {
         app.physics.lockFrame();
     }
     while (!glfwWindowShouldClose(app.window)) {
-        if (app.training.busy() && app.training.lowViewportRate) {  // leave the CPU to the trainer: 30 fps
+        if (app.training.busy() && app.training.lowViewportRate) {  // leave the CPU to the trainer
+            // (60 fps costs the trainer nothing measurable; uncapped, ~500 fps, it slowed training about 6x)
+            static const char* testFps = getenv("BRT_TRAIN_FPS");  // (tests: another cap)
+            double cap = 1.0 / std::max(5.0, testFps ? atof(testFps) : (double)app.training.viewportFps);
             double el = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - last).count();
-            if (el < 1.0 / 30.0) std::this_thread::sleep_for(std::chrono::duration<double>(1.0 / 30.0 - el));
+            if (el < cap) std::this_thread::sleep_for(std::chrono::duration<double>(cap - el));
         }
         glfwPollEvents();
         auto now = std::chrono::high_resolution_clock::now();
@@ -783,11 +787,20 @@ int main(int argc, char** argv) {
                                app.training.task.pushes && app.training.task.pushInterval[1] == every ? "ok" : "FAILED",
                                app.training.task.pushInterval[1], 10);
                     }
+                    if (getenv("BRT_TRAIN_FULLRATE")) app.training.lowViewportRate = false;  // (measuring its cost)
+                    if (getenv("BRT_VIEW_MODE")) app.training.viewMode = atoi(getenv("BRT_VIEW_MODE"));
                     app.training.envs = 256;
                     app.training.minutes = 3.0f;
                     app.training.viewRobots = 6;
                     app.camera.pivot = glm::vec3(app.camera.pivot.x, app.camera.pivot.y, 0.0f);
                     if (!app.training.start(app, e)) printf("TRAIN start failed: %s%c", e.c_str(), 10);
+                }
+                static double lastView = 0.0;  // once a second while training: the engine's frame rate (the live view's smoothness)
+                if (app.training.state() == train::State::Training && glfwGetTime() - lastView > 1.0) {
+                    lastView = glfwGetTime();
+                    printf("TRAINVIEW fps=%.1f cpu_ms=%.2f view=%d sim_speed=%.3f lag_s=%.2f%c", app.fps, app.cpuMs, app.training.viewCount(),
+                           app.training.viewSpeed(), app.training.viewLag(), 10);
+                    fflush(stdout);
                 }
                 if (!trainCaptured && (int)app.training.stats().size() >= app.opt.trainTest && !app.opt.capture.empty()) {
                     trainCaptured = true;

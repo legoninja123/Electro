@@ -502,6 +502,7 @@ bool Training::start(App& app, std::string& err) {
     stats_.clear();
     terms_.clear();
     curriculum_.clear();
+    playT_ = -1.0, prodRate_ = 0.0, rateWall0_ = 0.0, lastDrive_ = 0.0;
     logTail_.clear();
     runDir_.clear();
     // The live view stands where the view centre is, on the ground.
@@ -715,6 +716,7 @@ void Training::handleLine(App& app, const std::string& line) {
             if (kv(tok, k, v)) {
                 if (k == "view") view = atoi(v.c_str());
                 else if (k == "robot") robot = v;
+                else if (k == "dt") streamDt_ = std::max(1e-4, atof(v.c_str()));
             }
         if (state_ == State::Starting) state_ = State::Training;
         status_ = "Training.";
@@ -767,10 +769,18 @@ void Training::handleLine(App& app, const std::string& line) {
         std::vector<float> q;
         float x;
         while (ss >> x) q.push_back(x);
-        v.prev = std::move(v.cur);
-        v.prevTime = v.curTime;
-        v.cur = std::move(q);
-        v.curTime = now();
+        v.simT += streamDt_;
+        v.samples.push_back({v.simT, std::move(q)});
+        while (v.samples.size() > 2 && v.samples.front().first < v.simT - 40.0) v.samples.pop_front();
+        if (k == 0) {  // how fast the stream advances: simulated seconds per wall second, over windows of 2 s
+            double t = now();
+            if (rateWall0_ <= 0.0) rateWall0_ = t, rateSim0_ = v.simT;
+            else if (t - rateWall0_ >= 2.0) {
+                double r = (v.simT - rateSim0_) / (t - rateWall0_);
+                prodRate_ = prodRate_ > 0.0 ? prodRate_ * 0.6 + r * 0.4 : r;
+                rateWall0_ = t, rateSim0_ = v.simT;
+            }
+        }
     } else if (kind == "LOG") {
         std::string rest;
         std::getline(ss, rest);
@@ -822,8 +832,27 @@ void Training::driveViewRobots(App& app) {
     PhysicsWorld& w = app.physics;
     if (view_.empty() || w.simulating()) return;
     double t = now();
+    double frame = lastDrive_ > 0.0 ? std::clamp(t - lastDrive_, 0.0, 0.1) : 0.0;
+    lastDrive_ = t;
+    // ---- the shown time: one clock for every shown robot (they are stepped together)
+    double head = view_[0].simT;
+    if (head <= 0.0 || view_[0].samples.empty()) return;
+    double oldest = view_[0].samples.front().first;
+    if (viewMode == 1) {  // real speed: replay the last seconds at real time; when caught up, start them again
+        const double replay = 6.0;
+        if (playT_ < 0.0 || playT_ >= head) playT_ = std::max(oldest, head - replay);
+        else playT_ += frame;
+    } else {  // smooth: the measured stream speed, held about 1.5 s of stream behind (bridges the network updates)
+        double rate = prodRate_ > 0.0 ? prodRate_ : 0.0;
+        double target = std::max(3.0 * streamDt_, rate * 1.5);
+        if (playT_ < 0.0 || head - playT_ > target * 4.0 + 1.0) playT_ = std::max(oldest, head - target);
+        double lag = head - playT_;
+        double speed = rate * std::clamp(1.0 + 0.5 * (lag - target) / std::max(target, 1e-3), 0.25, 2.0);
+        if (rate <= 0.0) speed = lag > target ? 1.0 : 0.0;  // (before the first measurement)
+        playT_ = std::min(head, playT_ + frame * speed);
+    }
     for (ViewRobot& v : view_) {
-        if (v.cur.empty()) continue;
+        if (v.samples.empty()) continue;
         if (!v.mapped) {
             const RobotInfo* info = w.robotInfo(v.robotId);
             if (!info) continue;  // (still compiling)
@@ -833,14 +862,23 @@ void Training::driveViewRobots(App& app) {
                     if (info->joints[k].name == name) v.jointMap.push_back({k, adr});
             v.mapped = true;
         }
-        // Shown one stream interval late, blended between the last two poses (training steps arrive in bursts).
-        std::vector<float> q = v.cur;
-        if (v.prev.size() == v.cur.size() && v.curTime > v.prevTime) {
-            float a = (float)std::clamp((t - v.curTime) / std::min(v.curTime - v.prevTime, 0.5), 0.0, 1.0);
-            bool reset = streamFreeAdr_ >= 0 && glm::length(glm::vec2(v.cur[streamFreeAdr_] - v.prev[streamFreeAdr_],
-                                                                     v.cur[streamFreeAdr_ + 1] - v.prev[streamFreeAdr_ + 1])) > 0.3f;
-            if (!reset)
-                for (size_t i = 0; i < q.size(); i++) q[i] = v.prev[i] + (v.cur[i] - v.prev[i]) * a;
+        // the pose at the shown time: blended between the two samples around it (not across an episode reset)
+        auto it = std::lower_bound(v.samples.begin(), v.samples.end(), playT_,
+                                   [](const std::pair<double, std::vector<float>>& s, double x) { return s.first < x; });
+        std::vector<float> q;
+        if (it == v.samples.begin()) q = it->second;
+        else if (it == v.samples.end()) q = v.samples.back().second;
+        else {
+            const auto& [t1, q1] = *it;
+            const auto& [t0, q0] = *std::prev(it);
+            q = q1;
+            float a = (float)std::clamp((playT_ - t0) / std::max(t1 - t0, 1e-6), 0.0, 1.0);
+            bool reset = streamFreeAdr_ >= 0 && streamFreeAdr_ + 1 < (int)q1.size() && q0.size() == q1.size() &&
+                         glm::length(glm::vec2(q1[streamFreeAdr_] - q0[streamFreeAdr_], q1[streamFreeAdr_ + 1] - q0[streamFreeAdr_ + 1])) > 0.3f;
+            if (q0.size() == q1.size() && !reset)
+                for (size_t i = 0; i < q.size(); i++) q[i] = q0[i] + (q1[i] - q0[i]) * a;
+            else if (a < 0.5f)
+                q = q0;
         }
         glm::vec3 pos = v.cell;
         glm::quat rot(1, 0, 0, 0);

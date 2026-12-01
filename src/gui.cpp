@@ -2814,6 +2814,19 @@ void trainingPage(App& app) {
     ui::SliderFloat("Time limit", &tr.minutes, 0.0f, 240.0f, tr.minutes <= 0.0f ? "until Stop" : "%.0f min", ImGuiSliderFlags_Logarithmic);
     ui::SliderInt("Robots shown live", &tr.viewRobots, 0, 16);
     ImGui::EndDisabled();
+    {
+        const char* modes[] = {"Smooth slow motion", "Real speed (replay)"};
+        ui::Combo("Live view", &tr.viewMode, modes, 2);
+        helpMarker("Training steps every robot at once, so each one moves slower than real time and pauses while the "
+                   "network learns. Smooth: an even slow motion, a moment behind, without the pauses. Real speed: the "
+                   "last seconds of motion replayed at real time, over and over (a few seconds old).");
+        if (busy && tr.viewCount() > 0 && tr.viewSpeed() > 0.0f) {
+            if (tr.viewMode == 0)
+                ImGui::TextDisabled("Each robot learns at %.2fx real time (%.0fx slow motion)", tr.viewSpeed(), 1.0f / tr.viewSpeed());
+            else
+                ImGui::TextDisabled("Replaying at real time, %.1f s behind the newest step", tr.viewLag());
+        }
+    }
     ui::Checkbox("Keep them in place", &tr.viewInPlace);
     helpMarker("On: the shown robots stay on their spot like on a treadmill, so you can watch their gait. Off: they walk "
                "around as they do in training. (Training runs every robot at once, so they move in slow motion.)");
@@ -2821,8 +2834,9 @@ void trainingPage(App& app) {
     helpMarker("The trainer uses the robot exactly as Electro simulates it (Electro's floor, time step, solver and "
                "contact settings, URDF fixes, servos and collision shapes), so a policy behaves the same when you play it "
                "here. Off: the robot file with the task's own physics settings (older runs).");
-    ui::Checkbox("Lower viewport rate", &tr.lowViewportRate);
-    helpMarker("While training, redraw the viewport at 30 fps so the CPU cores go to the training robots.");
+    ui::Checkbox("Cap the viewport at 60 fps", &tr.lowViewportRate);
+    helpMarker("While training, redraw at most 60 times a second so the CPU cores go to the training robots (an "
+               "uncapped viewport slowed training about 6x; 60 fps costs it nothing measurable).");
     float bw = ImGui::GetContentRegionAvail().x;
     if (!busy) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.55f, 0.30f, 1));

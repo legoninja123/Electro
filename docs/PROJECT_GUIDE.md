@@ -189,7 +189,7 @@ build\Electro.exe                    # empty floor, waits for Blender (Scene tab
 | `--uncapped` / `--vsync` | present mode (default mailbox) |
 | `--no-ui`, `--maximized`, `--width/--height` | window |
 | `--port N` | bridge port (default 52790). **Use a unique port per test run** |
-| `--test-scene`, `--no-test-scene`, `--grid N`, `--subdiv N` | the procedural rock grid loads only with `--capture`, `--grid` or `--test-scene` (a normal launch is an empty floor); `--grid 1` = one rock at the origin |
+| `--test-scene`, `--no-test-scene`, `--grid N`, `--subdiv N` | the procedural rock grid (a renderer test) loads only with `--grid` or `--test-scene`; every other launch, captures included, starts with an empty floor; `--grid 1` = one rock at the origin |
 | `--wait-bridge` | wait for Blender's scene before capturing |
 | `--view yaw,pitch,dist` | test camera (degrees / metres around pivot 0,0,1) |
 | `--debug N`, `--set name=value`, `--no-taa`, `--spin deg` | debug view, any registered setting, deterministic motion |
@@ -555,9 +555,18 @@ the project when inside it; `BRT_PROFILES=<folder>` elsewhere), written by Elect
   - **Link** (`tools/train/stream.py` documents it): HELLO, JOINTS, STAT per iteration, POSE per viewed robot per step,
     LOG, DONE; the engine sends STOP (trainer saves and exits; terminated after 30 s). App exit sends STOP too.
   - **Live view:** K `transient` robots (never saved) placed in a grid at the view centre, posed with
-    `PhysicsWorld::setRobotPose` (editor only, `mj_kinematics`), joints matched by name, blended between the last two
-    streamed poses. "Keep in place" removes the base x/y motion. Training robots move in slow motion (all advance together).
-  - **Lower viewport rate** (default on): the frame loop sleeps to 30 fps while training (trainer ~15% faster).
+    `PhysicsWorld::setRobotPose` (editor only, `mj_kinematics`), joints matched by name. "Keep in place" removes the
+    base x/y motion. Each streamed pose is kept with its simulated time (last 40 s per robot) and the view plays a clock
+    over them, blending between the two samples around it (not across an episode reset). Why it looked slow and jerky
+    (measured 2026-11-30, Go2 walk, 256 robots, 6 shown): every robot advances only (robot-steps per second / robots)
+    steps a second, 0.38x real time here (0.1x with 1024 robots), and the stream stops while PPO updates the network
+    (the old view drew the newest pose: slow motion with freezes). **Live view** setting: *Smooth slow motion*
+    (default; the clock runs at the measured stream speed, held ~1.5 s of stream behind so the update pauses are bridged)
+    or *Real speed (replay)* (the last 6 s replayed at real time, again from the newest when caught up). The Run card
+    shows the speed ("each robot learns at 0.38x real time").
+  - **Viewport cap while training** (default on, 60 fps; was 30): measured with the same run, 30 fps 4,780 robot-steps/s,
+    60 fps 4,957 (no cost), uncapped (~500 fps) about 6x slower training. Test knobs: BRT_TRAIN_FPS, BRT_TRAIN_FULLRATE,
+    BRT_VIEW_MODE; `--train-test` prints `TRAINVIEW fps / sim_speed / lag_s` once a second.
   - **Runs:** `runs/<task>/<stamp>/model_*.pt`; Render clip runs play.py (`model_<it>_play.gif`), Open clip / Folder via the
     shell, TensorBoard launches `.venv\Scripts\tensorboard.exe --logdir runs` (or reuses one already listening) and opens
     localhost:6006 once the port answers (checked twice a second, up to a minute; errors in the Runs status line).

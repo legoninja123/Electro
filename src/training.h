@@ -97,7 +97,14 @@ public:
     float minutes = 10.0f;  // 0 = until Stop
     int viewRobots = 6;
     bool viewInPlace = true;  // keep viewed robots on their spot (treadmill) instead of walking off
-    bool lowViewportRate = true;  // redraw at 30 fps while training (CPU cores go to the trainer)
+    // The live view's speed. Training steps every robot at once, so each moves slower than real time (viewSpeed()
+    // tells how much) and pauses while the network updates. 0 smooth: an even slow motion, a little behind, that
+    // bridges the pauses; 1 real speed: the last seconds of motion replayed at real time, again and again.
+    int viewMode = 0;
+    float viewSpeed() const { return (float)prodRate_; }  // simulated seconds per second each shown robot advances
+    float viewLag() const { return view_.empty() ? 0.0f : (float)(view_[0].simT - playT_); }  // shown behind newest (s)
+    bool lowViewportRate = true;  // redraw at viewportFps while training (CPU cores go to the trainer)
+    int viewportFps = 60;
     bool engineModel = true;      // train on the model exactly as Electro simulates it (PhysicsWorld::exportRobotModel)
 
     // ---- training run
@@ -143,8 +150,8 @@ private:
     struct ViewRobot {
         uint32_t robotId = 0;
         glm::vec3 cell{0.0f};
-        std::vector<float> prev, cur;  // streamed qpos
-        double prevTime = 0.0, curTime = 0.0;
+        std::deque<std::pair<double, std::vector<float>>> samples;  // (simulated time, streamed qpos), the last 40 s
+        double simT = 0.0;                                           // simulated time of the newest
         std::vector<std::pair<int, int>> jointMap;  // (RobotInfo joint index, qpos address in the stream)
         bool mapped = false;
     };
@@ -153,6 +160,10 @@ private:
     int streamFreeAdr_ = -1;
     std::string streamRobot_;
     glm::vec3 viewOrigin_{0.0f};
+    double streamDt_ = 0.02;          // control step of the streamed robots (HELLO)
+    double playT_ = -1.0;             // simulated time shown now
+    double lastDrive_ = 0.0;          // wall time of the last driveViewRobots
+    double prodRate_ = 0.0, rateWall0_ = 0.0, rateSim0_ = 0.0;  // how fast the stream advances (measured)
     void handleLine(App& app, const std::string& line);
     void createViewRobots(App& app, int count, const std::string& robotPath);
     void driveViewRobots(App& app);
