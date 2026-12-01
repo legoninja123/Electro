@@ -8,6 +8,7 @@
 #include "textures.h"
 #include "training.h"
 #include "hardware.h"
+#include "demo.h"
 #include "transform_gizmo.h"
 #include "vk_context.h"
 
@@ -42,7 +43,8 @@ struct Options {
     std::string trainTask, trainResume;
     float trainMinutes = 10.0f;
     std::string evalRun;  // --eval-run <part of a run folder>: the Training tab's Evaluate on that run, then quit
-    int trainCpu = 1;     // --train-cpu 0/1/2: the Training tab's CPU use for --train-task  // test: the Training tab's task editor on this task file (see main.cpp)
+    int trainCpu = 1;     // --train-cpu 0/1/2: the Training tab's CPU use for --train-task
+    bool demoTest = false;  // --demo-test: with --robot, --policy, --phys-script drive, --phys-play: record 6 s, replay  // test: the Training tab's task editor on this task file (see main.cpp)
     bool hwTest = false;      // test: hardware input (simulated device) mapped onto the first robot  // test: Training tab's Render clip + TensorBoard (no windows opened)
     std::string driveRun;  // test: Training::driveInScene with the newest run whose folder contains this ("-": any)
     std::string policy;  // tests: .policy file for the first --robot ("drive" script: a command sequence)
@@ -124,6 +126,7 @@ struct App {
     tgizmo::State xgizmo;  // move / rotate gizmo (editor)
     train::Training training;  // robot training runs (Training tab)
     hw::Link hardware;          // microcontroller over a serial port -> named channels -> robot joints (Hardware tab)
+    demo::Recorder demos;       // demonstrations: a robot's motion recorded while driving it, replayed (Robot tab)
     // Policy-driven robots: WASD drives the selected one while simulating, the camera can follow it.
     bool policyDrive = true, policyFollow = true;
     uint32_t followRobot = 0;

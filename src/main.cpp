@@ -546,6 +546,7 @@ static Options parseArgs(int argc, char** argv) {
         else if (a == "--train-minutes") o.trainMinutes = (float)atof(next());
         else if (a == "--train-resume") o.trainResume = next();
         else if (a == "--eval-run") o.evalRun = next();
+        else if (a == "--demo-test") o.demoTest = true;
         else if (a == "--train-cpu") o.trainCpu = atoi(next());
         else if (a == "--hw-test") o.hwTest = true;
         else if (a == "--debug") o.debugMode = atoi(next());
@@ -576,6 +577,19 @@ int main(int argc, char** argv) {
 #endif
     App app;
     app.opt = parseArgs(argc, argv);
+    {  // automated runs (captures, tests, unattended training) keep their settings apart from the user's last session
+        const Options& o = app.opt;
+        bool automated = !o.capture.empty() || !o.physScript.empty() || o.trainTest > 0 || !o.editorTest.empty() || o.demoTest ||
+                         !o.evalRun.empty() || !o.trainTask.empty() || o.toolsTest || o.hwTest || !o.driveRun.empty();
+        const char* tmp = getenv("TEMP");
+        if (automated && !getenv("BRT_USER_DIR") && tmp) {
+            std::filesystem::path dir = std::filesystem::path(tmp) / ("electro_run_" + std::to_string(GetCurrentProcessId()));
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            std::filesystem::create_directories(dir, ec);
+            setUserDir(dir.string());
+        }
+    }
     if (app.opt.physScript == "paths") {  // where this Electro finds its files (packaged app folder or the project)
         printf("PATHS root=%s python=%s models=%s portable=%d training.root=%s%c", paths::appRoot().c_str(),
                paths::python().empty() ? "(none)" : paths::python().c_str(), paths::mujocoModels().c_str(), paths::portable() ? 1 : 0,
@@ -673,6 +687,7 @@ int main(int argc, char** argv) {
         updateInput(app, dt);
         app.training.update(app);  // (before the physics update: it poses the live-view robots)
         app.hardware.update(app, dt);  // serial input -> mapped joints (before the physics update)
+        app.demos.update(app, dt);     // demonstration recording / replay
         {
             static double hwSaveAt = 0.0;  // settings saved shortly after a change
             if (app.hardware.dirty() && hwSaveAt == 0.0) hwSaveAt = glfwGetTime() + 1.5;
@@ -845,6 +860,50 @@ int main(int argc, char** argv) {
                     for (const std::string& l : tr.logTail()) printf("  %s%c", l.c_str(), 10);
                     fflush(stdout);
                     glfwSetWindowShouldClose(app.window, 1);
+                }
+            }
+            // --demo-test: records the selected robot for 6 s of simulation (as the Robot tab's Record button does),
+            // saves it, stops the simulation and replays the file in the editor; prints what it saw
+            if (app.opt.demoTest && app.selectedRobot) {
+                static int stage = 0;
+                static double t0 = 0.0;
+                static std::string file;
+                demo::Recorder& R = app.demos;
+                PhysicsWorld& w = app.physics;
+                if (stage == 0 && w.simulating() && w.simTime() > 2.5) {
+                    std::string e;
+                    if (!R.start(app, app.selectedRobot, e)) printf("DEMO start failed: %s%c", e.c_str(), 10);
+                    stage = 1;
+                } else if (stage == 1 && w.simTime() > 8.5) {
+                    file = R.stop(app);
+                    printf("DEMO %s%c", R.status.c_str(), 10);
+                    w.reset();
+                    stage = 2;
+                } else if (stage == 2 && !w.simulating()) {
+                    demo::Recording r;
+                    std::string e;
+                    if (file.empty() || !demo::load(file, r, e)) printf("DEMO load failed: %s%c", e.c_str(), 10);
+                    else {
+                        double moved = 0.0;
+                        for (size_t i = 1; i < r.frames.size(); i++)
+                            moved += std::hypot(r.frames[i].base[0] - r.frames[i - 1].base[0], r.frames[i].base[1] - r.frames[i - 1].base[1]);
+                        printf("DEMO file: %zu frames over %.2f s (dt %.3f), %zu joints, base moved %.2f m, floating %d%c", r.frames.size(),
+                               r.duration(), r.dt, r.joints.size(), moved, (int)r.floating, 10);
+                    }
+                    if (!R.play(app, file, app.selectedRobot, e)) printf("DEMO replay failed: %s%c", e.c_str(), 10);
+                    t0 = glfwGetTime();
+                    stage = 3;
+                } else if (stage == 3 && glfwGetTime() - t0 > 2.0) {
+                    glm::vec3 p;
+                    glm::quat q;
+                    printf("DEMO replaying=%d at %.2f / %.2f s%c", (int)R.playing(), R.playTime(), R.playDuration(), 10);
+                    R.stopPlay();
+                    std::error_code ec;
+                    std::filesystem::remove(file, ec);  // (the test's own file)
+                    stage = 4;
+                    if (!app.opt.capture.empty()) app.renderer.requestCapture(app.opt.capture);
+                    else glfwSetWindowShouldClose(app.window, 1);
+                    (void)p, (void)q;
                 }
             }
             // --eval-run: Evaluate as the Training tab's button does; print the result line and quit

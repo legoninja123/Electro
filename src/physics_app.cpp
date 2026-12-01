@@ -922,6 +922,14 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
     if (w.simulating() && a.selectedRobot) {
         RobotDesc* r = w.findRobot(a.selectedRobot);
         std::shared_ptr<const policy::Policy> P = r ? w.robotPolicy(r->id) : nullptr;
+        if (P && P->command == policy::Cmd::Target && a.policyDrive && a.hardware.pad.present && w.state() == SimState::Playing) {
+            // a reach policy: the gamepad moves the target point (left stick forward / sideways, right stick up / down)
+            const hw::Pad& pad = a.hardware.pad;
+            glm::vec3 v(pad.ly(), -pad.lx(), pad.ry());
+            r->command += v * 0.25f * dt;
+            r->command = glm::clamp(r->command, glm::vec3(P->targetX[0], P->targetY[0], P->targetZ[0]),
+                                    glm::vec3(P->targetX[1], P->targetY[1], P->targetZ[1]));
+        }
         if (P && P->command != policy::Cmd::Velocity) P = nullptr;  // (the keys drive speeds; a target is set in the Robot tab)
         if (P && a.policyDrive) {
             driving = true;
@@ -933,6 +941,13 @@ bool handleInput(App& a, float dt, float dx, float dy, float scroll) {
                 if (keyDown(win, GLFW_KEY_E)) want.y += P->velY[0];
                 if (keyDown(win, GLFW_KEY_A)) want.z += P->yawRate[1] * (shift ? 1.0f : 0.7f);
                 if (keyDown(win, GLFW_KEY_D)) want.z += P->yawRate[0] * (shift ? 1.0f : 0.7f);
+            }
+            const hw::Pad& pad = a.hardware.pad;  // a gamepad: left stick forward / sideways, right stick turn
+            if (pad.present) {
+                auto span = [](const float* r, float v) { return v >= 0.0f ? v * r[1] : -v * r[0]; };
+                want.x += span(P->velX, pad.ly());
+                want.y += span(P->velY, -pad.lx());
+                want.z += span(P->yawRate, -pad.rx());
             }
             if (w.state() == SimState::Playing) {
                 glm::vec3 rate(1.5f, 1.5f, 3.0f);  // per second

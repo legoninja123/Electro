@@ -64,11 +64,19 @@ bool applySetting(App& app, const std::string& key, const std::string& value) {
     return false;
 }
 
+static std::string g_userDir;  // (setUserDir: automated runs get their own folder)
+
+void setUserDir(const std::string& dir) { g_userDir = dir; }
+
 std::string userFile(const char* name) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const char* appdata = std::getenv("APPDATA");
-    fs::path dir = appdata && appdata[0] ? fs::path(appdata) / "Electro" : fs::path(".");
+    const char* over = std::getenv("BRT_USER_DIR");
+    fs::path dir = over && over[0]      ? fs::path(over)
+                   : !g_userDir.empty() ? fs::path(g_userDir)
+                   : appdata && appdata[0] ? fs::path(appdata) / "Electro"
+                                           : fs::path(".");
     fs::create_directories(dir, ec);
     fs::path p = dir / name;
     fs::path old = fs::path("blender_rt_" + std::string(name));  // (older builds: the working folder)

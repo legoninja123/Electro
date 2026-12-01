@@ -20,6 +20,9 @@ void resetSettings(App& app);
 // Where Electro keeps a per-user file (settings.ini, ui.ini, physics.txt, hardware.json): %APPDATA%\Electro\<name>.
 // The first time, a file left by older builds in the working folder (blender_rt_<name>) is copied there.
 std::string userFile(const char* name);
+// Where userFile() keeps things instead of %APPDATA%\Electro (BRT_USER_DIR wins over it). Automated runs (captures,
+// tests, unattended training) use a fresh temporary folder: they never read or change the user's last session.
+void setUserDir(const std::string& dir);
 // Where F12 screenshots go: Preferences > File Paths, else <Pictures>\Electro (created on demand).
 std::string screenshotFolder(const App& app);
 

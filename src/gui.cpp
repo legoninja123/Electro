@@ -1583,6 +1583,79 @@ void servoLibraryWindow(App& app) {
     ImGui::End();
 }
 
+// Demonstrations: record this robot's motion while you drive it (gamepad / sensor board mappings, keyboard, sliders,
+// a policy), replay recordings in the editor. Files: recordings/*.json (demo.h), for learning from them later.
+void demoSection(App& app, RobotDesc& rd) {
+    PhysicsWorld& w = app.physics;
+    demo::Recorder& R = app.demos;
+    std::vector<std::string> files = R.files(app.training.root, rd.path);
+    char title[48];
+    snprintf(title, sizeof(title), "Demonstrations (%zu)", files.size());
+    sectionLabel(title);
+    float bw = ImGui::GetContentRegionAvail().x;
+    if (R.recording() && R.robot() == rd.id) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.20f, 0.20f, 1));
+        if (ImGui::Button((icon(ic::Stop) + "  Stop and save").c_str(), ImVec2(bw, ImGui::GetFrameHeight() * 1.2f))) R.stop(app);
+        ImGui::PopStyleColor();
+    } else {
+        ImGui::BeginDisabled(R.recording() || !w.simulating());
+        if (ImGui::Button("Record a demonstration", ImVec2(bw, ImGui::GetFrameHeight() * 1.2f))) {
+            std::string err;
+            if (!R.start(app, rd.id, err)) R.status = err;
+        }
+        ImGui::EndDisabled();
+        helpMarker("While the simulation runs, records this robot's motion 50 times a second (its base, every joint's "
+                   "position and speed, its command) as you drive it: a gamepad or sensor board (Hardware tab), the "
+                   "keyboard, the motor sliders or a policy. Stop saves it in recordings\. Training will be able to "
+                   "learn from these (next phase).");
+        if (!w.simulating() && !R.recording()) ImGui::TextDisabled("Press Play to record.");
+    }
+    if (!R.status.empty()) ImGui::TextDisabled("%s", R.status.c_str());
+    static std::string confirmDelete;
+    for (const std::string& f : files) {
+        ImGui::PushID(f.c_str());
+        std::string name = std::filesystem::path(f).stem().string();
+        bool mine = R.playing() && R.playingPath() == f;
+        float sp = ImGui::GetStyle().ItemSpacing.x, side = ImGui::GetFrameHeight();
+        ImGui::BeginDisabled(w.simulating() || R.recording());
+        if (iconButton("##play", mine ? ic::Stop : ic::Play, ImVec2(side, side), mine ? "Stop the replay" : "Replay it on this robot (in the editor, looping)")) {
+            if (mine) R.stopPlay();
+            else {
+                std::string err;
+                if (!R.play(app, f, rd.id, err)) R.status = err;
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextUnformatted(name.c_str());
+        if (mine) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%.1f / %.1f s", R.playTime(), R.playDuration());
+        }
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - side);
+        if (iconButton("##del", ic::Delete, ImVec2(side, side), "Delete this recording", true)) confirmDelete = f;
+        (void)sp;
+        ImGui::PopID();
+    }
+    if (!confirmDelete.empty()) ImGui::OpenPopup("Delete recording?");
+    if (ImGui::BeginPopupModal("Delete recording?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Delete %s? This cannot be undone.", std::filesystem::path(confirmDelete).filename().string().c_str());
+        if (ImGui::Button("Delete")) {
+            if (R.playingPath() == confirmDelete) R.stopPlay();
+            std::error_code ec;
+            std::filesystem::remove(confirmDelete, ec);
+            confirmDelete.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            confirmDelete.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
 // A trained policy driving the robot: pick a training run, drive it with the keyboard or the command sliders.
 void policySection(App& app, RobotDesc& rd) {
     PhysicsWorld& w = app.physics;
@@ -1596,9 +1669,9 @@ void policySection(App& app, RobotDesc& rd) {
                    "sensors (body rotation and spin, joint angles and speeds, the command) and sets the joint targets; "
                    "the motors follow them with the gains it was trained with. The motor sliders below have no effect.");
         if (P->command == policy::Cmd::Velocity) {
-            ui::Checkbox("Drive with keyboard", &app.policyDrive);
+            ui::Checkbox("Drive with keyboard / gamepad", &app.policyDrive);
             helpMarker("While simulating, with this robot selected: W / S forward and back, A / D turn, Q / E sideways, "
-                       "Shift for full speed.");
+                       "Shift for full speed. A gamepad: left stick forward and sideways, right stick turn.");
             ui::Checkbox("Camera follows", &app.policyFollow);
             ImGui::BeginDisabled(app.policyDrive && w.simulating());
             if (P->velX[0] < P->velX[1]) ui::SliderFloat("Forward m/s", &rd.command.x, P->velX[0], P->velX[1], "%.2f");
@@ -1612,6 +1685,9 @@ void policySection(App& app, RobotDesc& rd) {
             else if (app.policyDrive)
                 ImGui::TextDisabled("Press Play, then W A S D (Q / E sideways, Shift faster).");
         } else if (P->command == policy::Cmd::Target) {  // a point to reach, in the robot's frame
+            ui::Checkbox("Move it with a gamepad", &app.policyDrive);
+            helpMarker("While simulating, with this robot selected: left stick moves the target forward / back and "
+                       "sideways, right stick up / down.");
             ui::SliderFloat("Target x (forward)", &rd.command.x, P->targetX[0], P->targetX[1], "%.2f m");
             ui::SliderFloat("Target y (left)", &rd.command.y, P->targetY[0], P->targetY[1], "%.2f m");
             ui::SliderFloat("Target z (up)", &rd.command.z, P->targetZ[0], P->targetZ[1], "%.2f m");
@@ -2273,6 +2349,7 @@ void robotPage(App& app) {
         }
     }
     policySection(app, *rd);
+    demoSection(app, *rd);
 
     // ---- motors
     char title[64];
@@ -2483,6 +2560,22 @@ void hardwarePage(App& app) {
     hw::Link& L = app.hardware;
     PhysicsWorld& w = app.physics;
 
+    sectionLabel("Gamepad");
+    if (ui::Checkbox("Read a gamepad", &L.gamepad)) L.markDirty();
+    helpMarker("A connected game controller gives channels pad.lx / ly / rx / ry (sticks), pad.lt / rt (triggers) and "
+               "pad.a, pad.b... (buttons): map them onto joints below like a sensor board's. A robot driven by a trained "
+               "policy follows the sticks directly (Robot tab > Policy).");
+    if (L.gamepad) {
+        if (L.pad.present)
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1), "%s", (L.pad.name + ": sticks " + std::to_string((int)std::lround(L.pad.lx() * 100)) + " " +
+                                                                    std::to_string((int)std::lround(L.pad.ly() * 100)) + " / " +
+                                                                    std::to_string((int)std::lround(L.pad.rx() * 100)) + " " +
+                                                                    std::to_string((int)std::lround(L.pad.ry() * 100)))
+                                                                       .c_str());
+        else
+            ImGui::TextDisabled("No gamepad found (plug one in: it is picked up at once).");
+    }
+
     sectionLabel("Connection");
     {
         float bw = ImGui::GetFrameHeight();
@@ -2678,8 +2771,22 @@ void hardwarePage(App& app) {
             L.markDirty();
         }
         helpMarker("Joint position at the low and high end of the input range (limited to the joint's own limits).");
-        if (ui::SliderFloat("Smoothing", &m.smoothing, 0.0f, 0.5f, "%.2f s", 0)) L.markDirty();
-        helpMarker("Filters jitter from the sensor; larger is smoother but lags.");
+        if (ui::Checkbox("Rate mode (hold to move)", &m.rate)) {
+            m.started = false;
+            L.markDirty();
+        }
+        helpMarker("Off: the input sets the joint's position (a potentiometer, a slider). On: the input's offset from the "
+                   "middle of its range moves the joint, faster the further it is (a gamepad stick: hold to move, let "
+                   "go and the joint stays).");
+        if (m.rate) {
+            float sp = m.rateSpeed * sc;
+            if (ui::SliderFloat("Speed", &sp, 0.01f * sc, 4.0f * sc, slide ? "%.3f m/s" : "%.0f deg/s", ImGuiSliderFlags_Logarithmic)) {
+                m.rateSpeed = sp / sc;
+                L.markDirty();
+            }
+        } else if (ui::SliderFloat("Smoothing", &m.smoothing, 0.0f, 0.5f, "%.2f s", 0))
+            L.markDirty();
+        if (!m.rate) helpMarker("Filters jitter from the sensor; larger is smoother but lags.");
         if (!m.status.empty() && m.status != "off") {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.62f, 0.38f, 1.0f));
             ImGui::TextWrapped("%s", m.status.c_str());
@@ -2710,6 +2817,10 @@ void hardwarePage(App& app) {
                 if (!r.transient) rd = &r;
         if (rd) m.robot = rd->name;
         if (hw::Channel* c = L.findChannel(m.channel); c && c->hi > c->lo) m.inMin = c->lo, m.inMax = c->hi;
+        if (m.channel.rfind("pad.", 0) == 0) {  // a gamepad: sticks -1..1 in rate mode, triggers / buttons 0..1
+            bool stick = m.channel == "pad.lx" || m.channel == "pad.ly" || m.channel == "pad.rx" || m.channel == "pad.ry";
+            m.inMin = stick ? -1.0f : 0.0f, m.inMax = 1.0f, m.rate = stick, m.smoothing = 0.0f;
+        }
         L.mappings.push_back(m);
         L.markDirty();
     }

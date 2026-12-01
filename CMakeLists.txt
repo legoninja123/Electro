@@ -147,6 +147,7 @@ add_executable(blender_rt WIN32 ${ELECTRO_RC}
   src/policy.cpp
   src/urdf_fix.cpp
   src/hardware.cpp
+  src/demo.cpp
   src/editor.cpp
   src/convex_decomp.cpp
   src/servo_library.cpp

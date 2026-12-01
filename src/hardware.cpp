@@ -8,6 +8,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <GLFW/glfw3.h>
 #include <windows.h>
 
 #include <nlohmann/json.hpp>
@@ -165,8 +166,56 @@ void Link::feedLine(const std::string& raw, double time) {
     }
 }
 
+static float deadZone(float v) { return std::fabs(v) < 0.12f ? 0.0f : (v - std::copysign(0.12f, v)) / 0.88f; }
+float Pad::lx() const { return present ? deadZone(axes[GLFW_GAMEPAD_AXIS_LEFT_X]) : 0.0f; }
+float Pad::ly() const { return present ? -deadZone(axes[GLFW_GAMEPAD_AXIS_LEFT_Y]) : 0.0f; }
+float Pad::rx() const { return present ? deadZone(axes[GLFW_GAMEPAD_AXIS_RIGHT_X]) : 0.0f; }
+float Pad::ry() const { return present ? -deadZone(axes[GLFW_GAMEPAD_AXIS_RIGHT_Y]) : 0.0f; }
+
+void Link::setChannel(const std::string& key, float v, double time) {
+    Channel* c = findChannel(key);
+    if (!c) {
+        channels.push_back({key, key});
+        c = &channels.back();
+        markDirty();
+    }
+    c->value = v;
+    if (!c->seen) c->lo = c->hi = v;
+    c->lo = std::min(c->lo, v), c->hi = std::max(c->hi, v);
+    c->seen = true;
+    c->lastTime = time;
+}
+
+void Link::pollGamepad(double time) {
+    pad.present = false;
+    if (!gamepad) return;
+    for (int jid = GLFW_JOYSTICK_1; jid <= GLFW_JOYSTICK_LAST; jid++) {
+        GLFWgamepadstate st;
+        if (!glfwJoystickIsGamepad(jid) || !glfwGetGamepadState(jid, &st)) continue;
+        pad.present = true;
+        const char* n = glfwGetGamepadName(jid);
+        pad.name = n ? n : "Gamepad";
+        for (int i = 0; i < 6; i++) pad.axes[i] = st.axes[i];
+        for (int i = 0; i < 15; i++) pad.buttons[i] = st.buttons[i];
+        break;
+    }
+    if (!pad.present) return;
+    setChannel("pad.lx", pad.lx(), time), setChannel("pad.ly", pad.ly(), time);
+    setChannel("pad.rx", pad.rx(), time), setChannel("pad.ry", pad.ry(), time);
+    setChannel("pad.lt", (pad.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER] + 1.0f) * 0.5f, time);
+    setChannel("pad.rt", (pad.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] + 1.0f) * 0.5f, time);
+    static const std::pair<const char*, int> B[] = {{"pad.a", GLFW_GAMEPAD_BUTTON_A}, {"pad.b", GLFW_GAMEPAD_BUTTON_B},
+                                                     {"pad.x", GLFW_GAMEPAD_BUTTON_X}, {"pad.y", GLFW_GAMEPAD_BUTTON_Y},
+                                                     {"pad.lb", GLFW_GAMEPAD_BUTTON_LEFT_BUMPER}, {"pad.rb", GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER},
+                                                     {"pad.back", GLFW_GAMEPAD_BUTTON_BACK}, {"pad.start", GLFW_GAMEPAD_BUTTON_START},
+                                                     {"pad.up", GLFW_GAMEPAD_BUTTON_DPAD_UP}, {"pad.down", GLFW_GAMEPAD_BUTTON_DPAD_DOWN},
+                                                     {"pad.left", GLFW_GAMEPAD_BUTTON_DPAD_LEFT}, {"pad.right", GLFW_GAMEPAD_BUTTON_DPAD_RIGHT}};
+    for (const auto& [k, b] : B) setChannel(k, pad.buttons[b] ? 1.0f : 0.0f, time);
+}
+
 void Link::update(App& app, float dt) {
     double t = nowSeconds();
+    pollGamepad(t);
     if (simulated_) {
         simTime_ += dt;
         while (simNext_ <= simTime_) {  // 50 lines a second, like a microcontroller loop
@@ -246,10 +295,19 @@ void Link::apply(App& app, float dt) {
         float u = std::fabs(span) > 1e-9f ? (c->value - m.inMin) / span : 0.5f;
         u = std::clamp(u, 0.0f, 1.0f);
         if (m.invert) u = 1.0f - u;
-        float target = m.outMin + u * (m.outMax - m.outMin);
-        if (j->limited) target = std::clamp(target, std::min(j->lo, j->hi), std::max(j->lo, j->hi));
-        if (!m.started || m.smoothing <= 0.0f) m.current = target;
-        else m.current += (target - m.current) * (1.0f - std::exp(-dt / m.smoothing));
+        float lo = std::min(m.outMin, m.outMax), hi = std::max(m.outMin, m.outMax);
+        if (j->limited) lo = std::max(lo, std::min(j->lo, j->hi)), hi = std::min(hi, std::max(j->lo, j->hi));
+        if (m.rate) {  // the input's offset from its centre moves the joint (from where it is when it starts)
+            if (!m.started) m.current = std::clamp(w.jointPosition(*j), lo, hi);
+            float v = 2.0f * u - 1.0f;
+            v = std::fabs(v) < 0.08f ? 0.0f : v;
+            m.current = std::clamp(m.current + v * m.rateSpeed * dt, lo, hi);
+        } else {
+            float target = m.outMin + u * (m.outMax - m.outMin);
+            if (j->limited) target = std::clamp(target, std::min(j->lo, j->hi), std::max(j->lo, j->hi));
+            if (!m.started || m.smoothing <= 0.0f) m.current = target;
+            else m.current += (target - m.current) * (1.0f - std::exp(-dt / m.smoothing));
+        }
         m.started = true;
         // its position servo
         const RobotActuator* act = nullptr;
@@ -278,11 +336,12 @@ bool Link::save(const std::string& path) const {
     j["baud"] = baud;
     j["dtr"] = dtr;
     j["rts"] = rts;
+    j["gamepad"] = gamepad;
     for (const Channel& c : channels) j["channels"].push_back({{"key", c.key}, {"name", c.name}});
     for (const Mapping& m : mappings)
         j["mappings"].push_back({{"enabled", m.enabled}, {"channel", m.channel}, {"robot", m.robot}, {"joint", m.joint},
                                  {"in", {m.inMin, m.inMax}}, {"out", {m.outMin, m.outMax}}, {"invert", m.invert},
-                                 {"smoothing", m.smoothing}});
+                                 {"smoothing", m.smoothing}, {"rate", m.rate}, {"rate_speed", m.rateSpeed}});
     std::ofstream f(path);
     if (!f) return false;
     f << j.dump(2);
@@ -295,6 +354,7 @@ bool Link::load(const std::string& path) {
     try {
         nlohmann::json j = nlohmann::json::parse(f);
         port = j.value("port", port);
+        gamepad = j.value("gamepad", gamepad);
         baud = j.value("baud", baud);
         dtr = j.value("dtr", dtr);
         rts = j.value("rts", rts);
@@ -316,6 +376,8 @@ bool Link::load(const std::string& path) {
             if (m.contains("out")) mp.outMin = m["out"][0], mp.outMax = m["out"][1];
             mp.invert = m.value("invert", false);
             mp.smoothing = m.value("smoothing", 0.05f);
+            mp.rate = m.value("rate", false);
+            mp.rateSpeed = m.value("rate_speed", 1.0f);
             mappings.push_back(mp);
         }
     } catch (...) {

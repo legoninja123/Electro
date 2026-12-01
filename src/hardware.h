@@ -9,6 +9,12 @@
 //
 // Applying a mapping: the joint's position servo gets the value as its command while simulating; while editing,
 // the joint's starting pose follows it (so the robot moves in the editor too). Settings: blender_rt_hardware.json.
+//
+// A gamepad (any controller Windows / GLFW knows: Xbox, PlayStation through Steam or DS4 drivers...) is read every
+// frame and gives channels too: pad.lx / pad.ly / pad.rx / pad.ry (sticks, -1..1, up = +), pad.lt / pad.rt
+// (triggers, 0..1), pad.a / b / x / y / lb / rb / back / start / up / down / left / right (buttons, 0 / 1). So the same
+// mappings drive joints from a gamepad or a sensor board. A mapping in rate mode moves its joint while the channel
+// is off centre (a stick: hold it to move the arm, let go and it stays), instead of setting the position.
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -27,6 +33,19 @@ struct Channel {
     double lastTime = 0.0;
 };
 
+// The first gamepad's state this frame (axes as GLFW gives them: sticks -1..1 with y down, triggers -1..1).
+struct Pad {
+    bool present = false;
+    std::string name;
+    float axes[6] = {0, 0, 0, 0, -1, -1};
+    unsigned char buttons[15] = {};
+    // left stick x / y (y up), right stick x / y (y up), with a dead zone
+    float lx() const;
+    float ly() const;
+    float rx() const;
+    float ry() const;
+};
+
 struct Mapping {
     bool enabled = true;
     std::string channel;            // Channel::key
@@ -36,6 +55,8 @@ struct Mapping {
     bool invert = false;
     float smoothing = 0.05f;        // time constant (s), 0 = none
     bool learning = false;          // inMin / inMax follow the values seen
+    bool rate = false;              // the value (centre of the input range = still) moves the joint, up to rateSpeed
+    float rateSpeed = 1.0f;         // joint units per second at full deflection
     // runtime
     float current = 0.0f;
     bool started = false;
@@ -67,6 +88,10 @@ public:
     Channel* findChannel(const std::string& key);
     void feedLine(const std::string& line, double time);  // parse one line (also used by tests)
 
+    // ---- gamepad
+    bool gamepad = true;  // read a gamepad into pad.* channels
+    Pad pad;
+
     // ---- robot mapping
     std::vector<Mapping> mappings;
     void apply(App& app, float dt);  // once per frame, before the physics update
@@ -79,6 +104,8 @@ public:
     void clearDirty() { dirty_ = false; }
 
 private:
+    void pollGamepad(double time);
+    void setChannel(const std::string& key, float v, double time);
     void* handle_ = nullptr;  // HANDLE
     bool simulated_ = false;
     double simTime_ = 0.0, simNext_ = 0.0;

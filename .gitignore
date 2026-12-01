@@ -17,3 +17,4 @@ blender_rt_ui.ini
 blender_rt_hardware.json
 .pip-cache/
 tasks/.editor_check.tmp
+recordings/

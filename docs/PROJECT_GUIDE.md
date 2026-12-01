@@ -376,6 +376,25 @@ by the task's name patterns, joints by the action's pattern, the base by the fre
   engine knows (`export_policy.ENGINE_OBS`); export refuses others with a clear message for now.
 - Format 1 (the first go2_walk layout, runs before 2026-11-30) is upgraded on load (`task_format.upgrade`): same
   parts as its name rules, its `termination` reward weight / dt (format 1 added it once per step, not times dt).
+#### Gamepad and demonstrations (phase 2, 2026-12-01)
+
+- Gamepad (`hardware.h/.cpp`, Hardware tab > Gamepad): the first GLFW gamepad is read every frame into channels pad.lx /
+  ly / rx / ry (sticks, -1..1, dead zone 0.12, y up), pad.lt / rt (0..1), pad.a / b / x / y / lb / rb / back / start /
+  up / down / left / right (0 / 1). They map onto joints like a sensor board's channels; a new mapping from a stick
+  gets -1..1 and **rate mode** (the offset from the middle moves the joint at up to Speed, deg/s or m/s; let go and it
+  stays; it starts from where the joint is). Saved in blender_rt_hardware.json ("gamepad", mappings' rate / rate_speed).
+- Policies (`physics_app.cpp`): with "Drive with keyboard / gamepad", a walking policy follows the left stick
+  (forward / sideways) and the right stick (turn) within its trained ranges, eased like the keys; a reach policy's
+  target point moves with the sticks (0.25 m/s, kept in its trained box).
+- Demonstrations (`demo.h/.cpp`, Robot tab > Demonstrations): Record (while simulating) samples the robot every 20 ms of
+  simulated time: base pose (free base from its joint, a fixed base where it is placed), every hinge / slide joint's
+  position and speed, the command. Stop (or the simulation stopping / resetting, or the robot going) saves
+  recordings/<robot>_<date>.json. The list shows this robot file's recordings; Play replays one on the robot in the
+  editor (looping, `setRobotPose`), Delete asks first. The files are what phase 3 (learning from demonstrations) reads.
+- Test: `--robot <file> --policy <p> --phys-script drive --phys-play 20 --demo-test` records 6 s while the policy drives,
+  stops, loads and replays the file, prints frames / duration / distance moved, deletes the test file. A real
+  gamepad is not exercised by the tests (no device): the channel and rate-mode code paths are.
+
 #### Electro runs every trained policy; Continue, Evaluate, CPU use (2026-12-01)
 
 - Policy files format 2 (`export_policy.py`, `src/policy.h`): `base` floating / fixed, `actions` (groups: joint_position
