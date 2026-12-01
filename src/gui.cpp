@@ -41,6 +41,7 @@
 namespace {
 
 VkFormat g_swapFormat = VK_FORMAT_UNDEFINED;
+constexpr float kFontPx = 12.5f;  // interface text (Blender: Inter, capital letters 8 px at 1x)
 // Theme colours (Preferences > Themes sets them; applyTheme pushes them into the ImGui style).
 ImVec4 kAccent(0.278f, 0.447f, 0.702f, 1.00f);   // Blender's selection blue (#4772B3)
 const ImVec4 kSection(0.56f, 0.56f, 0.56f, 1.00f);
@@ -93,9 +94,9 @@ void applyTheme(float scale) {
     s.ChildBorderSize = 0.0f;
     s.FrameBorderSize = 0.0f;  // (Blender's widget outline is the panel's grey: no visible edge)
     s.PopupBorderSize = 1.0f;
-    s.WindowPadding = ImVec2(12, 10);
-    s.FramePadding = ImVec2(8, 4);
-    s.ItemSpacing = ImVec2(6, 5);
+    s.WindowPadding = ImVec2(10, 8);
+    s.FramePadding = ImVec2(7, 3);  // (19 px fields, like Blender's)
+    s.ItemSpacing = ImVec2(5, 3);
     s.ItemInnerSpacing = ImVec2(5, 4);
     s.IndentSpacing = 14.0f;
     s.ScrollbarSize = 8.0f;
@@ -191,6 +192,10 @@ void helpMarker(const char* text) {
 struct CardState {
     bool open = false, collapsed = false;
     ImVec2 savedMax{0, 0};
+    bool sliding = false;      // opening / closing: the content shows `amount` of its height
+    float amount = 1.0f;
+    float contentTop = 0.0f;
+    ImGuiID heightKey = 0;     // where its content height is kept (the page's storage)
 };
 CardState g_card;
 ImFont* g_headingFont = nullptr;  // semibold, for page titles
@@ -211,11 +216,19 @@ bool subHeader(const char* label, ImGuiTreeNodeFlags flags = 0) {
 void endCard() {
     if (!g_card.open) return;
     g_card.open = false;
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
     if (g_card.collapsed) {
         ImGui::PopClipRect();
-        ImGui::GetCurrentWindow()->DC.CursorMaxPos = g_card.savedMax;
+        win->DC.CursorMaxPos = g_card.savedMax;
     } else {
         ImGui::Dummy(ImVec2(0, 2));
+        float h = win->DC.CursorMaxPos.y - g_card.contentTop;
+        ImGui::GetStateStorage();  // (the child's own storage: the page's is reached through the parent below)
+        if (ImGuiWindow* parent = win->ParentWindow) parent->StateStorage.SetFloat(g_card.heightKey, h);
+        if (g_card.sliding) {  // (only part of the content shows: the card is that tall)
+            ImGui::PopClipRect();
+            win->DC.CursorMaxPos.y = g_card.contentTop + h * g_card.amount;
+        }
     }
     ImGui::EndChild();
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.25f));
@@ -232,6 +245,10 @@ void sectionLabel(const char* text, bool defaultOpen = true) {
     ImGuiStorage* storage = ImGui::GetStateStorage();  // the page's: survives the card child
     ImGuiID id = ImGui::GetID(("card/" + title).c_str());
     bool collapsed = storage->GetBool(id, !defaultOpen);
+    // the slide: amount follows the open state over ~0.12 s (ease out)
+    ImGuiID amountKey = id + 1, heightKey = id + 2;
+    float amount = storage->GetFloat(amountKey, collapsed ? 0.0f : 1.0f);
+    float lastHeight = storage->GetFloat(heightKey, 0.0f);
     float pad = ImGui::GetFontSize() * 0.8f;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kCardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
@@ -244,11 +261,12 @@ void sectionLabel(const char* text, bool defaultOpen = true) {
     ImGui::PopStyleColor(2);
     g_card.open = true;
     g_card.collapsed = collapsed;
+    g_card.heightKey = heightKey;
 
     // header strip: the whole width of the card is the toggle
     ImGuiWindow* win = ImGui::GetCurrentWindow();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    float hh = ImGui::GetFrameHeight() * 1.15f;
+    float hh = ImGui::GetFrameHeight() * 1.3f;  // (Blender: 26 px headers on 20 px rows)
     ImVec2 wp = win->Pos;
     float ww = win->Size.x;
     ImGui::SetCursorScreenPos(wp);
@@ -257,6 +275,14 @@ void sectionLabel(const char* text, bool defaultOpen = true) {
     if (clicked) {
         collapsed = !collapsed;
         storage->SetBool(id, collapsed);
+    }
+    {
+        float target = collapsed ? 0.0f : 1.0f, rate = ImGui::GetIO().DeltaTime / 0.12f;
+        amount = amount < target ? std::min(target, amount + rate * (1.15f - amount)) : std::max(target, amount - rate * (amount + 0.15f));
+        storage->SetFloat(amountKey, amount);
+        g_card.collapsed = amount <= 0.001f;  // (fully closed: the content is skipped from layout as before)
+        g_card.sliding = !g_card.collapsed && amount < 0.999f && lastHeight > 0.0f;
+        g_card.amount = amount;
     }
     // Blender's panel: header and body one grey (#3D3D3D), a lighter top edge, a thin chevron, the title in
     // regular text, the drag grip (::::) on the right; no line under the header
@@ -278,10 +304,13 @@ void sectionLabel(const char* text, bool defaultOpen = true) {
             dl->AddRectFilled(ImVec2(wp.x + ww - pad - 10 + gx * 3.0f, cy - 2 + gy * 3.0f), ImVec2(wp.x + ww - pad - 9 + gx * 3.0f, cy - 1 + gy * 3.0f),
                               IM_COL32(110, 110, 110, 255));
     ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, wp.y + hh));
-    if (collapsed) {
+    g_card.contentTop = wp.y + hh;
+    if (g_card.collapsed) {
         g_card.savedMax = ImVec2(wp.x + pad, wp.y + hh);
         ImGui::PushClipRect(ImVec2(0, 0), ImVec2(0, 0), false);  // the content still runs, invisibly
     } else {
+        if (g_card.sliding)
+            ImGui::PushClipRect(ImVec2(wp.x, wp.y + hh), ImVec2(wp.x + ww, wp.y + hh + lastHeight * amount), true);
         ImGui::Dummy(ImVec2(0, fs * 0.15f));
     }
 }
@@ -362,6 +391,14 @@ namespace ui {
 // Property rows: label on the left (muted), control filling the right column.
 float labelWidth() { return std::max(ImGui::GetContentRegionAvail().x * 0.40f, ImGui::GetFontSize() * 6.5f); }
 
+bool g_noEmboss = false;  // (the upper fields of a joined X / Y / Z column)
+void emboss() {
+    if (g_noEmboss) return;
+    ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    float r = ImGui::GetStyle().FrameRounding;
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(a.x + r, b.y + 0.5f), ImVec2(b.x - r, b.y + 0.5f), IM_COL32(255, 255, 255, 13));
+}
+
 template <typename F>
 bool row(const char* label, F&& control) {
     const char* end = ImGui::FindRenderedTextEnd(label);
@@ -384,6 +421,7 @@ bool row(const char* label, F&& control) {
     ImGui::SetCursorScreenPos(ImVec2(p.x + lw, p.y));
     ImGui::SetNextItemWidth(-FLT_MIN);
     bool r = control("##v");
+    emboss();
     ImGui::PopID();
     return r;
 }
@@ -451,7 +489,9 @@ bool DragFloat3(const char* label, float* v, float speed = 1.0f, float lo = 0.0f
         std::string l = i == 0 ? base + " X" : axes[i];
         ImDrawFlags corners = i == 0 ? ImDrawFlags_RoundCornersTop : i == 2 ? ImDrawFlags_RoundCornersBottom : ImDrawFlags_RoundCornersNone;
         if (i == 2) ImGui::PopStyleVar();  // (the usual gap after the last one)
+        g_noEmboss = i < 2;
         changed |= row(l.c_str(), [&](const char* id) { return joinedDrag(id, &v[i], speed, lo, hi, fmt, corners); });
+        g_noEmboss = false;
         ImGui::PopID();
     }
     ImGui::PopID();
@@ -632,6 +672,97 @@ constexpr uint32_t Magnet = 0xe680, Eye = 0xe220, EyeSlash = 0xe224, PopOut = 0x
 
 // Draws an icon centred on `center` by its actual glyph bounds (not the font's advance and line height, which
 // leave icons visibly off-centre in square buttons).
+ImU32 shade(ImU32 c, float f, float a = 1.0f) {  // the colour lighter (f > 1) or darker (f < 1)
+    ImVec4 v = ImGui::ColorConvertU32ToFloat4(c);
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(std::min(v.x * f, 1.0f), std::min(v.y * f, 1.0f), std::min(v.z * f, 1.0f), v.w * a));
+}
+
+// An object's shape as a small lit solid (centre c, size sz): box, sphere, capsule, cylinder; a gear falls back to
+// the font icon. alpha: hidden items are faint.
+void shapeGlyph(ImDrawList* dl, ImVec2 c, float sz, ShapeType t, ImU32 base, float alpha = 1.0f) {
+    c = ImVec2(std::floor(c.x) + 0.5f, std::floor(c.y) + 0.5f);
+    ImU32 light = shade(base, 1.22f, alpha), mid = shade(base, 1.0f, alpha), dark = shade(base, 0.68f, alpha);
+    ImU32 edge = IM_COL32(20, 14, 8, (int)(170 * alpha));
+    float h = sz * 0.5f;
+    switch (t) {
+        case ShapeType::Box: {
+            ImVec2 T(c.x, c.y - h * 0.92f), R(c.x + h * 0.84f, c.y - h * 0.44f), C(c.x, c.y + h * 0.02f), L(c.x - h * 0.84f, c.y - h * 0.44f);
+            ImVec2 B(c.x, c.y + h * 0.96f), RB(c.x + h * 0.84f, c.y + h * 0.5f), LB(c.x - h * 0.84f, c.y + h * 0.5f);
+            ImVec2 top[4] = {T, R, C, L}, left[4] = {L, C, B, LB}, right[4] = {C, R, RB, B};
+            dl->AddConvexPolyFilled(top, 4, light);
+            dl->AddConvexPolyFilled(left, 4, mid);
+            dl->AddConvexPolyFilled(right, 4, dark);
+            ImVec2 hull[6] = {T, R, RB, B, LB, L};
+            dl->AddPolyline(hull, 6, edge, ImDrawFlags_Closed, 1.0f);
+            break;
+        }
+        case ShapeType::Sphere: {
+            float r = h * 0.86f;
+            dl->AddCircleFilled(c, r, dark, 20);
+            dl->AddCircleFilled(ImVec2(c.x - r * 0.12f, c.y - r * 0.12f), r * 0.84f, mid, 20);
+            dl->AddCircleFilled(ImVec2(c.x - r * 0.34f, c.y - r * 0.36f), r * 0.34f, light, 12);
+            dl->AddCircle(c, r, edge, 20, 1.0f);
+            break;
+        }
+        case ShapeType::Capsule: {
+            ImVec2 a(c.x - h * 0.46f, c.y - h * 0.92f), b(c.x + h * 0.46f, c.y + h * 0.92f);
+            dl->AddRectFilled(a, b, dark, h * 0.46f);
+            dl->AddRectFilled(a, ImVec2(c.x + h * 0.14f, b.y), mid, h * 0.46f, ImDrawFlags_RoundCornersLeft);
+            dl->AddRectFilled(ImVec2(a.x + h * 0.16f, a.y + h * 0.3f), ImVec2(a.x + h * 0.38f, b.y - h * 0.3f), light, h * 0.12f);
+            dl->AddRect(a, b, edge, h * 0.46f, 0, 1.0f);
+            break;
+        }
+        case ShapeType::Cylinder: {
+            float rx = h * 0.78f, ry = h * 0.3f, top = c.y - h * 0.62f, bot = c.y + h * 0.62f;
+            dl->AddEllipseFilled(ImVec2(c.x, bot), ImVec2(rx, ry), dark);
+            dl->AddRectFilled(ImVec2(c.x - rx, top), ImVec2(c.x + rx, bot), dark);
+            dl->AddRectFilled(ImVec2(c.x - rx, top), ImVec2(c.x + rx * 0.1f, bot), mid);
+            dl->AddEllipseFilled(ImVec2(c.x, top), ImVec2(rx, ry), light);
+            dl->AddEllipse(ImVec2(c.x, top), ImVec2(rx, ry), edge, 0.0f, 0, 1.0f);
+            dl->AddLine(ImVec2(c.x - rx, top), ImVec2(c.x - rx, bot), edge);
+            dl->AddLine(ImVec2(c.x + rx, top), ImVec2(c.x + rx, bot), edge);
+            dl->PathArcTo(ImVec2(c.x, bot), rx, 0.0f, 3.14159f, 12);  // (approximate: the lower rim)
+            dl->PathStroke(edge, 0, 1.0f);
+            break;
+        }
+        default: break;
+    }
+}
+
+// A robot: a small green head with two eyes and an antenna.
+void robotGlyph(ImDrawList* dl, ImVec2 c, float sz, ImU32 base, float alpha = 1.0f) {
+    c = ImVec2(std::floor(c.x) + 0.5f, std::floor(c.y) + 0.5f);
+    float h = sz * 0.5f;
+    ImU32 mid = shade(base, 1.0f, alpha), light = shade(base, 1.25f, alpha), eye = IM_COL32(20, 28, 26, (int)(230 * alpha));
+    ImVec2 a(c.x - h * 0.82f, c.y - h * 0.42f), b(c.x + h * 0.82f, c.y + h * 0.9f);
+    dl->AddLine(ImVec2(c.x, a.y), ImVec2(c.x, c.y - h * 0.86f), mid, 1.2f);
+    dl->AddCircleFilled(ImVec2(c.x, c.y - h * 0.9f), h * 0.16f, light, 8);
+    dl->AddRectFilled(a, b, mid, h * 0.3f);
+    dl->AddRectFilled(a, ImVec2(b.x, a.y + h * 0.32f), light, h * 0.3f, ImDrawFlags_RoundCornersTop);
+    dl->AddCircleFilled(ImVec2(c.x - h * 0.36f, c.y + h * 0.22f), h * 0.17f, eye, 8);
+    dl->AddCircleFilled(ImVec2(c.x + h * 0.36f, c.y + h * 0.22f), h * 0.17f, eye, 8);
+    dl->AddRect(a, b, IM_COL32(8, 30, 24, (int)(170 * alpha)), h * 0.3f, 0, 1.0f);
+}
+
+// Blender's eye toggle: an open almond with a pupil, or a closed lid with lashes.
+void eyeGlyph(ImDrawList* dl, ImVec2 c, float sz, bool open, ImU32 col) {
+    c = ImVec2(std::floor(c.x) + 0.5f, std::floor(c.y) + 0.5f);
+    float w = sz * 0.5f, t = std::max(1.2f, sz * 0.085f);
+    if (open) {
+        dl->PathArcTo(ImVec2(c.x, c.y + w * 0.95f), w * 1.37f, -2.33f, -0.81f, 12);
+        dl->PathArcTo(ImVec2(c.x, c.y - w * 0.95f), w * 1.37f, 0.81f, 2.33f, 12);
+        dl->PathStroke(col, ImDrawFlags_Closed, t);
+        dl->AddCircleFilled(c, w * 0.36f, col, 12);
+    } else {
+        dl->PathArcTo(ImVec2(c.x, c.y - w * 1.0f), w * 1.37f, 0.81f, 2.33f, 12);
+        dl->PathStroke(col, 0, t);
+        for (int k = -1; k <= 1; k++) {
+            float x = c.x + k * w * 0.52f, y = c.y + w * 0.3f + (k == 0 ? w * 0.08f : 0.0f);
+            dl->AddLine(ImVec2(x, y), ImVec2(x + k * w * 0.18f, y + w * 0.32f), col, t * 0.85f);
+        }
+    }
+}
+
 uint32_t shapeIcon(ShapeType s) {  // Phosphor: cube, sphere, pill (capsule), cylinder, gear
     switch (s) {
         case ShapeType::Sphere: return 0xee66;
@@ -3406,10 +3537,14 @@ bool g_eyeHoverPrev = false, g_eyeHoverNow = false;
 bool rowClickable() { return !g_eyeHoverPrev && !g_eyeHoverNow; }
 bool eyeButton(const char* id, bool hidden) {
     float h = ImGui::GetTextLineHeight();
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-    bool pressed = iconButton(id, hidden ? ic::EyeSlash : ic::Eye, ImVec2(h * 1.3f, h), hidden ? "Show (Alt+H shows all)" : "Hide (H)", true);
-    ImGui::PopStyleVar();
-    g_eyeHoverNow |= ImGui::IsItemHovered();
+    bool pressed = ImGui::InvisibleButton(id, ImVec2(h * 1.3f, h));
+    bool hov = ImGui::IsItemHovered();
+    ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    if (hov) ImGui::GetWindowDrawList()->AddRectFilled(a, b, IM_COL32(255, 255, 255, 18), 3.0f);
+    eyeGlyph(ImGui::GetWindowDrawList(), ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), h * 0.92f, !hidden,
+             hidden ? IM_COL32(150, 150, 150, 200) : hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(220, 220, 220, 255));
+    if (hov) ImGui::SetTooltip("%s", hidden ? "Show (Alt+H shows all)" : "Hide (H)");
+    g_eyeHoverNow |= hov;
     return pressed;
 }
 void itemEye(App& app, uint32_t body, uint32_t robot, bool hidden) {
@@ -3446,7 +3581,13 @@ void objectRow(App& app, const PhysicsObject& o, OutFrame& fr, float indent) {
     ImGui::Indent(indent);
     if (!renameField(app, o.id, 0)) {
         float ih = ImGui::GetTextLineHeight() + 6;
-        outIcon(shapeIcon(o.shape), o.hidden ? IM_COL32(196, 136, 87, 110) : IM_COL32(196, 136, 87, 255));
+        if (o.shape == ShapeType::Gear) outIcon(shapeIcon(o.shape), o.hidden ? IM_COL32(196, 136, 87, 110) : IM_COL32(196, 136, 87, 255));
+        else {
+            ImVec2 cp0 = ImGui::GetCursorScreenPos();
+            float lh = ImGui::GetTextLineHeight();
+            shapeGlyph(ImGui::GetWindowDrawList(), ImVec2(cp0.x + lh * 0.5f, cp0.y + lh * 0.5f), lh * 1.05f, o.shape, IM_COL32(214, 138, 74, 255),
+                       o.hidden ? 0.45f : 1.0f);
+        }
         ImGui::Indent(ih);
         ImVec4 tcol = o.id == app.selectedBody ? kOutActive : kOutText;
         if (o.hidden) tcol.w = 0.5f;
@@ -3485,13 +3626,13 @@ void robotRow(App& app, const RobotDesc& r, OutFrame& fr, float indent) {
         ImVec4 tcol = r.id == app.selectedRobot && !app.selectedBody ? kOutActive : kOutText;
         if (r.hidden) tcol.w = 0.5f;
         ImGui::PushStyleColor(ImGuiCol_Text, tcol);
-        open = ImGui::TreeNodeEx("##robot", nf, "     %s", r.name.c_str());
+        open = ImGui::TreeNodeEx("##robot", nf, "      %s", r.name.c_str());
         ImGui::PopStyleColor();
         {  // its icon (green, like Blender's object data), drawn after the arrow
             ImVec2 a = ImGui::GetItemRectMin();
             float h = ImGui::GetTextLineHeight();
-            drawIcon(ImGui::GetWindowDrawList(), ImVec2(a.x + ImGui::GetTreeNodeToLabelSpacing() + h * 0.5f, a.y + ImGui::GetItemRectSize().y * 0.5f),
-                     ic::Robots, r.hidden ? IM_COL32(9, 178, 139, 110) : IM_COL32(9, 178, 139, 255), h * 0.95f);
+            robotGlyph(ImGui::GetWindowDrawList(), ImVec2(a.x + ImGui::GetTreeNodeToLabelSpacing() + h * 0.75f, a.y + ImGui::GetItemRectSize().y * 0.5f),
+                       h * 1.05f, IM_COL32(9, 178, 139, 255), r.hidden ? 0.45f : 1.0f);
         }
         spot(1, r.id);
         if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen() && rowClickable()) {
@@ -3626,12 +3767,12 @@ void outlinerWindow(App& app) {
     {  // Blender's header search: a rounded field with a magnifier
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fh * 2 - sp * 2);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.247f, 0.247f, 0.247f, 1.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(fh * 1.05f, ImGui::GetStyle().FramePadding.y));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(fh * 1.2f, ImGui::GetStyle().FramePadding.y));
         ImGui::InputTextWithHint("##filter", "Search", g_out.filter, sizeof(g_out.filter));
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
         ImVec2 a = ImGui::GetItemRectMin();
-        drawIcon(ImGui::GetWindowDrawList(), ImVec2(a.x + fh * 0.55f, a.y + fh * 0.5f), ic::Search, IM_COL32(170, 170, 170, 255), ImGui::GetFontSize() * 0.95f);
+        drawIcon(ImGui::GetWindowDrawList(), ImVec2(a.x + fh * 0.6f, a.y + fh * 0.5f), ic::Search, IM_COL32(170, 170, 170, 255), ImGui::GetFontSize() * 0.9f);
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(editor::selectionCount(app) == 0);
@@ -3657,7 +3798,7 @@ void outlinerWindow(App& app) {
     const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
     ImGui::PushStyleColor(ImGuiCol_TableRowBg, ImVec4(0.157f, 0.157f, 0.157f, 1.0f));     // #282828
     ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ImVec4(0.169f, 0.169f, 0.169f, 1.0f));  // #2B2B2B
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4.0f, 2.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4.0f, std::floor((20.0f * ImGui::GetStyle().FontScaleDpi - ImGui::GetTextLineHeight()) * 0.5f)));
     if (ImGui::BeginTable("##outliner", 2, tf, ImVec2(0, 0))) {
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("##vis", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize, ImGui::GetFontSize() * 1.4f);
@@ -3687,7 +3828,8 @@ void outlinerWindow(App& app) {
         ImGui::TableNextColumn();
         {
             ImVec2 a = ImGui::GetCursorScreenPos();
-            float rh = ImGui::GetTextLineHeight() + 4.0f, ww = ImGui::GetWindowWidth(), wy1 = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
+            float rh = ImGui::GetTextLineHeight() + 2.0f * ImGui::GetStyle().CellPadding.y, ww = ImGui::GetWindowWidth(),
+                  wy1 = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
             ImDrawList* dl = ImGui::GetWindowDrawList();
             dl->PushClipRect(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ww, wy1), false);
             int k = (int)fr.rows.size() + 1;
@@ -4104,14 +4246,17 @@ void selectionContext(App& app, int cat) {
     float w0 = ImGui::GetContentRegionAvail().x;
     dl->AddRectFilled(p, ImVec2(p.x + w0, p.y + h), IM_COL32(29, 29, 29, 255), 4.0f);
     float x = p.x + fs * 0.6f, cy = p.y + h * 0.5f;
-    drawIcon(dl, ImVec2(x + fs * 0.3f, cy), o ? shapeIcon(o->shape) : ic::Robots, o ? IM_COL32(225, 150, 88, 255) : IM_COL32(6, 175, 136, 255), fs);
-    x += fs * 1.0f;
+    if (o && o->shape != ShapeType::Gear) shapeGlyph(dl, ImVec2(x + fs * 0.35f, cy), fs * 1.05f, o->shape, IM_COL32(214, 138, 74, 255));
+    else if (o) drawIcon(dl, ImVec2(x + fs * 0.3f, cy), shapeIcon(o->shape), IM_COL32(225, 150, 88, 255), fs);
+    else robotGlyph(dl, ImVec2(x + fs * 0.35f, cy), fs * 1.05f, IM_COL32(9, 178, 139, 255));
+    x += fs * 1.35f;
     float ty = p.y + (h - ImGui::GetTextLineHeight()) * 0.5f;
     dl->AddText(ImVec2(x, ty), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
     x += ImGui::CalcTextSize(name.c_str()).x + fs * 0.6f;
-    std::string extra = kind;
+    std::string extra;
     int n = editor::selectionCount(app);
-    if (n > 1) extra += "   + " + std::to_string(n - 1) + " more";
+    if (n > 1) extra = "+ " + std::to_string(n - 1) + " more";
+    (void)kind;
     dl->AddText(ImVec2(x, ty), ImGui::GetColorU32(ImGuiCol_TextDisabled), extra.c_str());
     ImGui::Dummy(ImVec2(w0, h));
 }
@@ -4170,7 +4315,7 @@ void propertiesPanel(App& app) {
     // ---- vertical icon rail
     // Blender's tab strip: dark (#181818), the open tab a block of the editor's grey joined to the page, the icons
     // in Blender's colours (object orange, world red, physics blue, data green, the rest grey)
-    float tabW = ImGui::GetFontSize() * 2.4f;
+    float tabW = std::round(ImGui::GetFontSize() * 2.75f);
     ImDrawList* wdl = ImGui::GetWindowDrawList();
     wdl->AddRectFilled(wp, ImVec2(wp.x + tabW, wp.y + avail.y), IM_COL32(24, 24, 24, 255));
     ImGui::BeginChild("##tabs", ImVec2(tabW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
@@ -4198,7 +4343,7 @@ void propertiesPanel(App& app) {
                                ImDrawFlags_RoundCornersLeft);
         else if (hov) dl->AddRectFilled(p, ImVec2(p.x + bs, p.y + bs), IM_COL32(255, 255, 255, 14), 4.0f);
         ImU32 tc = categoryColor(i, active || hov);
-        drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), kCategories[i].icon, tc, ImGui::GetFontSize() * 1.05f);
+        drawIcon(dl, ImVec2(p.x + bs * 0.5f, p.y + bs * 0.5f), kCategories[i].icon, tc, ImGui::GetFontSize() * 1.4f);
         if (g_popped[i]) dl->AddCircleFilled(ImVec2(p.x + bs - 5, p.y + 5), 2.5f, col32(kAccent));  // (has its own panel)
         if (hov) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 5));
@@ -4212,7 +4357,18 @@ void propertiesPanel(App& app) {
 
     // ---- page
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 14));
-    ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollWithMouse);
+    {  // smooth scrolling: the wheel sets a target, the page glides to it (a drag on the scroll bar takes over)
+        static float target = 0.0f, lastSet = 0.0f;
+        float cur = ImGui::GetScrollY(), maxY = ImGui::GetScrollMaxY();
+        if (std::fabs(cur - lastSet) > 0.5f) target = cur;  // (moved by something else)
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::GetIO().MouseWheel != 0.0f && !ImGui::GetIO().KeyCtrl)
+            target = std::clamp(target - ImGui::GetIO().MouseWheel * ImGui::GetFontSize() * 6.0f, 0.0f, maxY);
+        target = std::clamp(target, 0.0f, maxY);
+        float next = std::fabs(target - cur) < 0.5f ? target : cur + (target - cur) * std::min(1.0f, ImGui::GetIO().DeltaTime * 16.0f);
+        if (next != cur) ImGui::SetScrollY(next);
+        lastSet = next;
+    }
     {
         // Blender's context line: the page's icon and name in regular text
         float th = ImGui::GetFrameHeight();
@@ -4222,7 +4378,12 @@ void propertiesPanel(App& app) {
         ImGui::Dummy(ImVec2(th, th));
         ImGui::SameLine(0, 6);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(kCategories[g_category].name);
+        std::string ctx = kCategories[g_category].name;  // (Blender names what the page is about: the selected item)
+        if (isSelectionTab(g_category)) {
+            if (const PhysicsObject* o = app.physics.find(app.selectedBody)) ctx = o->name;
+            else if (const RobotDesc* r = app.physics.findRobot(app.selectedRobot)) ctx = r->name;
+        }
+        ImGui::TextUnformatted(ctx.c_str());
         float bsz = ImGui::GetFrameHeight();
         ImGui::SameLine(ImGui::GetContentRegionMax().x - bsz + 4);
         if (iconButton("##popout", ic::PopOut, ImVec2(bsz, bsz), "Open this page in its own panel (dock it anywhere)", true))
@@ -6301,23 +6462,36 @@ void init(App& app) {
         static const ImWchar range[] = {0xE000, 0xEFFF, 0};
         ImFontConfig iconCfg;
         iconCfg.MergeMode = true;
-        iconCfg.GlyphOffset = ImVec2(0, 2.5f);  // (icons next to text: their middle on the text's middle)
+        iconCfg.GlyphOffset = ImVec2(0, 1.8f);  // (icons next to text: their middle on the text's middle)
         iconCfg.GlyphRanges = range;
         std::string fontFiles[] = {paths::appRoot() + "/assets/fonts/phosphor/Phosphor-Fill.ttf", "assets/fonts/phosphor/Phosphor-Fill.ttf"};
         for (const std::string& f : fontFiles)
-            if (std::filesystem::exists(f) && io.Fonts->AddFontFromFileTTF(f.c_str(), 17.0f, &iconCfg)) break;
+            if (std::filesystem::exists(f) && io.Fonts->AddFontFromFileTTF(f.c_str(), kFontPx * 1.08f, &iconCfg)) break;
     };
+    // Inter (assets/fonts/inter, OFL), Blender's interface font, at Blender's size; Segoe UI if it is missing.
+    auto fontFile = [](const char* name) {
+        for (std::string f : {paths::appRoot() + "/assets/fonts/inter/" + name, std::string("assets/fonts/inter/") + name})
+            if (std::filesystem::exists(f)) return f;
+        return std::string();
+    };
+    ImFontConfig textCfg;
+    textCfg.OversampleH = 3, textCfg.OversampleV = 2;  // (small text: smoother glyph edges)
+    static const ImWchar noPrivateUse[] = {0xE000, 0xF8FF, 0};  // (Inter has symbols there: the icons must win)
+    textCfg.GlyphExcludeRanges = noPrivateUse;
     ImFont* font = nullptr;
+    std::string regular = fontFile("Inter-Regular.ttf"), semibold = fontFile("Inter-SemiBold.ttf");
+    if (!regular.empty()) font = io.Fonts->AddFontFromFileTTF(regular.c_str(), kFontPx, &textCfg);
     const char* textFonts[] = {"C:/Windows/Fonts/SegUIVar.ttf", "C:/Windows/Fonts/segoeui.ttf"};
     for (const char* f : textFonts)
-        if ((font = io.Fonts->AddFontFromFileTTF(f, 16.0f))) break;
+        if (!font && (font = io.Fonts->AddFontFromFileTTF(f, kFontPx))) break;
     if (!font) font = io.Fonts->AddFontDefault();
     addIcons();
-    g_headingFont = io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/seguisb.ttf", 16.0f);
+    g_headingFont = !semibold.empty() ? io.Fonts->AddFontFromFileTTF(semibold.c_str(), kFontPx, &textCfg)
+                                      : io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/seguisb.ttf", kFontPx);
     if (g_headingFont) addIcons();
     else g_headingFont = font;
     ImGuiStyle& style = ImGui::GetStyle();
-    style.FontSizeBase = 16.0f;
+    style.FontSizeBase = kFontPx;
     style.FontScaleDpi = scale;
     g_dpiScale = scale;
     applyTheme(scale);
