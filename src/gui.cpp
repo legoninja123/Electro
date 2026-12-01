@@ -3751,10 +3751,55 @@ void folderRows(App& app, const std::string& folder, int index, OutFrame& fr) {
     ImGui::PopID();
 }
 
+// Blender's editor header: a bar across the top of the editor in its own grey, the editor-type button on the left
+// (the editor's icon and a chevron; its menu opens and closes editors, in place of a tab's close button). After it,
+// the cursor is on the bar for the editor's own header items (SameLine); editorHeaderEnd() puts it under the bar.
+extern bool g_showTimeline, g_showCurves;
+float g_headerBottom = 0.0f;
+void editorHeader(App& app, uint32_t editorIcon, ImU32 bg, bool* open) {
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float fh = ImGui::GetFrameHeight(), pad = std::round(fh * 0.22f), fs = ImGui::GetFontSize();
+    float h = fh + pad * 2;
+    ImVec2 wp = win->Pos;
+    dl->AddRectFilled(wp, ImVec2(wp.x + win->Size.x, wp.y + h), bg);
+    ImGui::SetCursorScreenPos(ImVec2(wp.x + pad + 2, wp.y + pad));
+    bool clicked = ImGui::InvisibleButton("##edtype", ImVec2(std::round(fh * 1.8f), fh));
+    bool hov = ImGui::IsItemHovered() || ImGui::IsPopupOpen("##edmenu");
+    ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    dl->AddRectFilled(a, b, hov ? IM_COL32(78, 78, 78, 255) : IM_COL32(61, 61, 61, 255), 4.0f);
+    drawIcon(dl, ImVec2(a.x + fh * 0.55f, (a.y + b.y) * 0.5f), editorIcon, IM_COL32(220, 220, 220, 255), fs * 1.15f);
+    chevron(dl, ImVec2(b.x - fh * 0.36f, (a.y + b.y) * 0.5f), fs * 0.2f, true, IM_COL32(200, 200, 200, 255));
+    if (clicked) ImGui::OpenPopup("##edmenu");
+    if (ImGui::BeginPopup("##edmenu")) {
+        ImGui::TextDisabled("Editors");
+        ImGui::MenuItem("Outliner", nullptr, &app.showOutliner);
+        ImGui::MenuItem("Properties", "N", &app.showProperties);
+        ImGui::MenuItem("Timeline", nullptr, &g_showTimeline);
+        ImGui::MenuItem("Training Curves", nullptr, &g_showCurves);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Close this editor")) *open = false;
+        ImGui::EndPopup();
+    }
+    g_headerBottom = wp.y + h;
+    ImGui::SameLine(0, 8);
+}
+void editorHeaderEnd(float gap) {
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    ImGui::SetCursorScreenPos(ImVec2(win->Pos.x + ImGui::GetStyle().WindowPadding.x, g_headerBottom + gap));
+}
+// Outliner and Properties have their header instead of a tab: the tab bar shows only when editors share an area.
+void editorWindowClass() {
+    ImGuiWindowClass wc;
+    wc.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_AutoHideTabBar;
+    ImGui::SetNextWindowClass(&wc);
+}
+
 void outlinerWindow(App& app) {
     float scale = ImGui::GetStyle().FontScaleDpi;
     ImGui::SetNextWindowSize(ImVec2(330 * scale, 300 * scale), ImGuiCond_FirstUseEver);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, kOutlinerBg);
+    editorWindowClass();
     bool shown = ImGui::Begin("Outliner", &app.showOutliner);
     ImGui::PopStyleColor();
     if (!shown) {
@@ -3764,8 +3809,10 @@ void outlinerWindow(App& app) {
     PhysicsWorld& w = app.physics;
     float fh = ImGui::GetFrameHeight();
     float sp = ImGui::GetStyle().ItemSpacing.x;
+    editorHeader(app, ic::Outliner, ImGui::GetColorU32(kOutlinerBg), &app.showOutliner);
     {  // Blender's header search: a rounded field with a magnifier
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fh * 2 - sp * 2);
+        float right = ImGui::GetCurrentWindow()->Pos.x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+        ImGui::SetNextItemWidth(right - ImGui::GetCursorScreenPos().x - fh * 2 - sp * 2);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.247f, 0.247f, 0.247f, 1.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(fh * 1.2f, ImGui::GetStyle().FramePadding.y));
         ImGui::InputTextWithHint("##filter", "Search", g_out.filter, sizeof(g_out.filter));
@@ -3791,6 +3838,7 @@ void outlinerWindow(App& app) {
         }
         ImGui::EndPopup();
     }
+    editorHeaderEnd(2.0f);
 
     OutFrame fr;
     g_eyeHoverPrev = g_eyeHoverNow;
@@ -4293,12 +4341,15 @@ void propertiesPanel(App& app) {
     float scale = ImGui::GetStyle().FontScaleDpi;
     ImGui::SetNextWindowSize(ImVec2(420 * scale, 640 * scale), ImGuiCond_FirstUseEver);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    editorWindowClass();
     bool open = ImGui::Begin("Properties", &app.showProperties, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse);
     ImGui::PopStyleVar();
     if (!open) {
         ImGui::End();
         return;
     }
+    editorHeader(app, 0xe434 /*sliders-horizontal*/, ImGui::GetColorU32(ImGuiCol_WindowBg), &app.showProperties);
+    editorHeaderEnd(0.0f);
     if (g_popped[g_category])  // (the current page went to its own panel: show another one here)
         for (int i = 0; i < CAT_COUNT; i++)
             if (!g_popped[i]) { g_category = i; break; }
